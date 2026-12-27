@@ -11,6 +11,8 @@ import tempfile
 import termios
 import time
 import json
+import multiprocessing
+import traceback
 
 GRAPPA = Path(sys.argv[1]).resolve()
 # `make test-quick` names fixtures to skip with `-k not <name>`; nothing else
@@ -24,6 +26,17 @@ while len(sys.argv) > 2 and sys.argv[2] == "-k":
 # seconds. A comma-separated list (a,b,c) runs every fixture matching any
 # part, so a smoke pass over several fixtures is one invocation.
 FILTER = os.getenv("GRAPPA_TEST_FILTER", "")
+JOBS = max(1, int(os.getenv("GRAPPA_TEST_JOBS", "1")))
+
+# Fixtures that measure time, cancel processes or drive a terminal run
+# one after another, after everything else: their timeouts are tuned
+# for an otherwise idle machine.
+SERIAL_FIXTURES = frozenset({
+    "test_cli", "test_command_dispatch", "test_bash_context",
+    "test_bash_exit_read", "test_cli_streaming", "test_grandchild_reaping",
+    "test_git_status", "test_cli_pipelines", "test_errors",
+    "test_shell_objects", "test_async_cup", "test_process_pool",
+})
 
 CORE = """make = (n):
   bump = (by:=1): n = n + by.
@@ -1672,6 +1685,171 @@ def test_bare_cup_load(root):
     check(result, bare_expected)
 
 
+def test_async_cup(root):
+    """The async cup (plans/fibers-async.md R.2, R.4): fibers on mmap'ed
+    stacks driven by await/cancel inside the script's own stack, producing
+    handles from async/pause and preserving failures and cancellation across
+    the task boundary in both modes and on the static route."""
+    extsdk = root / "async-extsdk"
+    extsdk.mkdir()
+    for source in sorted(Path("src").glob("*.zig")):
+        shutil.copy(source, extsdk / source.name)
+    shutil.copy("examples/extensions/async.zig", extsdk / "async.zig")
+
+    def zig_build(cwd, source, output, libraries):
+        args = ["zig", "build-lib", source, "-dynamic", *libraries, "-O", "ReleaseSafe", f"-femit-bin={output}"]
+        result = subprocess.run(args, cwd=cwd, env=None, text=True, capture_output=True, timeout=240)
+        assert result.returncode == 0, result.stderr
+
+    zig_build(extsdk, "async.zig", root / "async.cup", ["-lc", "-lncursesw", "-ltinfo"])
+
+    jobs = root / "jobs.pn"
+    shutil.copy("examples/extensions/jobs.pn", jobs)
+    jobs_expected = "\n".join([
+        "((false, nil), 42, 42, true, 42, 7)",
+        "((<CommandResult>, 10), (<CommandResult>, 10), true, (lo))",
+        "(quick, false)",
+        "slow",
+    ])
+    check(invoke("-I", jobs), jobs_expected)
+    check(invoke("run-native", "-I", jobs), jobs_expected)
+
+    alias = """load "async" as a
+(async == nil) at 0
+"""
+    early_cancel = """load "async"
+double = (n): n * 2.
+job = async(double, 21)
+cancel(job)
+(job /done, job /result, job /error string)
+"""
+    basic = """load "async"
+double = (n): n * 2.
+job = async(double, 21)
+before = (job /done, job /result)
+one = await job
+two = await job
+cancel(job)
+work = (): 7.
+plain = async work
+(before, one, two, job /done, job /result, await plain)
+"""
+    processes = """load "async"
+sh = "/bin/sh"
+hi = shell start(Command(sh, ("-c", "echo hi")))
+waiter = (p): await(p).
+a = async(waiter, hi)
+double = (n): n * 2.
+b = async(double, 5)
+first = await(a, b)
+second = await (a, b)
+lo = shell start(Command(sh, ("-c", "echo lo")))
+r = await lo
+(first, second, r kind == CommandResult, lo /stdout lines | collect)
+"""
+    timers = """load "async"
+nap = (tag, duration): await(pause(duration)), tag.
+quick = async(nap, "quick", 20)
+slow = async(nap, "slow", 500)
+first = await quick
+mid = (first, slow /done)
+last = await slow
+(mid, last)
+"""
+    failures = """load "async"
+bad_work = (): 1 / 0.
+loud_work = (): raise "bang".
+bad = async bad_work
+loud = async loud_work
+first = (await bad) catch (err): (err /kind string, err /message string, err /line > 0).
+second = (await loud) catch (err): err /value string.
+(first, second, bad /done, bad /error string, loud /error string)
+"""
+    cancellation = """load "async"
+sleeper = ():
+  out = await(pause(100000)) catch (err): "caught".
+  out
+.
+job = async sleeper
+tick = pause(1)
+await tick
+cancel(job)
+job_error = (await job) catch (err): err /message string.
+(job /done, job /error string, job_error)
+"""
+    round_robin = """load "async"
+sh = "/bin/sh"
+pump = (p, text): p /stdin write(text), await(p).
+a = shell start(Command(sh, ("-c", "read x; echo A$x")))
+b = shell start(Command(sh, ("-c", "read x; echo B$x")))
+ta = async(pump, a, "1\\n")
+tb = async(pump, b, "2\\n")
+first = await ta
+second = await tb
+if first kind != CommandResult: raise "await answer was not CommandResult".
+if second kind != CommandResult: raise "await answer was not CommandResult".
+(a /stdout lines | collect, b /stdout lines | collect)
+"""
+    churn = """load "async"
+churn = (n):
+  i = 0
+  while (i < n):
+    junk = (i, "transient", (i, i), (i, i, i))
+    await(pause(1))
+    i = i + 1
+  .
+  n
+.
+a = async(churn, 200)
+b = async(churn, 200)
+c = async(churn, 200)
+await(a, b, c)
+"""
+    programs = (
+        ("alias", alias, "true"),
+        ("early_cancel", early_cancel, "(true, nil, task cancelled)"),
+        ("basic", basic, "((false, nil), 42, 42, true, 42, 7)"),
+        ("processes", processes, "((<CommandResult>, 10), (<CommandResult>, 10), true, (lo))"),
+        ("timers", timers, "((quick, false), slow)"),
+        ("failures", failures, "((Runtime, division by zero, true), bang, true, division by zero, bang)"),
+        ("cancellation", cancellation, "(true, task cancelled, task cancelled)"),
+        ("round_robin", round_robin, "((A1), (B2))"),
+        ("churn", churn, "(200, 200, 200)"),
+    )
+    for name, source, expected in programs:
+        script = root / f"async_{name}.pn"
+        script.write_text(source)
+        check(invoke("-I", script), expected)
+        check(invoke("run-native", "-I", script), expected)
+
+    # The static route: run-native --ext and a built executable, on the first
+    # program.
+    async_zig = root / "async.zig"
+    shutil.copy("examples/extensions/async.zig", async_zig)
+    basic_script = root / "async_basic.pn"
+    basic_expected = "((false, nil), 42, 42, true, 42, 7)"
+    check(invoke("run-native", "-I", basic_script, "--ext", async_zig), basic_expected)
+    binary = root / "async_basic_binary"
+    built = invoke("build", basic_script, "--ext", async_zig, "-o", binary)
+    assert built.returncode == 0, built.stderr
+    result = subprocess.run([binary, "-I"], text=True, capture_output=True, timeout=240)
+    check(result, basic_expected)
+
+    diagnostics = (
+        ("callable", "async(1)\n", "async expects a callable"),
+        ("await", "await(1)\n", "await expects a task or a controlled process"),
+        ("cancel", "cancel(1)\n", "cancel expects a task"),
+        ("pause", 'pause("x")\n', "pause expects a number of milliseconds"),
+    )
+    for name, body, message in diagnostics:
+        script = root / f"async_diag_{name}.pn"
+        script.write_text('load "async"\n' + body)
+        for args in (("-I", script), ("run-native", "-I", script)):
+            result = invoke(*args)
+            assert result.returncode != 0, (name, result.stdout, result.stderr)
+            assert message in result.stderr, (name, result.stderr)
+
+
 # Shell objects (plans/shell-objects.md). Expected strings are normative
 # examples from that spec's §11 table plus its exact failure strings.
 
@@ -2548,6 +2726,7 @@ FIXTURES = (
     test_compiled_cups,
     test_static_extensions,
     test_bare_cup_load,
+    test_async_cup,
     test_shell_objects,
     test_csv_and_process,
     test_compat_delete_at,
@@ -2565,6 +2744,39 @@ FIXTURES = (
 )
 
 
+_worker_root = None
+_worker_roots = []
+
+
+def _worker_init(counter):
+    """Pool initializer: one private temporary root and one private Zig
+    global cache directory per worker process (index from 0, one per
+    worker); concurrent workers never share a cache directory. The cache
+    directory lives under the binary's `zig-global`, and `invoke()` passes
+    it through for `run-native`, `build` and `build-cup` (env=None), as do
+    the direct `zig build-lib` calls."""
+    global _worker_root
+    with counter.get_lock():
+        index = counter.value
+        counter.value += 1
+    cache = GRAPPA.parent / "zig-global" / f"w{index}"
+    cache.mkdir(parents=True, exist_ok=True)
+    os.environ["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
+    holder = tempfile.TemporaryDirectory(prefix="grappa-tests.")
+    _worker_roots.append(holder)  # keep it alive for the worker's lifetime
+    _worker_root = Path(holder.name)
+
+
+def _run_fixture(fixture):
+    """Run one fixture in a worker: a raise must not kill the run, so the
+    traceback comes back with the fixture name for the parent to print."""
+    try:
+        fixture(_worker_root)
+        return fixture.__name__, None
+    except Exception:
+        return fixture.__name__, traceback.format_exc()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="grappa-tests.") as directory:
         root = Path(directory)
@@ -2576,13 +2788,46 @@ def main():
                     if (not parts or any(part in fixture.__name__ for part in parts))
                     and fixture.__name__ not in excluded]
         assert selected, f"GRAPPA_TEST_FILTER={FILTER!r} matches no fixture"
-        for fixture in selected:
-            fixture(root)
+        failures = []
+        concurrent = [fixture for fixture in selected if fixture.__name__ not in SERIAL_FIXTURES]
+        serial = [fixture for fixture in selected if fixture.__name__ in SERIAL_FIXTURES]
+        if JOBS == 1:
+            for fixture in selected:
+                fixture(root)
+        else:
+            if concurrent:
+                context = multiprocessing.get_context("spawn")
+                counter = context.Value("i", 0)
+                pool = context.Pool(processes=min(JOBS, len(concurrent)),
+                                    initializer=_worker_init, initargs=(counter,))
+                try:
+                    results = pool.map(_run_fixture, concurrent)
+                finally:
+                    pool.close()
+                    pool.join()
+                failures.extend((name, error) for name, error in results if error is not None)
+            # The timed, cancelling and terminal-driven fixtures run after
+            # everything else, one at a time, on an otherwise idle machine.
+            for fixture in serial:
+                try:
+                    fixture(root)
+                except Exception:
+                    failures.append((fixture.__name__, traceback.format_exc()))
+            if failures:
+                for name, error in failures:
+                    print(f"--- {name} ---\n{error}", file=sys.stderr)
+                sys.exit(1)
         if FILTER:
             print(f"Grappa fixtures matching {FILTER!r} passed ({len(selected)})")
+            if JOBS > 1:
+                print(f"fixtures: {len(concurrent)} in {min(JOBS, len(concurrent))} jobs, "
+                      f"{len(serial)} one at a time")
             return
 
     print("Grappa interpreter, native compiler, runtime, CLI, and terminal tests passed")
+    if JOBS > 1:
+        print(f"fixtures: {len(concurrent)} in {min(JOBS, len(concurrent))} jobs, "
+              f"{len(serial)} one at a time")
 
 
 if __name__ == "__main__":

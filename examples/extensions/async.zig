@@ -1,0 +1,674 @@
+// Async — a hand-written Grappa extension cup (plans/fibers-async.md R.2,
+// R.4). Fibers on mmap'ed stacks, switched through std.Io.fiber.contextSwitch;
+// the script's own stack is the scheduler's home, and the scheduler runs only
+// inside await/cancel, never in a thread and never with an Io implementation.
+//
+// Two build routes:
+//
+// 1. Dynamic `.cup` loaded with dlopen. The cup is an ELF shared object
+//    exporting two C-ABI symbols: `grappa_cup_abi` (the runtime ABI token)
+//    and `grappa_cup_init` (which runs under the loader with the cup's fresh
+//    map active). Stage the runtime SDK sources beside this file in a temp
+//    dir, then build the shared library (note -dynamic):
+//        mkdir build-async
+//        cp src/*.zig examples/extensions/async.zig build-async/
+//        cd build-async
+//        zig build-lib async.zig -dynamic -lc -lncursesw -ltinfo \
+//          -O ReleaseSafe -femit-bin=async.cup
+//    Stage a copy of the current src/*.zig runtime sources: the cup embeds
+//    its own runtime copy and must match the host's ABI token.
+//
+// 2. Static (--ext) linked into a generated executable. No shared object or
+//    ABI token crossing: `grappa build driver.pn --ext async.zig` copies
+//    this file beside the generated program, emits `rt.loadStaticCup`, and
+//    calls `grappa_ext_register` under a fresh cup scope (single runtime copy,
+//    shared Failure!Value errors). Also valid with `run-native` and `emit`.
+//
+// In both routes registration defines `Async`, `async`, `await`, `cancel`
+// and `pause` (default-all exports).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const rt = @import("runtime.zig");
+const cli = @import("cli.zig");
+
+comptime {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux)
+        @compileError("the async cup supports Linux x86-64 today");
+}
+
+const fiber = std.Io.fiber;
+const posix = std.posix;
+const heap = std.heap.c_allocator;
+const page = std.heap.pageSize();
+const stack_bytes: usize = 16 << 20;
+const never: i128 = std.math.maxInt(i128);
+const ms: i128 = std.time.ns_per_ms;
+
+pub export fn grappa_cup_abi() c_int {
+    return @bitCast(rt.abi_token);
+}
+
+pub export fn grappa_cup_init(ctx: *rt.Context) c_int {
+    register(ctx) catch |err| return rt.status(err);
+    return 0;
+}
+
+/// Static (--ext) entry point: plain Zig signature, no C-ABI shim on this path.
+pub fn grappa_ext_register(ctx: *rt.Context) rt.Failure!void {
+    return register(ctx);
+}
+
+/// The evaluation-bound state: everything a running task must not see from the
+/// script's stack (or another task), saved and restored around every switch.
+const Eval = struct {
+    globals: @TypeOf(@as(rt.Context, undefined).globals),
+    home: @TypeOf(@as(rt.Context, undefined).home),
+    depth: usize,
+    line: usize,
+    column: usize,
+    source: ?[]const u8,
+    recording: @TypeOf(@as(rt.Context, undefined).recording),
+    load_depth: usize,
+    loading: @TypeOf(@as(rt.Context, undefined).loading),
+};
+
+const State = enum { ready, running, parked, done, failed, cancelled };
+const Wait = union(enum) { task: *Task, process: *cli.Invocation };
+const Wake = enum { event, cancelled };
+
+const Task = struct {
+    ctx: fiber.Context = undefined, // std.Io.fiber.Context
+    map: []align(page) u8 = &.{}, // the whole mapping: guard page, then the stack
+    state: State = .ready,
+    kind: enum { call, timer } = .call,
+    cancel_requested: bool = false,
+    deadline: i128 = never,
+    values: []rt.Value = &.{}, // heap: [callable, handle, result, raise, args...]
+    args_len: usize = 0,
+    roots: rt.Roots = .{}, // .values = the slice above; pushed at spawn, popped at publish
+    waiting: std.ArrayListUnmanaged(Wait) = .empty, // what a parked task awaits; reset at each park
+    saved: Eval = undefined,
+    message: []const u8 = "", // heap copy of the diagnostic
+    cancelled: bool = false, // this task's own await park answered .cancelled
+    raising: bool = false,
+    line: usize = 0,
+    column: usize = 0,
+    source: ?[]const u8 = null,
+    next: ?*Task = null, // ready-queue link
+};
+
+const Scheduler = struct {
+    home: fiber.Context = undefined,
+    home_eval: Eval = undefined,
+    current: ?*Task = null, // the fiber that is running, null on the script's stack
+    ready_head: ?*Task = null,
+    ready_tail: ?*Task = null,
+    parked: std.ArrayListUnmanaged(*Task) = .empty,
+    tasks: std.ArrayListUnmanaged(*Task) = .empty, // every task; the handle's `id` indexes it
+    free_stacks: std.ArrayListUnmanaged([]align(page) u8) = .empty,
+    kept: [2]rt.Value = .{ .nil, .nil }, // the Async class, then the sentinel
+    roots: rt.Roots = .{}, // .values = &kept; linked for the process lifetime
+    ctx: ?*rt.Context = null,
+};
+
+var sched: Scheduler = .{};
+
+fn saveEval(ctx: *rt.Context) Eval {
+    return .{
+        .globals = ctx.globals,
+        .home = ctx.home,
+        .depth = ctx.depth,
+        .line = ctx.line,
+        .column = ctx.column,
+        .source = ctx.source,
+        .recording = ctx.recording,
+        .load_depth = ctx.load_depth,
+        .loading = ctx.loading,
+    };
+}
+
+fn restoreEval(ctx: *rt.Context, eval: Eval) void {
+    ctx.globals = eval.globals;
+    ctx.home = eval.home;
+    ctx.depth = eval.depth;
+    ctx.line = eval.line;
+    ctx.column = eval.column;
+    ctx.source = eval.source;
+    ctx.recording = eval.recording;
+    ctx.load_depth = eval.load_depth;
+    ctx.loading = eval.loading;
+}
+
+fn register(ctx: *rt.Context) rt.Failure!void {
+    if (sched.ctx != null) return;
+    const env = try rt.makeEnv(ctx, null, 0);
+    const sentinel = try rt.list(ctx);
+    sched.kept[1] = sentinel;
+    const ctor = try rt.makeClosure(ctx, .{ .external = handleInit }, env, &.{});
+    const class = try rt.class(ctx, .nil, ctor);
+    sched.kept[0] = class;
+    sched.roots = .{ .values = &sched.kept };
+    sched.roots.push(ctx);
+    errdefer {
+        sched.roots.pop(ctx);
+        sched.kept = .{ .nil, .nil };
+    }
+
+    const optional_names = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+
+    var async_params: [9]rt.Parameter = undefined;
+    async_params[0] = .{ .name = "work", .optional = false, .default = .nil, .type_name = "" };
+    for (optional_names, 0..) |name, i| {
+        async_params[1 + i] = .{ .name = name, .optional = true, .default = sentinel, .type_name = "" };
+    }
+
+    var await_params: [8]rt.Parameter = undefined;
+    for (optional_names, 0..) |name, i| {
+        await_params[i] = .{ .name = name, .optional = true, .default = sentinel, .type_name = "" };
+    }
+
+    const cancel_params = [_]rt.Parameter{.{ .name = "task", .optional = false, .default = .nil, .type_name = "" }};
+    const pause_params = [_]rt.Parameter{.{ .name = "ms", .optional = false, .default = .nil, .type_name = "" }};
+
+    try rt.define(ctx, ctx.lobby, "Async", class);
+    try rt.define(ctx, ctx.lobby, "async", try rt.makeClosure(ctx, .{ .external = asyncBody }, env, &async_params));
+    try rt.define(ctx, ctx.lobby, "await", try rt.makeClosure(ctx, .{ .external = awaitBody }, env, &await_params));
+    try rt.define(ctx, ctx.lobby, "cancel", try rt.makeClosure(ctx, .{ .external = cancelBody }, env, &cancel_params));
+    try rt.define(ctx, ctx.lobby, "pause", try rt.makeClosure(ctx, .{ .external = pauseBody }, env, &pause_params));
+    sched.ctx = ctx;
+}
+
+// ---- Callbacks (C-ABI status, like counter.zig) ----
+
+fn handleInit(ctx: *rt.Context, _: ?*rt.Env, self: *const rt.Value, _: [*]const rt.Value, _: usize, out: *rt.Value) callconv(.c) c_int {
+    setHandleFields(ctx, self.*) catch |err| return rt.status(err);
+    out.* = self.*;
+    return 0;
+}
+
+fn setHandleFields(ctx: *rt.Context, handle: rt.Value) rt.Failure!void {
+    try rt.setPath(ctx, handle, "done", .{ .boolean = false });
+    try rt.setPath(ctx, handle, "result", .nil);
+    try rt.setPath(ctx, handle, "error", .nil);
+    try rt.setPath(ctx, handle, "id", .{ .integer = 0 });
+    try rt.setPath(ctx, handle, "raise", .nil);
+}
+
+fn asyncBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]const rt.Value, args_len: usize, out: *rt.Value) callconv(.c) c_int {
+    out.* = asyncStart(ctx, args_ptr[0..args_len]) catch |err| return rt.status(err);
+    return 0;
+}
+
+fn awaitBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]const rt.Value, args_len: usize, out: *rt.Value) callconv(.c) c_int {
+    out.* = awaitStart(ctx, args_ptr[0..args_len]) catch |err| return rt.status(err);
+    return 0;
+}
+
+fn cancelBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]const rt.Value, args_len: usize, out: *rt.Value) callconv(.c) c_int {
+    out.* = cancelTask(ctx, args_ptr[0..args_len]) catch |err| return rt.status(err);
+    return 0;
+}
+
+fn pauseBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]const rt.Value, args_len: usize, out: *rt.Value) callconv(.c) c_int {
+    out.* = pauseStart(ctx, args_ptr[0..args_len]) catch |err| return rt.status(err);
+    return 0;
+}
+
+// ---- Argument helpers ----
+
+fn countArgs(args: []const rt.Value) usize {
+    const sentinel = sched.kept[1];
+    var count: usize = 0;
+    while (count < args.len) : (count += 1) {
+        const value = args[count];
+        if (sentinel == .object and value == .object and value.object == sentinel.object) break;
+    }
+    return count;
+}
+
+fn nowNs() i128 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+}
+
+// ---- Spawning ----
+
+fn takeStack(ctx: *rt.Context) rt.Failure![]align(page) u8 {
+    if (sched.free_stacks.pop()) |mapping| return mapping;
+    const mapping = posix.mmap(
+        null,
+        stack_bytes + page,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .STACK = true, .ANONYMOUS = true },
+        -1,
+        0,
+    ) catch return ctx.fail("could not allocate a task stack");
+    if (std.os.linux.mprotect(mapping.ptr, page, .{}) != 0) {
+        posix.munmap(mapping);
+        return ctx.fail("could not guard a task stack");
+    }
+    return mapping;
+}
+
+fn enqueue(task: *Task) void {
+    task.next = null;
+    if (sched.ready_tail) |tail| tail.next = task else sched.ready_head = task;
+    sched.ready_tail = task;
+}
+
+fn dequeue() ?*Task {
+    const task = sched.ready_head orelse return null;
+    sched.ready_head = task.next;
+    if (sched.ready_head == null) sched.ready_tail = null;
+    task.next = null;
+    return task;
+}
+
+fn spawnTask(ctx: *rt.Context, timer: bool, values: []rt.Value, args_len: usize, deadline: i128) rt.Failure!rt.Value {
+    const task = try heap.create(Task);
+    task.* = .{
+        .kind = if (timer) .timer else .call,
+        .deadline = deadline,
+        .values = values,
+        .args_len = args_len,
+    };
+
+    task.roots = .{ .values = task.values };
+    task.roots.push(ctx);
+    task.saved = saveEval(ctx);
+
+    const mapping = takeStack(ctx) catch |err| {
+        task.roots.pop(ctx);
+        return err;
+    };
+    task.map = mapping;
+    errdefer {
+        task.roots.pop(ctx);
+        sched.free_stacks.append(heap, mapping) catch {};
+    }
+
+    const handle = try rt.call(ctx, sched.kept[0], .nil, &.{});
+    values[1] = handle;
+    const id: i64 = @intCast(sched.tasks.items.len);
+    try rt.setPath(ctx, handle, "id", .{ .integer = id });
+    try sched.tasks.append(heap, task);
+
+    const top = @intFromPtr(mapping.ptr) + mapping.len;
+    task.ctx = .{ .rsp = top - 8, .rbp = @intFromPtr(task), .rip = @intFromPtr(&entryStub) };
+    task.state = .ready;
+    enqueue(task);
+    return handle;
+}
+
+fn asyncStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
+    const count = countArgs(args);
+    if (count == 0) return ctx.fail("async expects a callable");
+    const work = args[0];
+    if (!rt.is(work, .closure) and !rt.is(work, .bound)) return ctx.fail("async expects a callable");
+    const args_len = count - 1;
+    const values = try heap.alloc(rt.Value, 4 + args_len);
+    errdefer heap.free(values);
+    values[0] = work;
+    values[1] = .nil;
+    values[2] = .nil;
+    values[3] = .nil;
+    @memcpy(values[4..], args[1..count]);
+    return spawnTask(ctx, false, values, args_len, never);
+}
+
+fn pauseStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
+    const count = countArgs(args);
+    if (count == 0) return ctx.fail("pause expects a number of milliseconds");
+    const delay_ns: i128 = switch (args[0]) {
+        .integer => |value| if (value < 0)
+            return ctx.fail("pause expects a number of milliseconds")
+        else
+            @as(i128, value) * ms,
+        .decimal => |value| blk: {
+            if (!(value >= 0) or std.math.isNan(value) or std.math.isInf(value))
+                return ctx.fail("pause expects a number of milliseconds");
+            const scaled = value * @as(f64, @floatFromInt(ms));
+            if (!std.math.isFinite(scaled) or scaled >= @as(f64, @floatFromInt(never)))
+                return ctx.fail("pause expects a number of milliseconds");
+            break :blk @intFromFloat(scaled);
+        },
+        else => return ctx.fail("pause expects a number of milliseconds"),
+    };
+    const now = nowNs();
+    const deadline = if (delay_ns > never - now) never - 1 else now + delay_ns;
+    const values = try heap.alloc(rt.Value, 4);
+    errdefer heap.free(values);
+    values[0] = .nil;
+    values[1] = .nil;
+    values[2] = .nil;
+    values[3] = .nil;
+    return spawnTask(ctx, true, values, 0, deadline);
+}
+
+// ---- Fibers ----
+
+fn entryStub() callconv(.naked) void {
+    asm volatile (
+        \\ movq %%rbp, %%rdi
+        \\ subq $8, %%rsp
+        \\ callq %[entry:P]
+        \\ ud2
+        :
+        : [entry] "X" (&entryTrampoline),
+    );
+}
+
+fn entryTrampoline(task: *Task) callconv(.c) void {
+    runBody(task);
+    _ = fiber.contextSwitch(&.{ .old = &task.ctx, .new = &sched.home });
+    unreachable; // a finished fiber is never resumed
+}
+
+fn runBody(task: *Task) void {
+    const ctx = sched.ctx.?;
+    if (task.cancel_requested) {
+        task.state = .cancelled;
+        return;
+    }
+    switch (task.kind) {
+        .timer => {
+            if (park(task, task.deadline) == .cancelled) {
+                task.state = .cancelled;
+                return;
+            }
+            task.state = .done;
+        },
+        .call => {
+            var arguments: [8]rt.Argument = undefined;
+            for (0..task.args_len) |i| arguments[i] = .{ .value = task.values[4 + i] };
+            const result = rt.call(ctx, task.values[0], .nil, arguments[0..task.args_len]) catch {
+                fail(task);
+                return;
+            };
+            task.values[2] = result;
+            task.state = .done;
+        },
+    }
+}
+
+fn fail(task: *Task) void {
+    const ctx = sched.ctx.?;
+    // Never trust the tag of an error that crossed from host code on the
+    // dynamic route: cancellation is recorded by our own request flag or by
+    // the task's await when its park answered .cancelled.
+    if (task.cancel_requested or task.cancelled) {
+        task.state = .cancelled;
+        return;
+    }
+    task.message = if (ctx.message.len != 0) heap.dupe(u8, ctx.message) catch "out of memory" else "task failed";
+    task.values[3] = ctx.raise_value;
+    task.raising = ctx.raising;
+    task.line = ctx.line;
+    task.column = ctx.column;
+    task.source = ctx.source;
+    task.state = .failed;
+}
+
+fn park(task: *Task, deadline: i128) Wake {
+    const ctx = sched.ctx.?;
+    task.deadline = deadline;
+    task.saved = saveEval(ctx);
+    task.state = .parked;
+    _ = fiber.contextSwitch(&.{ .old = &task.ctx, .new = &sched.home });
+    restoreEval(ctx, task.saved);
+    return if (task.cancel_requested) .cancelled else .event;
+}
+
+fn enter(ctx: *rt.Context, task: *Task) rt.Failure!void {
+    task.state = .running;
+    sched.current = task;
+    sched.home_eval = saveEval(ctx);
+    restoreEval(ctx, task.saved);
+    _ = fiber.contextSwitch(&.{ .old = &sched.home, .new = &task.ctx });
+    sched.current = null;
+    restoreEval(ctx, sched.home_eval);
+    switch (task.state) {
+        .parked => {
+            sched.parked.append(heap, task) catch {
+                task.message = "out of memory";
+                task.state = .failed;
+                publish(ctx, task) catch {};
+            };
+        },
+        .done, .failed, .cancelled => try publish(ctx, task),
+        else => unreachable,
+    }
+}
+
+fn publish(ctx: *rt.Context, task: *Task) rt.Failure!void {
+    const handle = task.values[1];
+    try rt.setPath(ctx, handle, "done", .{ .boolean = true });
+    switch (task.state) {
+        .done => try rt.setPath(ctx, handle, "result", task.values[2]),
+        .failed => {
+            try rt.setPath(ctx, handle, "error", try rt.copyText(ctx, task.message));
+            try rt.setPath(ctx, handle, "raise", task.values[3]);
+        },
+        .cancelled => try rt.setPath(ctx, handle, "error", try rt.copyText(ctx, "task cancelled")),
+        else => unreachable,
+    }
+    task.roots.pop(ctx);
+    try sched.free_stacks.append(heap, task.map);
+}
+
+// ---- Awaiting ----
+
+fn taskOf(value: rt.Value) ?*Task {
+    if (!rt.is(value, .instance)) return null;
+    if (value.object.payload.instance.type != .object) return null;
+    if (sched.kept[0] != .object) return null;
+    if (value.object.payload.instance.type.object != sched.kept[0].object) return null;
+    const id = rt.getPath(value, "id");
+    if (id != .integer) return null;
+    if (id.integer < 0 or id.integer >= @as(i64, @intCast(sched.tasks.items.len))) return null;
+    return sched.tasks.items[@intCast(id.integer)];
+}
+
+fn waitOf(value: rt.Value) ?Wait {
+    if (taskOf(value)) |task| return .{ .task = task };
+    if (cli.controlled(value)) |invocation| return .{ .process = invocation };
+    return null;
+}
+
+fn taskSettled(task: *Task) bool {
+    return switch (task.state) {
+        .done, .failed, .cancelled => true,
+        else => false,
+    };
+}
+
+fn processSettled(invocation: *cli.Invocation) bool {
+    return cli.finished(invocation) or invocation.result != .nil;
+}
+
+fn waitSettled(wait: Wait) bool {
+    return switch (wait) {
+        .task => |task| taskSettled(task),
+        .process => |invocation| processSettled(invocation),
+    };
+}
+
+fn allWaitsSettled(waits: []const Wait) bool {
+    for (waits) |wait| if (!waitSettled(wait)) return false;
+    return true;
+}
+
+fn itemSettled(item: rt.Value) bool {
+    if (taskOf(item)) |task| return taskSettled(task);
+    if (cli.controlled(item)) |invocation| return processSettled(invocation);
+    return false;
+}
+
+fn itemsSettled(items: []const rt.Value) bool {
+    for (items) |item| if (!itemSettled(item)) return false;
+    return true;
+}
+
+fn isTuple(value: rt.Value) bool {
+    return rt.is(value, .collection) and !value.object.payload.collection.table;
+}
+
+fn awaitStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
+    const count = countArgs(args);
+    const given = args[0..count];
+    var items: []const rt.Value = given;
+    var owned: ?[]rt.Value = null;
+    defer if (owned) |slice| heap.free(slice);
+    if (count == 1 and isTuple(given[0])) {
+        const tuple = given[0];
+        const length_value = try rt.send(ctx, tuple, "length", null);
+        const len: usize = if (length_value == .integer and length_value.integer > 0)
+            @intCast(length_value.integer)
+        else
+            0;
+        if (len != 0) {
+            const flat = try heap.alloc(rt.Value, len);
+            owned = flat;
+            for (0..len) |i| flat[i] = try rt.at(ctx, tuple, .{ .integer = @intCast(i) });
+            items = flat;
+        } else items = &.{};
+    }
+    if (items.len == 0) return ctx.fail("await expects a task or a controlled process");
+    return awaitValues(ctx, items);
+}
+
+fn awaitValues(ctx: *rt.Context, items: []const rt.Value) rt.Failure!rt.Value {
+    const waits = try heap.alloc(Wait, items.len);
+    defer heap.free(waits);
+    for (items, 0..) |item, index| {
+        waits[index] = waitOf(item) orelse return ctx.fail("await expects a task or a controlled process");
+    }
+    while (true) {
+        if (allWaitsSettled(waits)) break;
+        if (sched.current == null) {
+            try tick(ctx, items);
+        } else {
+            const current = sched.current.?;
+            current.waiting.clearRetainingCapacity();
+            try current.waiting.appendSlice(heap, waits);
+            if (park(current, never) == .cancelled) {
+                current.cancelled = true;
+                return error.Cancelled;
+            }
+        }
+    }
+    if (items.len == 1) return resolveWait(ctx, waits[0]);
+    const out = try rt.list(ctx);
+    var kept = [_]rt.Value{out};
+    var roots: rt.Roots = .{ .values = &kept };
+    roots.push(ctx);
+    defer roots.pop(ctx);
+    for (waits) |wait| {
+        const result = try resolveWait(ctx, wait);
+        try rt.push(ctx, out, result);
+    }
+    return out;
+}
+
+fn resolveWait(ctx: *rt.Context, wait: Wait) rt.Failure!rt.Value {
+    return switch (wait) {
+        .task => |task| switch (task.state) {
+            .done => task.values[2],
+            .failed => raiseTask(ctx, task),
+            .cancelled => ctx.fail("task cancelled"),
+            else => unreachable,
+        },
+        .process => |invocation| try invocation.wait(ctx),
+    };
+}
+
+fn raiseTask(ctx: *rt.Context, task: *Task) rt.Failure!rt.Value {
+    ctx.message = task.message;
+    ctx.raise_value = task.values[3];
+    ctx.raising = task.raising;
+    ctx.source = task.source;
+    ctx.line = task.line;
+    ctx.column = task.column;
+    return error.Runtime;
+}
+
+fn addUnique(batch: *[128]*cli.Invocation, count: *usize, overflow: *std.ArrayListUnmanaged(*cli.Invocation), invocation: *cli.Invocation) rt.Failure!void {
+    if (overflow.items.len != 0) {
+        for (overflow.items) |existing| if (existing == invocation) return;
+        try overflow.append(heap, invocation);
+        return;
+    }
+    for (batch[0..count.*]) |existing| if (existing == invocation) return;
+    if (count.* < batch.len) {
+        batch[count.*] = invocation;
+        count.* += 1;
+        return;
+    }
+    try overflow.appendSlice(heap, batch[0..count.*]);
+    try overflow.append(heap, invocation);
+}
+
+fn tick(ctx: *rt.Context, items: []const rt.Value) rt.Failure!void {
+    while (true) {
+        try ctx.checkpoint();
+        while (dequeue()) |task| try enter(ctx, task);
+        if (itemsSettled(items)) return;
+        const now = nowNs();
+        var nearest: i128 = never;
+        var index: usize = 0;
+        while (index < sched.parked.items.len) {
+            const task = sched.parked.items[index];
+            const expired = task.deadline <= now;
+            const waits_ready = task.waiting.items.len != 0 and allWaitsSettled(task.waiting.items);
+            if (task.cancel_requested or expired or waits_ready) {
+                _ = sched.parked.swapRemove(index);
+                task.state = .ready;
+                enqueue(task);
+                continue;
+            }
+            if (task.deadline != never) nearest = @min(nearest, task.deadline);
+            index += 1;
+        }
+        if (sched.ready_head != null) continue;
+
+        var batch: [128]*cli.Invocation = undefined;
+        var process_count: usize = 0;
+        var overflow: std.ArrayListUnmanaged(*cli.Invocation) = .empty;
+        defer overflow.deinit(heap);
+        for (items) |item| {
+            if (cli.controlled(item)) |invocation| try addUnique(&batch, &process_count, &overflow, invocation);
+        }
+        for (sched.parked.items) |task| {
+            for (task.waiting.items) |wait| switch (wait) {
+                .process => |invocation| try addUnique(&batch, &process_count, &overflow, invocation),
+                .task => {},
+            };
+        }
+        const processes: []const *cli.Invocation = if (overflow.items.len != 0) overflow.items else batch[0..process_count];
+        const wait_ms: i32 = if (nearest == never) 25 else @intCast(@max(@min(@divTrunc(nearest - now, ms), 25), 1));
+        if (processes.len != 0) {
+            try cli.pollMany(processes, ctx, wait_ms);
+        } else {
+            _ = posix.poll(&.{}, wait_ms) catch {};
+        }
+    }
+}
+
+// ---- Cancellation ----
+
+fn cancelTask(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
+    const count = countArgs(args);
+    if (count == 0) return ctx.fail("cancel expects a task");
+    const handle = args[0];
+    const task = taskOf(handle) orelse return ctx.fail("cancel expects a task");
+    task.cancel_requested = true;
+    if (sched.current == null) {
+        if (!taskSettled(task)) {
+            const items = [_]rt.Value{handle};
+            try tick(ctx, &items);
+        }
+    }
+    return handle;
+}

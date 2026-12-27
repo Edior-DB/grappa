@@ -1,5 +1,7 @@
 ZIG ?= zig
 BUILD_DIR ?= build
+# How many fixtures and book examples run at a time; JOBS=1 runs them one at a time, as before.
+JOBS ?= 4
 SOURCES := $(wildcard src/*.zig)
 # Fixtures that compile or build (run-native, build, build-cup) and dominate
 # the suite's wall time; `make test-quick` leaves them out.
@@ -16,9 +18,9 @@ $(BUILD_DIR)/grappa: $(SOURCES) Makefile
 test: $(BUILD_DIR)/grappa
 	$(ZIG) test src/binder.zig
 	$(ZIG) test src/runtime.zig -lc
-	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa"
+	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa"
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BUILD_DIR)/grappa"
-	python3 tests/book.py "$(BUILD_DIR)/grappa"
+	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BUILD_DIR)/grappa"
 
 # The static site (plans/site.md): docs/ and _site/ are build output.
 # The generator is a program of its own: `make site` compiles it once and
@@ -39,6 +41,6 @@ site-preview: site
 test-quick: $(BUILD_DIR)/grappa
 	$(ZIG) test src/binder.zig
 	$(ZIG) test src/runtime.zig -lc
-	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa" $(QUICK)
+	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa" $(QUICK)
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BUILD_DIR)/grappa" $(QUICK)
-	python3 tests/book.py "$(BUILD_DIR)/grappa"
+	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BUILD_DIR)/grappa"

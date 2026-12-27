@@ -3,6 +3,43 @@
 The session histories moved out of `NEXT_SESSION.md` on 18 Dec so the memo
 stays to state, protocol, and idioms. Newest first.
 
+## Session state (27 Dec 2026)
+
+The maintainer resumed implementation with the standing rules unchanged
+(flash workers from foreign providers). The async cup completed its two
+core prerequisites and then the cup itself, each by a foreign flash
+worker in a scratch clone, accepted only after the lead re-ran the named
+checks and reviewed the diff. `a37bcf0` (U2b): a bare load of a compiled
+cup now merges its names through `rt.mergeCup`, which publishes what a
+send to the cup answers and skips seed-inherited names, with
+`test_bare_cup_load` on the dynamic bare, dynamic aliased and static
+routes; the worker caught a wrong expectation in the lead's task text
+(counter.zig answers 10 twice). `f11f7c1` (U2): the cup,
+`examples/extensions/async.zig`, over a scheduler of its own on
+`Io.fiber.contextSwitch` (one thread, 16 MiB guarded stacks, recycled),
+its driver and eight fixture programs. Two independent reviewers on
+different foreign providers found six and eight defects — chiefly that
+an error tag crossing `dlopen` was compared and stored, which made a
+task's failure classification a numerical coincidence on the dynamic
+route — and one worker repaired all of them in a single pass; the
+maintainer's decision that a task cancelled before it starts never runs
+was kept and pinned. `457a031` (T1): the parallel test runner
+(`GRAPPA_TEST_JOBS`, `JOBS ?= 4`, twelve timing-sensitive fixtures
+serial, a per-worker temporary root and Zig cache, `JOBS=1` restoring
+the sequential gate), delivered with five smoke runs and a byte-identical
+serial/parallel book comparison. **No full gate has passed for any of
+the three**: the maintainer cancelled the cup's gate 25 minutes in
+(`gate exit=2`), then stopped the first gate under the parallel runner
+two minutes in for time (`/tmp/opencode/fa-gate3.log`, `gate exit=2`),
+and asked for the continuation to be recorded rather than run; the memo's
+"In flight: 27 Dec 2026" section names what that gate must show. Stopping
+a gate leaves stray compiles behind (a `grappa build` for `tui.pn`
+survived the 15:56 stop and was killed by hand). Separately, the project
+was published as `Edior-DB/grappa`: a plain copy of the tree with every
+personal path neutralized, one clean root commit `02577ae`, the remote
+pruned to `master` and `gh-pages` (`6cf7755`, the book and a landing page
+rendered by Jekyll on Pages).
+
 ## Session state (26 Dec 2026)
 
 The maintainer committed the async plan to implementation with one

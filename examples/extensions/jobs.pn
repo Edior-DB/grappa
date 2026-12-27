@@ -1,0 +1,43 @@
+# jobs.pn — a short driver for the hand-written async cup (async.cup beside
+# this file; its source is examples/extensions/async.zig).
+#
+# Build async.cup from async.zig first (see its header comment), then:
+#   grappa run examples/extensions/jobs.pn
+#   grappa run-native examples/extensions/jobs.pn
+#
+# Or link the cup statically into the program:
+#   grappa run-native examples/extensions/jobs.pn --ext examples/extensions/async.zig
+#   grappa build examples/extensions/jobs.pn --ext examples/extensions/async.zig -o jobs
+
+load "async"
+
+# 1. Basics, both spellings, memoized.
+double = (n): n * 2.
+job = async(double, 21)
+before = (job /done, job /result)
+one = await job
+two = await job
+work = (): 7.
+plain = async work
+(before, one, two, job /done, job /result, await plain) say
+
+# 2. Processes and the tuple forms.
+sh = "/bin/sh"
+hi = shell start(Command(sh, ("-c", "echo hi")))
+waiter = (p): await(p).
+a = async(waiter, hi)
+b = async(double, 5)
+first = await(a, b)
+second = await (a, b)
+lo = shell start(Command(sh, ("-c", "echo lo")))
+r = await lo
+(first, second, r kind == CommandResult, lo /stdout lines | collect) say
+
+# 3. Timers.
+nap = (tag, duration): await(pause(duration)), tag.
+quick = async(nap, "quick", 20)
+slow = async(nap, "slow", 500)
+ready = await quick
+(ready, slow /done) say
+final = await slow
+final say

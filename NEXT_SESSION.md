@@ -9,7 +9,78 @@ What is left are the standing library tracks. The session histories now
 live in `reports/session-log.md`; this memo keeps state, protocol, and
 idioms.
 
+## In flight: 27 Dec 2026
+
+The cup's full gate was **cancelled by the maintainer** at 15:18, 25
+minutes in, to make room for the parallel test runner; it is not to be
+repeated by hand. The gate reached the end of the unit tests and part of
+the fixture suite (log `/tmp/opencode/fa-gate2.log`, `gate exit=2`,
+`make: *** [Makefile:19: test] Terminated`).
+
+**The tests to be continued (27 Dec, 15:56).** The first gate under the
+parallel runner was stopped by the maintainer two minutes in, for time;
+it is **not** to be repeated from the start by hand either. Log
+`/tmp/opencode/fa-gate3.log`, `gate exit=2`,
+`make: *** [Makefile:21: test] Terminated`; it had passed 27 binder and
+31 runtime tests and was in the fixture suite's parallel group. The
+verification owed by `a37bcf0`, `f11f7c1` and `457a031` is one full
+`make test JOBS=4` (about 25-35 minutes by the runner's own smokes),
+which must reach the end: the fixture summary line `fixtures: 19 in 4
+jobs, 12 one at a time`, the terminal suite and the book (49 examples,
+24 values, 0 failures). Two things to watch: `test_multi_poll` is the
+natural candidate to move onto the serial list if it flakes under
+four-way load, and a stopped gate leaves stray compiles behind (the
+15:56 stop left a `grappa build` compiling `tui.pn`; it was killed by
+hand), so after any interruption check `ps` for `grappa run-native`,
+`grappa build` and `zig build-exe /tmp/grappa` before trusting the
+machine. **The first full gate after
+T1 lands is the verification for `a37bcf0`, `f11f7c1` and T1 together.**
+
+Landed today in Grappa (each accepted by the lead after
+re-running its named checks in the worker's clone):
+
+- `a37bcf0` — **U2b, bare loads of compiled cups merge**: `rt.mergeCup`
+  publishes what a send to the cup answers, skips names inherited from
+  the start-up seed unchanged, and is called by both backends' bare
+  loaders only; fixture `test_bare_cup_load` covers the dynamic bare,
+  dynamic aliased (nothing merged) and static routes. Worker
+  `opencode-go/qwen3.8-flash` under `opencode-go/minimax-m3.1-flash`.
+- `f11f7c1` — **U2, the async cup**: `examples/extensions/async.zig`
+  (a scheduler over `Io.fiber.contextSwitch`, one thread, 16 MiB guarded
+  stacks), `examples/extensions/jobs.pn`, and `test_async_cup` with eight
+  programs. Two independent reviews (`opencode-go/minimax-m3.1-flash` and
+  `abacus/abacusai/Smaug-Flash`) found six and eight defects; the worker
+  `opencode-go/deepseek-v4.1-flash` repaired all of them in one pass: no
+  error tag that crossed `dlopen` is compared or stored, the program-map
+  mirror is gone, registration and spawn are atomic, roots are pushed
+  before the first call, a parked task is never lost, an empty `await`
+  fails instead of parking, two per-call slices are freed. Decision kept:
+  a task cancelled before it starts never runs.
+
+In progress: **T1, the parallel test runner** (`GRAPPA_TEST_JOBS`,
+`JOBS ?= 4`, the twelve timing-sensitive fixtures serial, a per-worker
+temporary root and Zig cache; `JOBS=1` restores today's gate). The
+maintainer's go-ahead stands for one test run using several cores; the
+rule against two builds at once still governs separate workers. Worker
+`opencode-go/qwen3.8-flash` under `opencode-go/minimax-m3.1-flash`.
+Landed as `457a031`; its first full gate was stopped two minutes in (see
+the tests-to-be-continued note above).
+
+**Published separately (27 Dec):** `Edior-DB/grappa` now holds Grappa as
+a fork of `perl11/potion`: `master` is one clean root commit of the
+Grappa tree at `5359034` with every personal path removed
+(`02577ae`), and `gh-pages` is the book and a landing page (`6cf7755`);
+21 branches and 11 tags were pruned. The snapshot predates the cup, so
+the cup, the docs unit (U3) and T1 must be carried into `Grappa` and
+`gh-pages` regenerated once they land.
+
 ## In flight: async/await (26 Dec 2026)
+
+**Update, 27 Dec 2026 (evening):** U2b and U2 landed and are unverified
+by a full gate, which the maintainer cancelled part-way; the parallel
+test runner (T1) is in progress and its first full gate covers them. See
+"In flight: 27 Dec 2026" below. The rest of this section is the 26 Dec
+record.
 
 The maintainer committed the plan to implementation on 26 Dec, then
 stopped after its first gate. **U1a and U1b are landed and gated green;

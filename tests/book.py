@@ -16,10 +16,13 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+import multiprocessing
 
 GRAPPA = Path(sys.argv[1]).resolve()
 BOOK = Path(__file__).resolve().parent.parent / "BOOK.md"
+JOBS = max(1, int(os.getenv("GRAPPA_BOOK_JOBS", os.getenv("GRAPPA_TEST_JOBS", "1"))))
 
 FENCE = re.compile(r"^(?:<!-- book: ([a-z-]+) -->\n)?^```(\w*)[ \t]*\n(.*?)^```[ \t]*$",
                    re.S | re.M)
@@ -53,22 +56,59 @@ def run(source, mode):
         return subprocess.run(args, text=True, capture_output=True, timeout=240, env=env)
 
 
+def _task(pair):
+    """Run one example in a worker; the result travels back as a plain tuple."""
+    result = run(*pair)
+    return (result.returncode, result.stdout, result.stderr)
+
+
+def _worker_init(counter):
+    """Pool initializer: one private Zig global cache directory per worker
+    process (index from 0, one per worker), like tests/compatibility.py:
+    concurrent native compiles never share one cache directory."""
+    with counter.get_lock():
+        index = counter.value
+        counter.value += 1
+    cache = GRAPPA.parent / "zig-global" / f"w{index}"
+    cache.mkdir(parents=True, exist_ok=True)
+    os.environ["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
+
+
 def main():
     text = BOOK.read_text()
-    checked = named = skipped = 0
-    failures = []
+    examples = []
     for fence in FENCE.finditer(text):
         if fence.group(2) != "grappa":
             continue
+        examples.append((fence.group(3), fence.group(1), literals(text[fence.end():])))
+    results = None
+    if JOBS > 1:
+        tasks = [(source, mode)
+                 for source, mark, expected in examples
+                 if mark != "filesystem"
+                 for mode in (None, "run-native")]
+        if tasks:
+            context = multiprocessing.get_context("spawn")
+            counter = context.Value("i", 0)
+            with ProcessPoolExecutor(max_workers=min(JOBS, len(tasks)), mp_context=context,
+                                     initializer=_worker_init, initargs=(counter,)) as pool:
+                results = list(pool.map(_task, tasks))
+    checked = named = skipped = 0
+    failures = []
+    outcomes = iter(results) if results is not None else None
+    for source, mark, expected in examples:
         checked += 1
-        source = fence.group(3)
-        mark = fence.group(1)
-        expected = literals(text[fence.end():])
         if mark == "filesystem":
             skipped += 1
             continue
         for mode in (None, "run-native"):
-            result = run(source, mode)
+            if outcomes is not None:
+                # The pool keeps input order; replay today's checks in the
+                # original order of the examples on the collected results.
+                returncode, stdout, stderr = next(outcomes)
+                result = subprocess.CompletedProcess([GRAPPA], returncode, stdout, stderr)
+            else:
+                result = run(source, mode)
             label = f"{mode or 'interpreted'} example {checked}"
             if mark == "tui":
                 # A TUI example cannot run without a terminal; it must at

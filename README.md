@@ -28,7 +28,10 @@ make test-quick
 suite. `test-quick` runs the interpreter-only half (no `run-native` or
 `build` fixtures, interpreted TUI runs only); set
 `GRAPPA_TEST_FILTER=<substring>` to run a single fixture, which finishes in
-seconds. Use `test-quick` for the inner loop and `test` before a commit.
+seconds. The fixtures and the book examples run several at a time (`JOBS=4`
+by default; `JOBS=1` runs them one at a time). The fixtures that measure
+time or drive a terminal always run alone, after the others. Use
+`test-quick` for the inner loop and `test` before a commit.
 
 `grappa script.pn`, `run`, and `-e` interpret by default. `check` validates syntax and lexical bindings. `-I` prints the returned value.
 

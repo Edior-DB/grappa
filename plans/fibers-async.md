@@ -166,6 +166,15 @@ the named checks and reviews the diff — and then the gate runs: one
 full `make test` for U1a and U1b together, one for U2, one for U3, each
 logged to a file and never piped.
 
+**Status (27 Dec 2026, evening).** U2b landed as `a37bcf0` and U2 as
+`f11f7c1` (two reviews, all their defects repaired in one pass); the
+parallel test runner landed as `457a031`. No full gate has passed for
+the three: the maintainer cancelled the cup's gate 25 minutes in and
+stopped the runner's first gate two minutes in, and the continuation is
+recorded in `NEXT_SESSION.md` ("In flight: 27 Dec 2026"). U3
+(the book and the docs) is pending; its brief is held outside the tree
+until it lands. Earlier record:
+
 **Status (26 Dec, end of day).** U1a landed as `2b15bbf` and U1b as
 `f39fff6` (in acceptance the lead repaired `pollMany`'s batch bound and
 added its regression test); their gate ran green. The maintainer paused
