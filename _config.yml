@@ -1,0 +1,5 @@
+title: Grappa
+description: A Zig interpreter and native compiler for classic Potion
+baseurl: "/grappa"
+theme: jekyll-theme-primer
+markdown: kramdown
