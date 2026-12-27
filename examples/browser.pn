@@ -1,0 +1,134 @@
+# Grappa file browser for the built-in TUI.
+#
+# Keys: j/k move, Enter open a directory or preview a file,
+#       u parent directory, r refresh, Esc or q quit.
+#
+# Run interpreted:  grappa run --tui examples/browser.pn -- SOME_DIR
+# Run compiled:    grappa build examples/browser.pn -o browser
+#                  ./browser --tui -- SOME_DIR
+
+title = "Grappa browser"
+notice = "j/k move | Enter open | u parent | r refresh | Esc/q quit"
+stack = ()
+entries = ()
+count = 0
+index = 0
+top = 0
+visible = 1
+
+path = ():
+  result = "."
+  if (stack length > 0):
+    result = stack join "/"
+  .
+  result
+.
+
+draw = ():
+  view = title + " - " + path() + " - " + TUI width string + "x" + TUI height string
+  view = view + "\n" + notice + "\n"
+  visible = (TUI height) - 3
+  if (visible < 1):
+    visible = 1
+  .
+  if (index < top):
+    top = index
+  .
+  if (index >= top + visible):
+    top = index - visible + 1
+  .
+  i = top
+  while (i < count and i < top + visible):
+    entry = entries at(i)
+    mark = "  "
+    if (i == index):
+      mark = "> "
+    .
+    line = mark + (entry /name)
+    if ((entry /kind) == "directory"):
+      line = line + "/"
+    .
+    if ((entry /size) != nil):
+      line = line + "  -  " + entry /size string + " bytes"
+    .
+    view = view + "\n" + line
+    i = i + 1
+  .
+  if (count == 0):
+    view = view + "\n(empty)"
+  .
+  TUI show(view)
+.
+
+refresh = ():
+  entries = Directory(path()) entries | collect
+  count = entries length
+  if (index >= count):
+    index = count - 1
+  .
+  if (index < 0):
+    index = 0
+  .
+  draw()
+.
+
+preview = (entry):
+  source = File(path() + "/" + (entry /name), "r") catch (err):
+    parts = (title, " - ", entry /name, "\n\n(cannot open: ", err /message string, ")\n\nj/k/u/r to return")
+    TUI show(parts join "")
+    nil
+  .
+  if (source == nil):
+    return nil
+  .
+  failed = false
+  head = source read(512) catch (err):
+    source close
+    failed = true
+    parts = (title, " - ", entry /name, "\n\n(cannot read: ", err /message string, ")\n\nj/k/u/r to return")
+    TUI show(parts join "")
+    nil
+  .
+  if (failed):
+    return nil
+  .
+  source close
+  body = head
+  if (body == nil):
+    body = "(empty file)"
+  .
+  parts = (title, " - ", entry /name, "\n\n", body, "\n\nj/k/u/r to return")
+  TUI show(parts join "")
+.
+
+TUI on (key):
+  if (key == "j" and index < count - 1):
+    index = index + 1
+    draw()
+  . elsif (key == "k" and index > 0):
+    index = index - 1
+    draw()
+  . elsif (key == "\n" and count > 0):
+    entry = entries at(index)
+    if ((entry /kind) == "directory"):
+      stack push(entry /name)
+      index = 0
+      refresh()
+    . else:
+      preview(entry)
+    .
+  . elsif (key == "u" and stack length > 0):
+    stack pop
+    index = 0
+    refresh()
+  . elsif (key == "r"):
+    refresh()
+  . elsif (key == "\u001b"):
+    TUI close
+  .
+.
+
+if (ARGV length > 0):
+  stack push(ARGV at 0)
+.
+refresh()

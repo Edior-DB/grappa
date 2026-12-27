@@ -1,0 +1,61 @@
+# report.pn — a small report over numbers from ARGV.
+#
+# Demonstrates cups and catch together (verified in both the
+# interpreter and native mode):
+#   · `load "stats" as stats` binds the cup; only its exported
+#     names (Mean, Spread) are visible — `sum` stays private.
+#   · cup pre-binding lets the exported `Mean` call the later
+#     private lowercase `sum`, so real values print below.
+#   · `toNumber` raises on bad input; the catch supplies -1.
+#   · the cup's own division by zero on empty input is caught.
+#   · an empty invocation raises a record the top handler turns
+#     into usage text.
+#
+# Run:  grappa run report.pn -- 4 8 15 16 oops 42
+# Run:  grappa run report.pn          (no arguments: usage)
+
+load "stats" as stats
+
+toNumber = (word):
+  n = word number
+  if (n == nil):
+    raise("not a number: " + word)
+  .
+  n
+.
+
+numbers = ()
+i = 0
+while (i < ARGV length):
+  n = toNumber(ARGV at(i)) catch -1
+  if (n >= 0):
+    numbers push(n)
+  . else:
+    ("skipping " + ARGV at(i)) say
+  .
+  i = i + 1
+.
+
+run = ():
+  if (numbers length == 0):
+    problem = (reason="no valid numbers", usage="grappa run report.pn -- 4 8 15")
+    raise(problem)
+  .
+  mean = stats Mean(numbers) catch (err):
+    "unavailable (" + err /message string + ")"
+  .
+  spread = stats Spread(numbers) catch (err):
+    "unavailable (" + err /message string + ")"
+  .
+  ("mean: " + mean string + ", spread: " + spread string)
+.
+
+result = run() catch (err):
+  if (err /kind == "Raise"):
+    "usage: " + err /value at "usage"
+  . else:
+    "unexpected failure: " + err /message string
+  .
+.
+
+result say

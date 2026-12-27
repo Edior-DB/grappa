@@ -1,0 +1,213 @@
+# generate.pn — Still, the Grappa site generator (plans/site.md, site/README.md).
+#
+#   still BOOK.md docs _site
+#   still -- BOOK.md docs _site
+#
+# Reads the book, splits its numbered chapters into docs/ (one Markdown file
+# per chapter, with front matter Publii's Markdown editor reads), counts the
+# grappa examples each chapter holds, and writes a page through the markup
+# cup. docs/ and _site/ must already exist: the generator creates files,
+# not directories, and fails loudly with `could not open file` otherwise.
+#
+#   still -h, still --help  this usage, on stdout, exit 0
+#   still                  the usage on stderr, exit 1
+#
+# Two arguments are allowed as a shorthand for the full three: the site
+# path defaults to `<docs>/../_site`, so `still BOOK.md docs` works from a
+# build directory. `--` is optional and skipped when present.
+
+load "cups/scan" as scan
+load "cups/markup" as m
+
+usage = "usage: still BOOK.md DOCS SITE\n       still BOOK.md DOCS      (SITE defaults to DOCS/../_site)\n\nSplits the book's numbered chapters into DOCS/<slug>.md with front matter,\ncounts the grappa examples each chapter holds, and writes a page into SITE.\nBoth directories must exist; `make site` builds this\ngenerator to build/generate and makes them first.\n"
+
+args = ()
+ARGV each(word):
+  if (word cmp("--") != 0):
+    args push(word)
+  .
+.
+first = args at(0)
+if (first == nil or first cmp("-h") == 0 or first cmp("--help") == 0):
+  if (first == nil):
+    "still: missing arguments" say
+    usage say
+    "usage" raise
+  .
+  usage say
+  0 say
+  return 0
+.
+book_path = args at(0)
+docs_path = args at(1)
+site_path = args at(2)
+if (site_path == nil):
+  site_path = docs_path + "/../_site"
+.
+if (docs_path == nil):
+  "still: expected BOOK.md and DOCS" say
+  usage say
+  "usage" raise
+.
+
+# Lines(text): every line without its terminator.
+Lines = (text):
+  pieces = scan Split(text, "\n")
+  out = ()
+  pieces each(line):
+    last = line length
+    if (last > 0 and line(last - 1) == "\r"):
+      last = last - 1
+    .
+    out push(line slice(0, last))
+  .
+  out
+.
+
+# Starts(line): whether a line opens a numbered chapter ("## 1. …").
+ChapterLine = (line):
+  if (scan Starts(line, "## ")):
+    return scan Index(line, ".", 3) > 3
+  .
+  false
+.
+
+# Lower(c): the ASCII lowercase of a character. Grappa's `and` in a
+# condition position treats any one-element tuple as true, so the ranges
+# are nested `if`s rather than `a >= 0 and a <= 0`.
+Lower = (c):
+  upper = c cmp("A") >= 0
+  if (upper):
+    upper = c cmp("Z") <= 0
+  .
+  if (upper):
+    lowered = c ord + 32
+    return lowered chr
+  .
+  c
+.
+
+# Slug(text): a lowercase, hyphen-separated anchor.
+Slug = (text):
+  out = ""
+  pending = false
+  i = 0
+  while (i < (text length)):
+    c = Lower(text(i))
+    lower = c cmp("a") >= 0
+    if (lower):
+      lower = c cmp("z") <= 0
+    .
+    digit = c cmp("0") >= 0
+    if (digit):
+      digit = c cmp("9") <= 0
+    .
+    if (lower or digit):
+      if (pending):
+        if ((out length) > 0):
+          out = out + "-"
+        .
+      .
+      pending = false
+      out = out + c
+    . else:
+      pending = true
+    .
+    i = i + 1
+  .
+  out
+.
+
+# Title(line): "## 8. Classes" → "Classes".
+Title = (line):
+  body = line slice(3, line length)
+  dot = scan Index(body, ".", 0)
+  if (dot >= 0):
+    return scan Trim(body slice(dot + 1, body length))
+  .
+  scan Trim(body)
+.
+
+readFile = (path):
+  file = File(path string, "r")
+  text = file read(1073741824)
+  file close
+  text string
+.
+
+writeFile = (path, text):
+  file = File(path string, "w")
+  file write(text)
+  file close
+.
+
+# ExampleCount(text): the `grappa` fences a chapter body holds.
+ExampleCount = (text):
+  count = 0
+  Lines(text) each(line):
+    trimmed = scan Trim(line)
+    if (trimmed cmp("```grappa") == 0):
+      count = count + 1
+    .
+  .
+  count
+.
+
+# The run: every chapter from its heading to the next, split into a docs
+# file with front matter and a report line.
+main = ():
+  lines = Lines(readFile(book_path))
+  starts = ()
+  i = 0
+  while (i < (lines length)):
+    line = lines at(i)
+    if (ChapterLine(line)):
+      title = Title(line)
+      dot = scan Index(line, ".", 3)
+      if (dot > 3):
+        if (scan Index(title, ":", 0) < 0):
+          starts push(i)
+        .
+      .
+    .
+    i = i + 1
+  .
+  chapters = ()
+  k = 0
+  while (k < (starts length)):
+    from = starts at(k)
+    to = lines length
+    if (k + 1 < (starts length)):
+      to = starts at(k + 1)
+    .
+    title = Title(lines at(from))
+    slug = Slug(title)
+    body = ""
+    j = from + 1
+    while (j < to):
+      body = body + (lines at(j)) + "\n"
+      j = j + 1
+    .
+    order = k + 1
+    front = "---\ntitle: \"" + title + "\"\nslug: \"" + slug + "\"\norder: " + (order string) + "\n---\n\n"
+    chapters push((title, slug, front + body, ExampleCount(body)))
+    k = k + 1
+  .
+  n = chapters length
+  ("chapters: " + (n string)) say
+  examples = 0
+  chapters each(chapter):
+    title = chapter at(0)
+    slug = chapter at(1)
+    body = chapter at(2)
+    count = chapter at(3)
+    writeFile(docs_path + "/" + slug + ".md", body)
+    examples = examples + count
+    (title + " → " + slug + " (" + (count string) + ")") say
+  .
+  ("examples: " + (examples string)) say
+  probe = m Page("Probe", (): m H1((), "Hello").)
+  writeFile(site_path + "/probe.html", probe)
+.
+
+main()

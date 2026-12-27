@@ -1,0 +1,21 @@
+# driver.pn — uses the hand-written Counter cup (counter.cup beside this file).
+#
+# Build counter.cup from counter.zig first (see its header comment), then:
+#   grappa run examples/extensions/driver.pn
+#   grappa run-native examples/extensions/driver.pn
+
+load "counter" as c
+
+c ?Counter say
+counter = c Counter(9)
+counter inc say
+counter inc say
+counter get say
+
+i = 0
+while (i < 2000):
+  junk = (i, i, i)
+  i = i + 1
+.
+counter inc say
+counter get say

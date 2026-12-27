@@ -1,0 +1,9 @@
+/build/
+/.zig-cache/
+/zig-out/
+__pycache__/
+*.pyc
+/docs/
+/_site/
+/data.txt
+/AGENTS.md

@@ -1,0 +1,143 @@
+# Zig cups: extensions written in Zig
+
+A **cup** is a module Grappa loads by name. One is written in Grappa
+(`examples/cups/stats.pn`); this page is about the other kind, a cup
+written in Zig and made available to a Grappa program. The normative
+contract is `plans/extension-api.md`; this page is the guide.
+
+`examples/extensions/counter.zig` is the worked example, and
+`test_compiled_cups` / `test_static_extensions` pin both routes in the
+gate.
+
+## Two routes, one registration function
+
+| Route | Built by | Loaded by | Boundary |
+| --- | --- | --- | --- |
+| **dynamic** | `grappa build-cup counter.zig -o counter.cup` | `load "counter" as c` | `dlopen`; the cup exports `grappa_cup_abi` and `grappa_cup_init` |
+| **static** | `grappa build driver.pn --ext counter.zig -o driver` | linked into the executable | in-process; the cup exports `grappa_ext_register` |
+
+The dynamic route is a real ELF shared object (`-dynamic` is mandatory:
+only `export fn` lands in `.dynsym`). The static route is the same source
+with no ABI token crossing — one runtime copy, shared `Failure!Value`
+errors. `--ext` is valid for `build`, `run-native`, and `emit`; a spec is
+`PATH` or `name=PATH`, and the name must match the `load` literal.
+
+## The ABI token
+
+A dynamic cup embeds its own copy of the runtime sources, and the host
+checks that both were built from the same sources and the same Zig
+version. The token is a comptime hash in `runtime.zig`:
+
+```zig
+pub export fn grappa_cup_abi() c_int {
+    return @bitCast(rt.abi_token);
+}
+```
+
+A mismatch is refused before any cup code runs, naming both tokens and
+the remedy:
+
+```
+cup 'foo.cup' was built for a different Grappa ABI (expected 9f3ac217, got 41bd08e2); rebuild it with this Grappa version
+```
+
+The rule that follows: a `.cup` is rebuilt whenever the host is rebuilt,
+with the same Zig version. Cross-toolchain cups are not supported (the
+ABI v2 sketch in `plans/extension-api.md` §8 is trigger-gated).
+
+## The callback ABI
+
+A dynamic cup's callbacks cross `dlopen`, where Zig error unions and
+slices cannot pass by value. They use a C-ABI status code instead:
+
+```zig
+fn incBody(ctx: *rt.Context, env: ?*rt.Env, self: *const rt.Value,
+           args: [*]const rt.Value, len: usize, out: *rt.Value) callconv(.c) c_int {
+    const next = rt.binary(ctx, .plus, rt.getPath(self.*, "count"), .{ .integer = 1 })
+        catch |err| return rt.status(err);
+    rt.setPath(ctx, self.*, "count", next) catch |err| return rt.status(err);
+    out.* = next;
+    return 0;
+}
+```
+
+`rt.status(err)` maps `Runtime`/`Cancelled`/`Io`/`OutOfMemory` to
+`1`/`2`/`3`/`4`; `0` is success. The diagnostic rides in `ctx.message`,
+set by `ctx.fail` / `ctx.failFmt`. Arguments arrive already bound as
+`rt.Value`; `rt.argValue(args, index, default)` reads one positionally.
+The static route uses the plain `rt.Failure!Value` signature instead.
+
+## Registering names
+
+Registration runs with the cup's fresh map active, and what it defines is
+what the cup exports:
+
+```zig
+fn register(ctx: *rt.Context) rt.Failure!void {
+    const env = try rt.makeEnv(ctx, null, 0);
+    const ctor = try rt.makeClosure(ctx, .{ .external = counterInit }, env, &.{
+        .{ .name = "start", .optional = true, .default = .{ .integer = 0 }, .type_name = "" },
+    });
+    const counter = try rt.class(ctx, .nil, ctor);
+    try rt.define(ctx, ctx.lobby, "Counter", counter);
+    _ = try rt.installMethod(ctx, counter, "inc", try rt.makeClosure(ctx, .{ .external = incBody }, env, &.{}));
+}
+```
+
+- `rt.class(ctx, .nil, ctor)` — a class with `Object` as parent; pass an
+  existing class value to derive.
+- `rt.installMethod(ctx, class, name, closure)` — installs with a duped
+  key, safe for a computed name.
+- `rt.define(ctx, ctx.lobby, name, value)` — a cup global, exported by
+  default when the cup lists no `export`.
+- `rt.makeEnv(ctx, parent, locals)` — captured state for the closures.
+
+A cup with an `export` list (or `build-cup` from a Grappa file) restricts
+what the importer sees; a hand-written cup that defines only what it
+wants to publish needs none.
+
+## The blessed surface
+
+From `plans/extension-api.md` §5 — everything else in the runtime is
+private and may change behind the ABI token.
+
+- **values**: `Context`, `Value`, `Env`, `Frame.prepare`, `Roots`,
+  `Parameter`, `Argument`, `Failure`
+- **construct**: `rt.class`, `rt.makeClosure`, `rt.makeEnv`, `rt.define`,
+  `rt.object`, `rt.list`, `rt.push`, `rt.put`, `rt.installMethod`
+- **operate**: `rt.send`, `rt.call`, `rt.getPath`, `rt.setPath`,
+  `rt.binary`, `rt.unary`, `rt.arity`, `rt.is`, `rt.truth`,
+  `rt.equal`, `rt.text`, `rt.copyText`, `rt.copyBytes`, `rt.ownBytes`,
+  `rt.at`, `rt.hasMessage`, `rt.recover`, `rt.argValue`
+- **register**: `rt.abi_token`, `grappa_cup_abi`, `grappa_cup_init`,
+  `grappa_ext_register`, `rt.cupSetLocals`, `rt.cupRestrictExports`,
+  `rt.StaticCup`, `rt.entryStatic`, `rt.loadStaticCup`
+- **errors**: `ctx.fail`, `ctx.failFmt`, `rt.status`
+
+Not API: `Object.Payload` internals beyond those helpers,
+`builtin_names`, collector internals, and `Kind` (parent classes with
+`rt.class(ctx, .nil, …)` instead of naming a kind).
+
+## Building
+
+```sh
+# dynamic: the cup carries the runtime's ABI token
+build/grappa build-cup examples/extensions/counter.zig -o counter.cup
+
+# static: linked into one executable
+build/grappa build examples/extensions/driver.pn \
+    --ext examples/extensions/counter.zig -o driver
+```
+
+The hand-written route in `counter.zig`'s header stages `src/*.zig` beside
+the cup and runs `zig build-lib counter.zig -dynamic -lc -lncursesw
+-ltinfo -O ReleaseSafe -femit-bin=counter.cup`; cups link the same
+libraries as programs, because a cup never runs the terminal loop and the
+duplicated module state is never read.
+
+## Checking
+
+`grappa check driver.pn` binds a cup's importer, so a static extension
+driver is checked like any program. A cup source on its own is not a
+program unit (`export is only valid in a loaded file/cup`), which is why
+the fixtures check through an importer.

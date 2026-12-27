@@ -1,0 +1,374 @@
+# Grappa
+
+Grappa is a Zig interpreter for classic Potion. It parses source, resolves lexical names, and evaluates syntax tree nodes directly in the same process. Interpreted scripts need no Zig installation at execution time. An optional ahead-of-time compiler uses the same object runtime to build native executables.
+
+New to the language? [The Grappa Book](BOOK.md) is a hands-on, example-driven guide — every example in it runs. This README stays the build/usage and feature reference.
+
+## Design and implementation
+
+The design is human: the language, its semantics and what is built next are the maintainers', who decide and review. The implementation is done by AI assistants working to that design, one specified unit at a time, with every landing gated by the full test suite.
+
+## Build and run
+
+The project is built and tested on Linux with Zig 0.17.1 and uses libc. Run these commands from the repository root.
+
+```sh
+make
+build/grappa -I -e 'double = (x): x * 2.
+double(21)'
+build/grappa run script.pn -- first-argument
+build/grappa run-native script.pn
+build/grappa build script.pn -o ./script
+./script -I
+make test
+make test-quick
+```
+
+`test` runs everything, including the native-compiler fixtures and the pty
+suite. `test-quick` runs the interpreter-only half (no `run-native` or
+`build` fixtures, interpreted TUI runs only); set
+`GRAPPA_TEST_FILTER=<substring>` to run a single fixture, which finishes in
+seconds. Use `test-quick` for the inner loop and `test` before a commit.
+
+`grappa script.pn`, `run`, and `-e` interpret by default. `check` validates syntax and lexical bindings. `-I` prints the returned value.
+
+`run-native` compiles a temporary native executable and launches it. `build` saves a native executable, and `emit` prints the generated Zig. Set `GRAPPA_ZIG` to use a different compiler path for `run-native` and `build`.
+
+Both modes share classes, metaclasses, messages, object paths, closures, collections, file I/O, object pipelines, and the garbage collector. In the interpreter, `eval` accepts computed strings and `load` accepts computed `.pn` paths. Native compilation embeds literal source imports and literal string `eval`. Open compatibility work is continuations (parked; see `NEXT_SESSION.md`); two library differences are frozen by decision — collections compare by identity and a table keeps its keys in insertion order (`plans/compat-remediation.md`).
+
+Set `ORIGINAL_POTION` to the absolute path of the original executable when running the tests to compare shared fixtures.
+
+Use `|>` for integer bitwise OR. For example, `5 |> 2` returns `7`. Infix `|` connects pipeline stages. Update legacy infix bitwise `|` expressions to use `|>`. [Operator syntax](plans/object-pipelines.md#source-and-syntax)
+
+## Relational algebra
+
+`extend relalg` attaches relational methods to a named table, a record instance, or a tuple of records. It returns the receiver, and aliases to that receiver see the same methods. Extending a user-defined class opts in its future instances, including instances of derived classes.
+
+```grappa
+sales = ((region="north", amount=7), (region="south", amount=2),
+         (region="north", amount=5))
+sales extend relalg
+sales sum("region", "amount", "total") say
+```
+
+This prints `((region=north, total=12), (region=south, total=2))`. A single table or instance is a one-row relation. A tuple must have the same named columns on every row. Table column names must be strings. Derived relations keep their known columns when empty.
+
+| Method | Result |
+| --- | --- |
+| `select("a", "b")` or `project("a", "b")` | Tables with the requested columns in that order. A tuple of names can also be passed as one argument. |
+| `filter (row): ... .` or `where (row): ... .` | Original rows for which the predicate is true under Grappa's truth rules. |
+| `rename("old", "new")` | Tables with the named column replaced. |
+| `join(other, "key")` and `leftjoin(other, "key")` | Equality joins. Supply a third argument for a different right key. Equal-named join keys appear once. Rename other conflicting columns first. `nil` keys never match. Left joins fill missing right values with `nil`. |
+| `cross(other)` | Every pair of rows, with disjoint column names. |
+| `union(other)`, `intersect(other)`, `difference(other)`, `distinct` | Set operations by named field values using Grappa equality. Keep the first matching row's identity and order. |
+| `count`, `sum("amount")` | Scalar row count or numeric total. `count("group")` and `sum("group", "amount")` return grouped rows. An optional final name replaces the default `count` or `sum` column. |
+
+Relation results carry `relalg` so they can be used in another operation. On an extended receiver, `filter`, `join`, and `count` use their relational meanings. Filtering, projection, and joins preserve duplicates. Joins emit left rows in input order and matching right rows in right input order. Grouped results follow first-seen key order. The first implementation materializes rows and uses pairwise comparisons for joins and set membership.
+
+## Object pipelines
+
+`|` connects a value or cursor to left-to-right stages. `where(block)` passes through the original object on a true result. `map(block)` emits one value per input, including `nil`. `flatmap(block)` emits the values from a cursor returned by the block. `take(n)` stops after at most `n` values. `collect` returns a tuple and `count` returns the number of values. Both consume the cursor.
+
+`items(values)` expands a tuple and snapshots its membership. Passing a tuple directly sends it as one value. Transform stages produce a one-shot cursor. Run `cursor close` to discard it explicitly. A sink closes the cursor chain on completion or error, and `take` closes upstream as soon as its limit is reached.
+
+On Linux, `Directory(path) entries` returns a cursor that opens a directory on first demand. Each result is a `FileInfo` snapshot with `/name`, `/path`, `/kind`, `/size`, and `/modified`. Sizes are bytes for regular files, and timestamps are Unix seconds. Unavailable metadata is `nil`. Entries arrive in filesystem order.
+
+```grappa
+files = Directory(".") entries |
+  where((entry): entry /kind == "file".) |
+  take(5) |
+  collect
+
+files extend relalg
+files select("name", "size") say
+```
+
+## Shell objects
+
+`Path` is an immutable path value holding bytes, performing no I/O. Construct it from a string or another `Path`; its messages are `name` (the final component as a string), `parent` (a new `Path`), `join(other)`, `normalize` (lexical only, no filesystem access), and `resolve`, which takes an explicit base path or resolves against the process working directory. Relative paths stay relative until `resolve` chooses a base. Two `Path` values are equal when their bytes are equal, and a `Path` renders as its raw bytes, so it can go where a string goes: `File(path, mode)`, `Directory(path)`, a command's `cwd`, and `gitStatus`'s `directory` all accept one.
+
+```grappa
+draft = Path("notes") join("draft.txt")
+draft normalize say
+File(draft, "r") read(5) say
+```
+
+A `Directory` can stat and open entries relative to its own handle. `Directory stat(name)` returns the same `FileInfo` snapshot as enumeration and never follows the final symlink; `Directory open(name, mode)` returns a `File` opened through the directory, with the same mode grammar as `File`. Each call opens the directory transiently and keeps no handle, so a partial enumeration cannot leak one.
+
+`Process(pid)` is a lazy, read-only process reference. `/pid` is the stored pid and `/start` is the kernel start identity captured by the first successful `snapshot`. `snapshot` re-reads `/proc/<pid>/stat` and returns a named table with `pid`, `name`, `state`, `parent`, and `start`; a pid that no longer resolves fails with `no such process`, and a reused pid fails with `process pid was reused`. `Process all` is a lazy cursor over every process in ascending pid order, skipping entries that vanish mid-enumeration; its snapshot tables can `extend relalg` like any named records. Launching, signaling, and reaping stay with the CLI.
+
+```grappa
+rows = Process all | take(50) | collect
+rows extend relalg
+rows select("pid", "name") say
+```
+
+A `File` or a command pipe endpoint is also a byte source with borrowing adapters. `lines` returns a lazy cursor of byte-accurate strings — LF split, one trailing CR dropped, a final unterminated line emitted — and `jsonLines` decodes one JSON value per line, including named tables and tuples; a malformed line fails with `invalid JSON in jsonLines at line N`, and a line over 8 MiB fails either adapter. The cursor borrows the parent handle: early `take` or `cursor close` discards read-ahead but leaves the file open, an endpoint that reads to EOF follows the stream's own close rules, and the parent keeps its position wherever the adapter's reads put it.
+
+```grappa
+file = File("log.txt", "r")
+first_two = file lines | take(2) | collect
+rows = File("events.jsonl", "r") jsonLines | collect
+```
+
+[Shell objects specification](plans/shell-objects.md) defines these objects, their exact failure strings, and the §9 borrow contract.
+
+## Script arguments
+
+Put launcher options such as `-I` and `--tui` before the source. With `run` and `run-native`, arguments after the file name or `-e` source go to the script as strings in the zero-indexed `ARGV` tuple. An optional leading `--` marks the start of the arguments. Use `-- --` to pass a literal `--` as the first script argument.
+
+Read an argument with `ARGV at 0` or use `ARGV at(i)` for a computed index. Classic Potion also supports the tuple-call shorthand `ARGV(i)`.
+
+```grappa
+if (ARGV at 0 == "--help"):
+  "Usage: report.pn FILE" say
+. elsif (ARGV length == 1):
+  ARGV at 0 say
+. else:
+  "Expected one file name" say
+.
+```
+
+Save this as `report.pn`. Run `grappa report.pn --help` to display the script's usage or `grappa report.pn 'report draft.txt'` to pass a file name. When launching an executable made with `build`, use `./report -- --help` to pass `--help` to the script.
+
+## Cups
+
+`load "stats" as stats` loads a file into a fresh cup scope and binds `stats` to the cup object; bare `load "stats"` keeps the classic lobby-merge behavior. A cup is an ordinary object whose sends resolve only the names it publishes: an `export Mean, Spread` statement lists them (cup globals or top-level lowercase bindings), and a cup with no `export` publishes every cup global while its scratch locals stay private. Names the cup does not export read back `nil`, even when the importer defines a same-named lobby global, and a cup miss never falls through to the lobby.
+
+```grappa
+Mean = (values):
+  sum(values) / (values length)
+.
+
+sum = (values):
+  total = 0
+  values each(v): total = total + v.
+  total
+.
+```
+
+Cup units are pre-bound, so an exported function may call a helper defined later in the file, and sends to exported closures run with the cup as their receiver. Exported lowercase bindings read their live top-level slot, so later writes stay visible. Two `load … as` aliases of one path share a single cup object, and the first load of a path decides its kind for the whole process: loading bare first and then `as` wraps the bare execution (its exported view is the program globals, filtered by the export list), while a cup first means a later bare load returns the cup's result and merges nothing. Cyclic loads and missing files use the bare-load diagnostics (`cyclic source load` / `cyclic literal load` in native mode, `could not load Grappa source`).
+
+`export` is only valid in a loaded file, so `grappa check` on a cup file alone fails by design — check its importer instead. `examples/cups/` is a worked example in both modes, and `tests/compatibility.py::test_cups` pins all of the above.
+
+## Compiled cups
+
+A cup can also be a compiled shared library. `grappa build-cup stats.pn -o stats.cup` compiles a `.pn` cup into a `.cup` (default output is the source stem plus `.cup` in the current directory). A `.cup` is an ELF shared object exporting two ABI symbols; the interpreter and generated executables load it through `dlopen` with `RTLD_LOCAL | RTLD_NOW` and cache it by resolved path.
+
+Compiled cups use the same cup rules as source cups: `load "stats" as stats` binds a cup object, bare `load "stats"` returns the cup object too, and the source's `export` list or default-all view, plus its top-level local table, carry into the loaded cup. Resolution prefers a sibling `.cup` over `.pn` for an extensionless name, so `load "stats"` uses `stats.cup` when both exist (a decoy `stats.pn` is ignored); an explicit `load "stats.cup"` or an absolute path loads exactly that file. A missing extensionless name still reports `could not load Grappa source`.
+
+With `stats.cup` beside `report.pn`, both `grappa run report.pn -- 4 8 15 16 oops 42` and `grappa run-native report.pn -- 4 8 15 16 oops 42` load the compiled cup and print `(skipping oops)` then `(mean: 17, spread: 176)`. `grappa check` on a script whose literal load resolves a compiled cup succeeds: the library is opaque to the checker, so there is no source to bind-validate.
+
+A `.cup` need not come from Grappa source. [ZIG-CUPS.md](ZIG-CUPS.md) is the guide to writing one in Zig — the two routes, the ABI token, the callback status ABI, the blessed runtime surface, and the build commands. `examples/extensions/counter.zig` is a hand-written extension against the runtime SDK: it exports `grappa_cup_abi` (the runtime ABI token) and `grappa_cup_init`, and registers a `Counter` class using `rt.makeClosure` with `.external` bodies, `rt.installMethod`, and `rt.argValue`. Build it by staging the runtime sources beside `counter.zig` in a temporary directory and running:
+
+```sh
+zig build-lib counter.zig -dynamic -lc -lncursesw -ltinfo -O ReleaseSafe -femit-bin=counter.cup
+```
+
+`examples/extensions/driver.pn` loads `counter.cup` (`load "counter" as c`), instantiates `Counter`, increments it twice, and survives a GC churn loop; `grappa run` and `grappa run-native` both print `true`, `10`, `11`, `11`, `12`, `12`. See [plans/extension-api.md](plans/extension-api.md) for the full authoring contract.
+
+The loader checks the ABI token before running any cup code; a mismatch fails with a diagnostic naming both tokens and the remedy, for example:
+
+```
+cup '.../abiv2.cup' was built for a different Grappa ABI (expected 38ff41c5, got deadbeef); rebuild it with this Grappa version
+```
+
+A library missing the token symbol reports `does not export grappa_cup_abi`, and an init failure surfaces the extension's diagnostic at the `load` site. `tests/compatibility.py::test_compiled_cups` pins the hand-written extension, source compilation, sibling preference, both execution modes, error diagnostics, and check mode.
+
+For trusted, bundled extensions there is also a static route that links the Zig module into a generated executable instead of loading a `.cup`. `examples/extensions/counter.zig` exports both the C-ABI pair (`grappa_cup_abi`, `grappa_cup_init`) and the static entry `grappa_ext_register(ctx) rt.Failure!void`, sharing one `register` body. With `counter.zig` and `driver.pn` beside each other:
+
+```sh
+grappa build driver.pn --ext counter.zig -o driver
+./driver
+```
+
+prints the same `true`, `10`, `11`, `11`, `12`, `12` sequence. `--ext` is repeatable, accepts `name=PATH` (the default registry name is the file stem), and is valid for `build`, `run-native`, and `emit`; for example `grappa run-native driver.pn --ext counter.zig` and `grappa emit driver.pn --ext counter.zig`. The extension is copied beside the generated program as `ext_0.zig` and called through `rt.entryStatic`; a literal `load "counter"` resolves through `rt.loadStaticCup`, and the static registry wins over sibling `.cup` and `.pn` files. There is a single runtime copy, so no ABI token or C-ABI error shim is involved. Registration failures surface at the `load` site and a built executable exits nonzero with the message; a missing `--ext` file fails like a missing script (`grappa: PATH: FileNotFound`). `tests/compatibility.py::test_static_extensions` pins the built and `run-native` outputs, precedence over a decoy `.pn`, `name=PATH`, failure diagnostics, and `emit` output. See [plans/extension-api.md](plans/extension-api.md) §7 for the static contract.
+
+## Error handling
+
+Failures use the same path as Zig error unions: an operation that can fail keeps failing until a `catch` expression handles it, and an uncaught failure still prints `path:line:column: message` and exits nonzero. `catch` binds tighter than assignment, so the recovered value is what gets assigned:
+
+```grappa
+ratio = (100 / (ARGV at 0 integer)) catch 0
+result = cli run(command) catch (err):
+  log push("failed: " + err /message)
+  nil
+.
+```
+
+The right side is an ordinary expression. A closure receives the error record as its only argument; any other value is used as the fallback. A successful left side never evaluates the handler. Raise your own failure with `raise "message"` for a string literal or `raise(value)` for any computed value — a spaced identifier chains instead of passing, so keep the parentheses — including from inside a handler:
+
+```grappa
+retry = (n): raise(n) catch (err): err /value + 1..
+```
+
+The record exposes `/kind` (`"Runtime"`, `"Io"`, or `"Raise"`), `/message`, `/path`, `/line`, `/column`, `/value`, and `/cause` (`nil` today). TUI cancellation and out-of-memory failures are never caught: `Cancelled` and `OutOfMemory` pass through `catch`, so `q` still closes the session and reaps child processes. Both the interpreter and `run-native` produce the same records. See [plans/errors.md](plans/errors.md) for the full design.
+
+## External commands
+
+On Linux, `shell` is a built-in `CLI` receiver with the `systemCLI` mixin. Send it a command name followed by its arguments.
+
+```grappa
+shell ls -l my_folder
+shell cat "report draft.txt"
+```
+
+An unknown message on a `CLI` receiver launches the command. Defined methods such as `extend` and `run` use ordinary Grappa dispatch, and in command form the shell command namespace resolves ahead of incidental Grappa builtins and globals. Bare command arguments are literal words. Use quotes for empty arguments or words containing spaces or Grappa delimiters such as `,` and `|`. Use parentheses for computed arguments, as in `shell cat(ARGV at 0)`. The program receives an argument vector directly, so its argv matches Bash's for quoted names, empty arguments, `--`, and punctuation.
+
+The command name can be a `PATH`-resolved executable name, an absolute or relative path, or a script, as in `shell /usr/bin/true`, `shell ./build.sh`, `shell true`, `shell false`, or `shell [ -f report.pn ]`. A quoted name forces command dispatch, so `shell "run" …` launches a program named `run` even though `run` is a CLI control.
+
+Known Bash builtins such as `cd`, `read`, `printf`, `test`, `[`, `true`, and `false` run through `bash -c '<name> "$@"'` so they follow Bash's own argument handling, input, and exit status, while the child still receives the exact argv. A child terminated by a signal on a Bash-routed path reports Bash's `128+signal` exit code instead of the raw signal. Invoke `shell bash -c '…'` directly for shell expansion, byte pipes, or compound syntax.
+
+Create a CLI receiver with options to capture output or set other defaults. `CLI()` selects interface version 1.
+
+```grappa
+tools = CLI(options=(stdout="capture", stderr="capture"))
+tools extend systemCLI
+result = tools cat "report draft.txt"
+if (result /exitCode == 0):
+  result /stdout print
+.
+```
+
+Set `cwd` for the child's working directory and `env` to override its environment. An environment value of `nil` removes that variable. The runner resolves a program name using the child's effective `PATH` from its working directory.
+
+Set `stdin`, `stdout`, or `stderr` to a `File`, `"inherit"`, or `"discard"`. For stdout and stderr, `"capture"` returns the stream as `Bytes`. `captureLimit` sets the maximum bytes per captured stream and defaults to 8 MiB. The default stream policy is inherit in headless mode and discard in TUI mode. The CLI borrows redirected files and leaves them open.
+
+Command sends wait for the child and return a `CommandResult` with `/pid`, `/exitCode`, `/signal`, `/stdout`, and `/stderr`. A normal nonzero exit sets `/exitCode`. Termination by a signal sets `/signal` to its Linux number. Uncaptured streams are `nil`. Failed launches and capture overflow produce runtime errors.
+
+For per-command settings, `shell run(Command(program, argv, options))` takes a command descriptor. Pass a tuple of strings as `argv`. `command argv` returns a copy of the stored tuple. [CLI plan](plans/cli.md)
+
+### Receiver Bash context
+
+Each `CLI` receiver keeps its own Bash context. `cd`, `export`, `unset`, and `source` on a receiver persist its working directory and environment overrides, so later commands on the same receiver see them. The Grappa process's own working directory and environment are untouched, and separate receivers keep separate state.
+
+```grappa
+tools = CLI(options=(stdout="capture", stderr="capture"))
+tools extend systemCLI
+tools cd "build"
+tools export "FORMAT=wide"
+listing = tools ls
+```
+
+A failing state command leaves the receiver unchanged and returns Bash's exit status with its diagnostic in `/stderr`. Once a receiver holds Bash state, its bare commands run under Bash's execution rules, so functions defined by `source` resolve too. Only functions the sourced file marks with `export -f` persist on later commands; plain unexported functions do not survive the receiver's `env -0` capture.
+
+`exit` and `read` act on the context the same way. `shell exit` (or `shell exit 3`) ends the receiver's Bash context, so later commands start fresh, and reports the status. `shell read name` reads one line from the receiver's stdin policy and exports `name` into the context, so later commands see `$name`; at end of input nothing changes and the status is 1. Cancelling an invocation — `job cancel`, or closing a TUI — kills the whole process tree it started rather than only the direct child, so a background job left behind by a sourced script does not outlive the cancellation.
+
+### Streaming commands
+
+Send `streaming` before a command to get a `CommandInvocation` as soon as the executable starts.
+
+```grappa
+job = shell streaming cat
+job /stdin write("hello\n")
+job /stdin close
+chunk = job /stdout read(4096)
+while (chunk != nil):
+  chunk print
+  chunk = job /stdout read(4096)
+.
+result = job wait
+```
+
+`/stdin` accepts strings and `Bytes`. `write` returns the number of bytes accepted, which can be short if the child closes its input. `/stdout` and `/stderr` read up to the requested number of bytes and return `nil` at EOF. Closing stdin sends EOF. Closing an output stream discards its queued bytes and closes that pipe.
+
+`wait` closes stdin, reaps the child, and returns a `CommandResult`. Unread bytes from piped outputs remain available through their stream objects. The result has `Bytes` fields for streams configured with `"capture"`. `shell start(Command(program, argv, options))` starts a streaming invocation with per-command settings. Each stream defaults to a pipe, and explicit settings can capture, discard, inherit, or redirect streams to files.
+
+Reads, writes, and waits service both output pipes on the script thread. `captureLimit` bounds the unread queue for each piped output and the full buffer for each captured output. Consume both outputs as needed or redirect one of them. `job cancel` and `job close` close the pipes and terminate and reap an active child. Closing the TUI also cancels a pending invocation operation.
+
+### Git status records
+
+`gitStatus` converts a named table to a `Command` and decodes its captured output into a tuple of named tables.
+
+```grappa
+command = gitStatus encode((directory=Directory("."), includeUntracked=true))
+result = shell run(command)
+if (result /exitCode == 0):
+  rows = gitStatus decode(result)
+  rows extend relalg
+  rows select("path", "indexStatus", "worktreeStatus") say
+. else:
+  result /stderr print
+.
+```
+
+`directory` accepts a path string or a `Directory` and defaults to the current working directory. `includeUntracked` defaults to `true` and reports individual untracked files. `paths` is an optional tuple of Git pathspec strings, passed as separate arguments after `--`. Omitted or `nil` fields use defaults. `executable` defaults to `git`.
+
+Each row has `path`, `previousPath`, `indexStatus`, and `worktreeStatus`. Paths are relative to the repository root and preserve their original bytes. `previousPath` holds the source of a rename or copy and is `nil` for other entries. Status columns hold Git's one-character codes, including a space for an unchanged side. [Git porcelain v1 format](https://git-scm.com/docs/git-status#_porcelain_format_version_1)
+
+The adapter checks for Git 2.11 or later with a bounded version probe at launch. The command and result expose `/format` as `git-status-v1-z`. `gitStatus decode(result)` requires a successful result from this adapter. `gitStatus decode(bytes)` reads `Bytes` already in that format. Malformed output reports the byte offset. [Git 2.11 format selection](https://github.com/git/git/blob/v2.11.0/builtin/commit.c#L134-L149)
+
+### Commands in object pipelines
+
+`shell pipe(command)` returns a cursor that starts the command on the first pull and uses the command adapter's output format. Git status rows can go straight through `where`, `map`, or `flatmap`.
+
+```grappa
+command = gitStatus encode((directory=Directory(".")))
+changes = shell pipe(command) |
+  where((row): (row at "indexStatus") != "?".) |
+  take(10) |
+  collect
+```
+
+For a raw `Command`, select `stdout="lines"` to get one string per line. The decoder accepts LF and CRLF and emits a final unterminated line. Use `flatmap` with a block that constructs a command from each input row when you need one invocation per row.
+
+To feed one invocation, pass `input` and an explicit `stdin` encoder. `lines` sends each string followed by LF. `jsonLines` serializes each value as JSON, including named tables and record fields. Use `items` to send tuple members separately.
+
+```grappa
+records = items(((path="draft.txt", priority=1), (path="final.txt", priority=2)))
+source = shell pipe(Command("cat"), input=records, stdin="jsonLines", stdout="lines")
+lines = source | collect
+source /result /exitCode say
+```
+
+The cursor services stdin and stdout together on the script thread and captures stderr separately by default. `captureLimit` bounds a decoded record and captured stderr. At EOF, the original cursor exposes the final `CommandResult` through `/result`. The pipeline requires a zero exit status by default. Pass `requireSuccess=false` to consume available rows and inspect the exit status and stderr yourself. An early stop such as `take(10)` closes the streams and reaps the child if the cursor has yet to reach EOF. In that case `/result` is `nil`. `take(0)` starts no command.
+
+## Built-in terminal UI
+
+Run an interpreted script with `grappa run --tui script.pn`, or launch a compiled script with `./script --tui`.
+
+```grappa
+TUI show("Press a key")
+TUI on (key):
+  TUI show("Received " + key)
+.
+```
+
+The main thread owns the terminal and redraws the latest view. One managed data thread owns the script, objects, and key callbacks. The library copies view text across the thread boundary. Press `q` or Ctrl-C to close the session, or call `TUI close` from the script. `TUI width` and `TUI height` report the terminal dimensions. Headless execution uses one thread.
+
+The terminal backend is wide-character `ncursesw`, linked through `pkg-config` for the interpreter and directly for compiled scripts; building requires an ncursesw installation. View text renders as wide characters, each key event is a whole UTF-8 string, and terminal resizes take effect during a session, including while a command is blocked. The terminal is restored after quitting, an interrupt, an error, and when the controlling pty disappears. The session enters through `newterm`, so a `TERM` with no terminfo entry fails cleanly. [TUI backend plan](plans/tui.md)
+
+Special keys arrive by name: `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, and `f1` onward, while Enter, Tab, and Escape stay their control-byte strings and backspace is `\b`. `TUI view` publishes a styled frame: a tuple of lines, where a line is a string or a tuple of spans and a span is a string or a `(text=…, style=…)` table. A style is space-separated tokens — `bold`, `dim`, `underline`, `reverse`, `standout`, a color name, and `on <color>` for the background — resolved to terminal colors and attributes, falling back to plain text on a colorless terminal.
+
+`TUI table` publishes a selectable table and makes it the active view. `rows` is a tuple of rows, `columns` an optional bold header, and `selected` the initial cursor. The UI thread owns the cursor: arrow, page, home, and end keys move the highlight instantly, even while the script is busy, and post events to the same `TUI on` handler as named tables, `(select=index)` and `(activate=index)`. Because a session shows one view, a table handler records the event and re-publishes the table rather than replacing the frame.
+
+```grappa
+rows = (("alpha", "1"), ("beta", "2"), ("gamma", "3"))
+TUI table((rows=rows, columns=("name", "n"), selected=0))
+TUI on (event):
+  if (event kind == Table):
+    picked = event at "select"
+    TUI table((rows=rows, columns=("name", "n"), selected=picked))
+  . else:
+    TUI show("key " + event)
+  .
+.
+```
+
+[TUI library views specification](plans/tui-views.md) defines the key names, the style grammar, the table events, and their exact failure strings.
+
+## Design notes
+
+- [The Grappa Book](BOOK.md) is the example-driven language guide; every
+      code sample in it is verified against the interpreter.
+- [Compiler and runtime plan](plans/compiler-and-pipelines.md) covers source compatibility and optional native compilation.
+- [Shell objects specification](plans/shell-objects.md) covers `Path`, handle-relative `Directory` access, `Process`, and the byte-stream contract.
+- [CLI mixin plan](plans/cli.md) covers OS-specific command execution and adapters for arguments and output.
+- [Object pipeline plan](plans/object-pipelines.md) covers pipeline syntax, object identity, and resource cleanup.
+- [Built-in TUI plan](plans/tui.md) covers thread ownership, messages, cancellation, and terminal restoration.
+- [TUI library views specification](plans/tui-views.md) covers named key events, styled views, selectable tables, and the `newterm` startup.
+- [Feasibility report](reports/feasibility.md) records the native execution and TUI probes that informed the implementation.
+- [Frontend compatibility research](research/potion-frontend.md) and [pipeline semantics research](research/pipeline-semantics.md) supply reference material from earlier studies.
+- [Native execution probe](probes/README.md) checks compiled closures and the TUI thread topology on Linux.
+
+The separate [Saga backend plan for Potion in D](../potion.d/plans/saga-pattern-backend.md) covers checked record and mixin composition.

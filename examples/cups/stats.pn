@@ -1,0 +1,32 @@
+# stats.pn — a cup of statistics helpers.
+#
+# Loaded with `load "stats" as …` (see report.pn), this file runs as a
+# cup: a fresh scope with its own globals map, pre-bound so the exported
+# `Mean` can call the later lowercase `sum` defined at its foot. The
+# export list publishes only Mean and Spread; `sum` and any other
+# unlisted name stay private — sends to the cup resolve exported names
+# only and never fall through to the importer's lobby.
+#
+# Checked on its own this file is a program unit, so `grappa check`
+# fails with `export is only valid in a loaded file/cup` by design:
+# a cup is validated through its importer (`grappa check
+# examples/cups/report.pn` passes, binding this file as a cup).
+
+export Mean, Spread
+
+Mean = (values):
+  sum(values) / (values length)
+.
+
+Spread = (values):
+  m = Mean(values)
+  total = 0
+  values each(v): total = total + ((v - m) * (v - m)).
+  total / (values length)
+.
+
+sum = (values):
+  total = 0
+  values each(v): total = total + v.
+  total
+.

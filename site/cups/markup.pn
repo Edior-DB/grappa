@@ -1,0 +1,127 @@
+# markup.pn — Markaby-style HTML for the site, as a cup.
+#
+# Loaded with `load "markup" as markup` (see generate.pn). Markaby
+# (why the lucky stiff) wrote markup as code: `p "hi"` prints a
+# paragraph, `table.editor` opens `<table class="editor">`, and a block
+# holds the children. This cup does the same for Grappa, with two
+# deliberate differences:
+#
+#   · every element returns its markup instead of printing it, so the
+#     caller decides where it lands;
+#   · attributes are named tables; `class` is an ordinary name in key
+#     position, so `(class="editor")` works and `Attrs` covers computed
+#     keys.
+#
+#   Page("title", (): Heading(1, "Hi").).   →  <title>…</title><h1>Hi</h1>
+#
+# A block that writes to stdout instead of returning markup is buffered
+# through a capture CLI and appended to the element, so both idioms work.
+#
+# Checked through its importer, like scan.pn (`grappa check
+# site/generate.pn`).
+
+export Page, Html, Body, Head, Title, H1, H2, H3, P, Pre, Code,
+  Ul, Ol, Li, Div, Span, A, Nav, Main, Header, Footer, Section,
+  Link, Meta, Script, Escape, Children, Attrs, Tag
+
+# Escape(text): the five HTML escapes, ampersand first, through the scan
+# cup (the language has no `replace` of its own).
+load "cups/scan" as scan
+
+Escape = (text):
+  once = scan Replace(text, "&", "&amp;")
+  twice = scan Replace(once, "<", "&lt;")
+  thrice = scan Replace(twice, ">", "&gt;")
+  quoted = scan Replace(thrice, "\"", "&quot;")
+  scan Replace(quoted, "'", "&#39;")
+.
+
+# Attrs(name, value): a one-entry attribute table, then `put` more.
+Attrs = (name, value):
+  table = ()
+  table put(name, value)
+  table
+.
+
+# Children(block): what a block contributes — its returned markup, plus
+# anything it printed through a capture CLI. A failure inside the block
+# contributes nothing rather than unwinding the page.
+Children = (block):
+  out = ""
+  if (block is(Function)):
+    printed = CLI(options=(stdout="capture"))
+    printed extend systemCLI
+    result = block() catch ""
+    captured = printed /result
+    if (captured != nil):
+      out = out + (captured /stdout string)
+    .
+    if (result != nil):
+      out = out + (result string)
+    .
+  . else:
+    out = block string
+  .
+  out
+.
+
+# Tag(name, attributes, content): one element. `attributes` is a named
+# table of strings; a nil or empty value is dropped.
+Tag = (name, attributes, content):
+  pieces = ()
+  attributes each(k, v):
+    if (v != nil):
+      text = v string
+      if ((text length) > 0):
+        pieces push(k)
+        pieces push(text)
+      .
+    .
+  .
+  markup = "<" + name
+  i = 0
+  while (i < (pieces length)):
+    key = pieces at(i)
+    markup = markup + (" " + (key string) + "=\"")
+    markup = markup + (Escape(pieces at(i + 1)))
+    markup = markup + "\""
+    i = i + 2
+  .
+  body = Children(content)
+  if ((body length) == 0 and name != "title" and name != "pre"):
+    markup + "/>"
+  . else:
+    markup + ">" + body + "</" + name + ">"
+  .
+.
+
+# The element constructors. Each takes (attributes, content) with the
+# table optional: an empty table is fine.
+Page = (title, content):
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+    Tag("title", (), title) + (Children(content)) + "</head></html>"
+.
+Html = (attributes, content): Tag("html", attributes, content).
+Head = (attributes, content): Tag("head", attributes, content).
+Body = (attributes, content): Tag("body", attributes, content).
+Title = (attributes, content): Tag("title", attributes, content).
+H1 = (attributes, content): Tag("h1", attributes, content).
+H2 = (attributes, content): Tag("h2", attributes, content).
+H3 = (attributes, content): Tag("h3", attributes, content).
+P = (attributes, content): Tag("p", attributes, content).
+Pre = (attributes, content): Tag("pre", attributes, content).
+Code = (attributes, content): Tag("code", attributes, content).
+Ul = (attributes, content): Tag("ul", attributes, content).
+Ol = (attributes, content): Tag("ol", attributes, content).
+Li = (attributes, content): Tag("li", attributes, content).
+Div = (attributes, content): Tag("div", attributes, content).
+Span = (attributes, content): Tag("span", attributes, content).
+A = (attributes, content): Tag("a", attributes, content).
+Nav = (attributes, content): Tag("nav", attributes, content).
+Main = (attributes, content): Tag("main", attributes, content).
+Header = (attributes, content): Tag("header", attributes, content).
+Footer = (attributes, content): Tag("footer", attributes, content).
+Section = (attributes, content): Tag("section", attributes, content).
+Link = (attributes): Tag("link", attributes, (): "".).
+Meta = (attributes): Tag("meta", attributes, (): "".).
+Script = (attributes, content): Tag("script", attributes, content).

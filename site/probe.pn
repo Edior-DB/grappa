@@ -1,0 +1,13 @@
+# probe.pn — exercises the site cups while the generator is being written.
+load "cups/scan" as scan
+load "cups/markup" as m
+
+heading = (): m H1((), "Grappa").
+body = (): m P((), "text").
+page = m Page("Grappa", heading)
+links = m Attrs("class", "nav")
+links put("href", "/book/")
+printed = (): "printed".
+nested = (): m Span((), "s").
+(page, m A(links, "Book"), m P((), printed),
+ m Div(m Attrs("id", "x"), nested), m Code((), "a < b"))

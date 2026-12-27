@@ -1,0 +1,176 @@
+# A chat-style agent harness on the built-in TUI: a transcript log,
+# tool blocks that really execute commands, and an input line.
+#
+# Keys: printable text builds the prompt, Enter submits,
+#       Backspace deletes, Ctrl-U clears the line, Esc clears, q quits.
+#
+# Try:  /help · /model NAME · /cwd PATH · $ ls -l · files · cat FILE
+#
+# Run interpreted:  grappa run --tui examples/agent.pn
+# Run compiled:    grappa build examples/agent.pn -o agent
+#                  ./agent --tui
+
+model = "grappa-tree-0.1"
+spot = "."
+log = ()
+typed = ""
+divider = "─────────────────────────────────────────────"
+
+cli = CLI(options=(stdout="capture", stderr="capture"))
+cli extend systemCLI
+
+starts = (line, word):
+  line length >= word length and (line slice(0, word length)) == word
+.
+
+tail = (line, word):
+  line slice(word length, line length)
+.
+
+has = (line, word):
+  found = false
+  i = 0
+  while (i + word length <= line length):
+    if ((line slice(i, i + word length)) == word):
+      found = true
+    .
+    i = i + 1
+  .
+  found
+.
+
+render = ():
+  head = "◆ grappa-agent · " + model + " · " + spot
+  room = (TUI height) - 4
+  if (room < 1):
+    room = 1
+  .
+  start = log length - room
+  if (start < 0):
+    start = 0
+  .
+  view = head
+  i = start
+  while (i < log length):
+    view = view + "\n" + (log at(i))
+    i = i + 1
+  .
+  view = view + "\n" + divider + "\n❯ " + typed + "█"
+  TUI show(view)
+.
+
+cap = ():
+  while (log length > 200):
+    log delete(0)
+  .
+.
+
+tool = (label, cmd):
+  log push("● " + model + " · tool " + label)
+  log push("  $ " + cmd)
+  result = cli bash("-c", cmd)
+  out = (result /stdout,) join ""
+  if ((out length) > 400):
+    out = out slice(0, 400) + " …"
+  .
+  err = (result /stderr,) join ""
+  if ((err length) > 200):
+    err = err slice(0, 200)
+  .
+  if ((out length) > 0):
+    log push("  " + out)
+  .
+  if ((err length) > 0 and (result /exitCode) != 0):
+    log push("  ! " + err)
+  .
+  log push("  (exit " + result /exitCode string + ")")
+.
+
+submit = (line):
+  if (starts(line, "/help")):
+    log push("● " + model + " · help")
+    log push("  /help · /model NAME · /clear · /cwd PATH · $ CMD · run CMD · ls · pwd · files · cat FILE")
+  . elsif (starts(line, "/model ")):
+    model = tail(line, "/model ")
+    log push("● model set to " + model)
+  . elsif (starts(line, "/clear")):
+    log = ()
+    log push("● session cleared")
+  . elsif (starts(line, "/cwd ")):
+    target = tail(line, "/cwd ")
+    moved = cli cd(target)
+    if ((moved /exitCode) == 0):
+      here = cli pwd
+      resolved = (here /stdout,) join ""
+      while ((resolved length) > 0 and ((resolved slice(resolved length - 1, resolved length)) == "\n" or (resolved slice(resolved length - 1, resolved length)) == "\r")):
+        resolved = resolved slice(0, resolved length - 1)
+      .
+      if ((here /exitCode) == 0 and (resolved length) > 0):
+        spot = resolved
+      . else:
+        spot = target
+      .
+      log push("● cwd → " + spot)
+    . else:
+      err = (moved /stderr,) join ""
+      if ((err length) > 200):
+        err = err slice(0, 200)
+      .
+      log push("● cd failed (" + moved /exitCode string + "): " + err)
+    .
+  . elsif (starts(line, "$ ")):
+    tool("bash", tail(line, "$ "))
+  . elsif (starts(line, "run ")):
+    tool("bash", tail(line, "run "))
+  . elsif (line == "ls"):
+    tool("ls", "ls -l")
+  . elsif (line == "pwd"):
+    tool("pwd", "pwd")
+  . elsif (line == "files"):
+    rows = Directory(spot) entries | where((e): (e /kind) == "file".) | collect
+    rows extend relalg
+    table = rows select("name", "size")
+    log push("● " + model + " · directory (relalg)")
+    log push("  " + (table string))
+  . elsif (starts(line, "cat ")):
+    tool("cat", line)
+  . elsif (has(line, "hello") or has(line, "hi")):
+    log push("● " + model + " · hello! An AST interpreter wearing a trench coat, at your service.")
+  . elsif (has(line, "who") or has(line, "what")):
+    log push("● " + model + " · a Grappa script: a tree walk, a pty, and strong opinions about frame coalescing.")
+  . elsif (has(line, "joke")):
+    log push("● " + model + " · I would tell you a UDP joke, but you might not get it.")
+  . else:
+    log push("● " + model + " · try $ ls -l, cat FILE, or /help. No tokens were harmed in this reply.")
+  .
+  cap()
+.
+
+TUI on (key):
+  if (key == "\n"):
+    line = typed
+    typed = ""
+    if (line != ""):
+      log push("❯ " + line)
+      submit(line)
+    .
+    render()
+  . elsif (key == "\b" or key == "\u007f"):
+    if (typed length > 0):
+      typed = typed slice(0, typed length - 1)
+    .
+    render()
+  . elsif (key == "\u0015"):
+    typed = ""
+    render()
+  . elsif (key == "\u001b"):
+    typed = ""
+    render()
+  . elsif (key length > 0 and (key ord(0)) >= 32):
+    typed = typed + key
+    render()
+  .
+.
+
+log push("● " + model + " ready — type /help for commands, $ to run shell")
+render()

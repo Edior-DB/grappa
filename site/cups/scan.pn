@@ -1,0 +1,115 @@
+# scan.pn — the site generator's text helpers, as a cup.
+#
+# Loaded with `load "scan" as scan` (see generate.pn). Everything here is
+# byte work over strings: find, split, and replace, written with `slice`
+# and `cmp` because the language has no string search of its own. A
+# missing needle answers -1, like `index`; a replace keeps scanning after
+# the inserted text, so it never loops.
+#
+# Checked on its own this file is a program unit, so `grappa check` fails
+# with `export is only valid in a loaded file/cup` by design; it is
+# checked through its importer (`grappa check site/generate.pn`).
+
+export Index, Split, Replace, Count, Starts, Trim
+
+# Index(text, needle, from): the byte offset of the first needle at or
+# after `from`, or -1. An empty needle answers `from` when it is in range.
+Index = (text, needle, from):
+  n = needle length
+  limit = (text length) - n
+  i = from
+  if (n == 0):
+    if (i <= limit):
+      return i
+    .
+    return -1
+  . else:
+    while (i <= limit):
+      if ((text slice(i, i + n) cmp(needle)) == 0):
+        return i
+      .
+      i = i + 1
+    .
+  .
+  -1
+.
+
+# Split(text, separator): every piece, the empty ones included, so
+# Split("a,,b", ",") is ("a", "", "b") and a trailing separator leaves a
+# final "". An empty separator answers the whole text as one piece.
+Split = (text, separator):
+  if ((separator length) == 0):
+    return (text,)
+  .
+  pieces = ()
+  start = 0
+  at = Index(text, separator, 0)
+  while (at >= 0):
+    pieces push(text slice(start, at))
+    start = at + (separator length)
+    at = Index(text, separator, start)
+  .
+  pieces push(text slice(start, text length))
+  pieces
+.
+
+# Replace(text, needle, replacement): every occurrence, left to right.
+Replace = (text, needle, replacement):
+  if ((needle length) == 0):
+    return text
+  .
+  out = ""
+  start = 0
+  at = Index(text, needle, 0)
+  while (at >= 0):
+    out = out + (text slice(start, at)) + replacement
+    start = at + (needle length)
+    at = Index(text, needle, start)
+  .
+  out + (text slice(start, text length))
+.
+
+# Count(text, needle): how many occurrences, non-overlapping.
+Count = (text, needle):
+  if ((needle length) == 0):
+    return 0
+  .
+  total = 0
+  at = Index(text, needle, 0)
+  while (at >= 0):
+    total = total + 1
+    at = Index(text, needle, at + (needle length))
+  .
+  total
+.
+
+# Starts(text, prefix): whether the text begins with the prefix.
+Starts = (text, prefix):
+  if ((prefix length) > (text length)):
+    return false
+  .
+  (text slice(0, prefix length) cmp(prefix)) == 0
+.
+
+# Trim(text): the text without leading or trailing spaces and tabs.
+Trim = (text):
+  first = 0
+  last = text length
+  while (first < last):
+    c = text(first)
+    if (c == " " or c == "\t"):
+      first = first + 1
+    . else:
+      break
+    .
+  .
+  while (last > first):
+    c = text(last - 1)
+    if (c == " " or c == "\t"):
+      last = last - 1
+    . else:
+      break
+    .
+  .
+  text slice(first, last)
+.

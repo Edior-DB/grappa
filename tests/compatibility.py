@@ -1,0 +1,2589 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import json
+
+GRAPPA = Path(sys.argv[1]).resolve()
+# `make test-quick` names fixtures to skip with `-k not <name>`; nothing else
+# may follow the binary path, so the flags are consumed here.
+excluded = set()
+while len(sys.argv) > 2 and sys.argv[2] == "-k":
+    excluded.add(sys.argv[3])
+    del sys.argv[2:4]
+# GRAPPA_TEST_FILTER=<substring> runs only the fixtures whose name contains
+# it and skips the shared core and TUI checks, so one fixture runs in
+# seconds. A comma-separated list (a,b,c) runs every fixture matching any
+# part, so a smoke pass over several fixtures is one invocation.
+FILTER = os.getenv("GRAPPA_TEST_FILTER", "")
+
+CORE = """make = (n):
+  bump = (by:=1): n = n + by.
+  (): bump(by=3).
+.
+next = make(10)
+
+Pair = Class (left, right): /left = left, /right = right.
+Pair sum = (): /left + /right.
+Derived = Pair Class
+pair = Derived(7, 8)
+
+sub = (x, y): y - x.
+items = (1, 2)
+items put(index=0, value=9)
+data = (name="Potion", count=2)
+i = 0
+while (i < 4): i = i + 1.
+
+(i, next(), next(), pair sum, sub(y=12, x=89), items[0], data("name"), 1.25 + 2, -1025)
+"""
+
+TUI = """if (ARGV(0) == "headless"):
+  "Reading" say
+  read print
+. else:
+  TUI show("Ready")
+  TUI on (key):
+    if (key == "e"): 1 / 0.
+    TUI show(key + " received")
+  .
+.
+"""
+
+MESSAGES = """String details = (): (surname="Potion").
+Color = Class
+Color meta length = (): 7.
+values = (a=2, b=1) map(k,v): v * 2.
+multiline = "Potion" length +
+  2
+("Name" details("surname"), Color length, values sort(true), (2 + 4) * (8 - 3), "a\\uABCD" ord(1), 1 to 5: nil., multiline)
+"""
+
+SCRIPT_ARGUMENTS = """help = false
+verbose = false
+files = ()
+i = 0
+while (i < ARGV length):
+  arg = ARGV at(i)
+  if (arg == "--help"): help = true.
+  elsif (arg == "--verbose"): verbose = true.
+  else: files push(arg).
+  i++
+.
+(help, verbose, files)
+"""
+
+PIPELINES = """calls = 0
+made = 0
+limit = (): made++, 2.
+taken = items((1, 2, 3, 4)) |
+  map((n): calls++, n * 2.) |
+  take(limit()) |
+  collect
+flattened = items((5, 6)) | flatmap((n): items((n, n + 10)).) | collect
+absent = nil | collect
+empty = items(()) | count
+nested = (1, 2) | collect
+entry = (name="Potion")
+kept = items((entry,)) | where((obj): obj == entry.) | collect
+same = (kept at 0) == entry
+(taken, calls, made, flattened, absent, empty, nested, same)
+"""
+
+DIRECTORY_PIPELINE = """folder = Directory(ARGV at 0)
+files = folder entries | where((entry): entry /kind == "file".) | collect
+files extend relalg
+info = files at 0
+skipped = Directory(ARGV at 1) entries | take(0) | count
+source = folder entries
+first = source | take(1) | count
+again = source | count
+(info kind == FileInfo, files select("name", "size"), skipped, first, again)
+"""
+
+CLI_PROBE = """shell = CLI(version=1)
+shell extend systemCLI
+directory = ARGV at 0
+arguments = (ARGV at 1, "a name with spaces", "", "$HOME; echo no expansion")
+command = Command(program="grappa-test-child", argv=arguments,
+  options=(cwd=directory, env=(PATH="bin", GRAPPA_TEST_VALUE="lifted", GRAPPA_TEST_REMOVE=nil),
+           stdout="capture", stderr="capture"))
+arguments put(index=1, value="changed")
+copy = command argv
+copy put(index=1, value="changed again")
+result = shell run(command)
+tools = CLI(options=(cwd=directory, stdout="capture"))
+tools extend systemCLI
+CLI known = (word): word.
+calls = 0
+receiver = (): calls++, tools.
+listing = tools ls -ld my_folder
+formatted = receiver() printf "%s:%s:%s" --name="two words" "" trailing
+computed = tools printf("%s", ARGV at 1)
+live = shell streaming printf "%s" live
+live_result = live wait
+(shell /os, shell /version, result kind == CommandResult, result /pid > 0,
+ result /exitCode, result /signal, result /stdout string, result /stderr string,
+ listing /exitCode, listing /stdout length > 0, formatted /stdout string, calls,
+ computed /stdout string == (ARGV at 1), tools known "known", live /stdout read string, live_result /exitCode)
+"""
+
+CLI_CHILD = """import os
+from pathlib import Path
+import sys
+
+assert sys.argv[1:] == ["a name with spaces", "", "$HOME; echo no expansion"], sys.argv
+assert Path.cwd() == Path(__file__).parent, Path.cwd()
+assert os.environ["GRAPPA_TEST_VALUE"] == "lifted"
+assert "GRAPPA_TEST_REMOVE" not in os.environ
+sys.stdout.write("success")
+sys.stderr.write("diagnostic")
+sys.exit(127)
+"""
+
+ARGV_CHILD = """import sys
+print(repr(sys.argv[1:]))
+"""
+
+CLI_STREAM = """job = shell start(Command(ARGV at 0, ("-c", ARGV at 1)))
+file = File(ARGV at 2, "r")
+payload = file read(196608)
+file close
+written = job /stdin write(payload)
+job /stdin close
+job /stdin close
+first = job /stdout read(1)
+result = job wait
+last = job /stdout read(1)
+eof = job /stdout read
+chunk = job /stderr read(4096)
+total = 0
+while (chunk != nil):
+  total += chunk length
+  chunk = job /stderr read(4096)
+.
+job /stderr close
+(job kind == CommandInvocation, first kind == Bytes, written, first string, last string, eof, total,
+ result /pid == job /pid, result /exitCode, result /stderr, job wait == result, job /result == result)
+"""
+
+CLI_STREAM_CHILD = """import os, sys
+
+sys.stderr.buffer.write(b'e' * 131073)
+sys.stderr.buffer.flush()
+assert sys.stdin.buffer.read() == bytes(range(256)) * 768
+os.write(1, b'ok')
+sys.exit(7)
+"""
+
+CLI_PIPE = """file = File(ARGV at 2, "r")
+payload = file read(196608) string
+file close
+template = items(((blob=payload, flags=(true, nil, 7.25)), (name="café")))
+command = Command(ARGV at 0, ("-c", ARGV at 1), (captureLimit=64))
+source = shell pipe(command, input=template, stdin="jsonLines", stdout="lines")
+rows = source | where((line): line != "greeting".) | collect
+solo = items(("x y", "-z")) | flatmap((word):
+  shell pipe(Command("printf", ("%s\\n", word)), stdout="lines")
+.) | collect
+result = source /result
+(rows, solo, result /exitCode, result /stdout, result /stderr string)
+"""
+
+CLI_PIPE_CHILD = """import json, sys
+
+sys.stdout.buffer.write(b'greeting\\r\\n' * 16000)
+sys.stdout.buffer.flush()
+values = [json.loads(line) for line in sys.stdin.buffer]
+assert values == [{'blob': 'x' * 196608, 'flags': [True, None, 7.25]}, {'name': 'café'}]
+sys.stdout.buffer.write(b'ok\\n\\nlast')
+sys.stderr.buffer.write(b'diagnostic')
+"""
+
+GIT_STATUS = """folder = Directory(ARGV at 0)
+git = ARGV at 1
+renamed_path = ARGV at 2
+untracked_path = ARGV at 3
+command = gitStatus encode((directory=folder, executable=git))
+result = shell run(command)
+rows = gitStatus decode(result)
+rows extend relalg
+renamed = rows where (row): (row at "indexStatus") == "R".
+rename_row = renamed at 0
+modified = rows where (row): (row at "indexStatus") == "M".
+modified_row = modified at 0
+untracked = rows where (row): (row at "indexStatus") == "?".
+untracked_row = untracked at 0
+selected = gitStatus encode((directory=folder, executable=git, paths=(untracked_path,)))
+job = shell start(selected)
+waited = job wait
+selected_rows = gitStatus decode(waited /stdout)
+selected_row = selected_rows at 0
+tracked = gitStatus encode((directory=folder, executable=git, includeUntracked=false))
+tracked_result = shell run(tracked)
+tracked_rows = gitStatus decode(tracked_result)
+live = shell pipe(command)
+live_rows = live | where((row): (row at "indexStatus") != "?".) | collect
+live_rows extend relalg
+live_result = live /result
+live_renames = live_rows where((row): (row at "indexStatus") == "R".)
+live_row = live_renames at 0
+(result /exitCode, result /format, rows length, (rename_row at "path") == renamed_path,
+ rename_row at("previousPath"), modified_row at("worktreeStatus"),
+ (untracked_row at "path") == untracked_path, untracked_row at("previousPath"),
+ waited /format == result /format, selected_rows length, (selected_row at "path") == untracked_path, tracked_rows length,
+ live_result /exitCode, live_rows length, (live_row at "path") == renamed_path)
+"""
+
+RELATIONAL = """Sale = Class (id, amount): /id = id, /amount = amount.
+before = Sale(9, 1)
+Sale extend relalg
+after = Sale(8, 4)
+was_extended = before ?select
+before extend relalg
+
+sales = ((id=1, category="A", amount=3), (id=2, category="A", amount=7),
+         (id=2, category="A", amount=7), (id=3, category="B", amount=2))
+plain = ((id=1, category="A", amount=3), (id=2, category="A", amount=7))
+alias = sales
+alias extend relalg
+sales extend relalg
+
+sales where (row): (row at "amount") >= 3. select("id") distinct say
+sales count("category") say
+sales sum("category", "amount", "total") say
+sales sum("amount") say
+sales intersect(plain) select("id") say
+sales difference(plain) select("id") say
+sales union(plain) count say
+
+categories = ((category="B", label="Second"), (category="A", label="First"))
+sales join(categories, "category") select("id", "label") distinct say
+empty = categories extend relalg where (): false.
+sales leftjoin(empty, "category") select("id", "label") distinct say
+sales select("id") distinct cross((flag=true)) count say
+sales select("id") rename("id", "sale_id") distinct say
+(before select("amount"), after select("id"), was_extended, sales ?select, plain ?select)
+"""
+
+
+def interpreted_environment():
+    return {**os.environ, "GRAPPA_ZIG": "/nonexistent/grappa-test-zig", "TMPDIR": "/nonexistent/grappa-test-temp", "PATH": ""}
+
+
+def invoke(*args):
+    env = None if args[0] in ("build", "run-native", "build-cup") else interpreted_environment()
+    return subprocess.run([GRAPPA, *args], text=True, capture_output=True, timeout=240, env=env)
+
+
+def check(result, expected):
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected, (result.stdout, expected)
+
+
+def wait_for_output(proc, fd, marker):
+    buffer = bytearray()
+    deadline = time.monotonic() + 8
+    while marker not in buffer:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, bytes(buffer)
+        readable, _, _ = select.select([fd], [], [], remaining)
+        assert readable, bytes(buffer)
+        buffer.extend(os.read(fd, 4096))
+        assert proc.poll() is None, bytes(buffer)
+    return bytes(buffer)
+
+
+def test_tui(command, exit_mode, env):
+    master, slave = pty.openpty()
+    saved = termios.tcgetattr(slave)
+    with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env) as proc:
+        try:
+            wait_for_output(proc, master, b"Ready")
+            tasks = list(Path(f"/proc/{proc.pid}/task").iterdir())
+            assert len(tasks) == 2, tasks
+            os.write(master, b"x")
+            wait_for_output(proc, master, b"x received")
+            if exit_mode == "interrupt":
+                proc.send_signal(signal.SIGINT)
+            else:
+                os.write(master, b"e" if exit_mode == "error" else b"q")
+            assert proc.wait(timeout=8) == {"quit": 0, "interrupt": 130, "error": 1}[exit_mode]
+            assert saved == termios.tcgetattr(slave)
+            if exit_mode == "error":
+                output = bytearray()
+                while select.select([master], [], [], 0)[0]:
+                    output.extend(os.read(master, 4096))
+                assert output.index(b"\x1b[?1049l") < output.index(b"division by zero"), output
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+            os.close(slave)
+
+
+def test_headless(command, env):
+    result = subprocess.run(command, text=True, capture_output=True, timeout=15, env=env)
+    assert result.returncode != 0 and "TUI requires --tui" in result.stderr
+    with subprocess.Popen([*command, "--", "headless"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+        wait_for_output(proc, proc.stdout.fileno(), b"Reading\n")
+        tasks = list(Path(f"/proc/{proc.pid}/task").iterdir())
+        assert len(tasks) == 1, tasks
+        output, _ = proc.communicate(b"Hello\n", timeout=8)
+        assert proc.returncode == 0 and output == b"Hello\n", output
+
+
+def test_cli_cancellation(root, mode):
+    pid_file = root / f"{mode}-child.pid"
+    child_code = 'import os, sys, time; open(sys.argv[1], "w").write(str(os.getpid())); time.sleep(60)'
+    descriptor = 'Command(ARGV at 0, ("-c", ARGV at 1, ARGV at 2))'
+    operation = {
+        "run": f"shell run({descriptor})",
+        "streaming": f"job = shell start({descriptor})\njob /stdout read",
+        "pipeline": f'shell pipe({descriptor}, stdout="lines") | collect',
+    }[mode]
+    script = 'TUI show("Ready")\n' + operation
+    master, slave = pty.openpty()
+    saved = termios.tcgetattr(slave)
+    command = [GRAPPA, "--tui", "-e", script, "--", sys.executable, child_code, pid_file]
+    child_pid = None
+    try:
+        with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=interpreted_environment()) as proc:
+            try:
+                wait_for_output(proc, master, b"Ready")
+                deadline = time.monotonic() + 8
+                while child_pid is None:
+                    assert time.monotonic() < deadline, "CLI child did not start"
+                    if pid_file.exists():
+                        content = pid_file.read_text()
+                        if content:
+                            child_pid = int(content)
+                            break
+                    time.sleep(0.02)
+                tasks = list(Path(f"/proc/{proc.pid}/task").iterdir())
+                assert len(tasks) == 2, tasks
+                os.write(master, b"q")
+                assert proc.wait(timeout=8) == 0
+                assert saved == termios.tcgetattr(slave)
+                assert not Path(f"/proc/{child_pid}").exists(), "CLI child was not reaped"
+                child_pid = None
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    finally:
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.close(master)
+        os.close(slave)
+
+
+def test_error_cancellation(root):
+    child_code = 'import os, sys, time; open(sys.argv[1], "w").write(str(os.getpid())); time.sleep(60)'
+    descriptor = 'Command(ARGV at 0, ("-c", ARGV at 1, ARGV at 2))'
+    script = ('TUI show("Ready")\n'
+              f'shell run({descriptor}) catch (err): TUI show("CAUGHT"), 0.\n')
+    for mode in ("", "run-native"):
+        binary = None
+        if mode:
+            source = root / "error-cancel.pn"
+            source.write_text(script)
+            binary = root / "error-cancel-native"
+            built = invoke("build", source, "-o", binary)
+            assert built.returncode == 0, built.stderr
+        pid_file = root / f"error-cancel-{mode or 'interpreted'}-child.pid"
+        master, slave = pty.openpty()
+        saved = termios.tcgetattr(slave)
+        command = ([binary, "--tui"] if binary else [GRAPPA, "--tui", "-e", script]) + ["--", sys.executable, child_code, pid_file]
+        child_pid = None
+        try:
+            with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                                  env=None if mode else interpreted_environment()) as proc:
+                try:
+                    wait_for_output(proc, master, b"Ready")
+                    deadline = time.monotonic() + 8
+                    while child_pid is None:
+                        assert time.monotonic() < deadline, "CLI child did not start"
+                        if pid_file.exists():
+                            content = pid_file.read_text()
+                            if content:
+                                child_pid = int(content)
+                                break
+                        time.sleep(0.02)
+                    tasks = list(Path(f"/proc/{proc.pid}/task").iterdir())
+                    assert len(tasks) == 2, tasks
+                    os.write(master, b"q")
+                    assert proc.wait(timeout=8) == 0
+                    assert saved == termios.tcgetattr(slave)
+                    assert not Path(f"/proc/{child_pid}").exists(), "CLI child was not reaped"
+                    child_pid = None
+                    output = bytearray()
+                    while select.select([master], [], [], 0)[0]:
+                        output.extend(os.read(master, 4096))
+                    assert b"CAUGHT" not in output, bytes(output)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+        finally:
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.close(master)
+            os.close(slave)
+
+
+def test_errors(root):
+    passthrough = '''calls = 0
+handler = (err): calls++, 999.
+("abc" length catch handler(), calls)
+'''
+    check(invoke("-I", "-e", passthrough), "(3, 0)")
+    check(invoke("run-native", "-I", "-e", passthrough), "(3, 0)")
+
+    for source, expected in (
+        ("1 / 0 catch 99", "99"),
+        ("((1 / 0) catch (2 / 0)) catch 7", "7"),
+    ):
+        check(invoke("-I", "-e", source), expected)
+        check(invoke("run-native", "-I", "-e", source), expected)
+
+    report = '''report = (1 / 0) catch (err): ((err /kind string) + " " + (err /message string), err /line > 0, err /column > 0, err /cause == nil, err /value == nil).
+report
+'''
+    expected = "(Runtime division by zero, true, true, true, true)"
+    check(invoke("-I", "-e", report), expected)
+    check(invoke("run-native", "-I", "-e", report), expected)
+
+    propagation = '''boom = (): 1 / 0.
+Boom = Class
+Boom fail = (): boom().
+Boom() fail() catch (err): err /message string.
+'''
+    check(invoke("-I", "-e", propagation), "division by zero")
+    check(invoke("run-native", "-I", "-e", propagation), "division by zero")
+
+    raised = '''a = raise "boom" catch (err): (err /value string, err /message string, err /kind string).
+Box = Class (code): /code = code.
+b = raise(Box(42)) catch (err): err /value /code .
+c = (raise 9 catch (err): raise(err /value) .) catch (err): err /value .
+(a, b, c)
+'''
+    check(invoke("-I", "-e", raised), "((boom, boom, Raise), 42, 9)")
+    check(invoke("run-native", "-I", "-e", raised), "((boom, boom, Raise), 42, 9)")
+
+    for options in (("-I",), ("run-native", "-I")):
+        uncaught = invoke(*options, "-e", "n = 3\nn / 0")
+        assert uncaught.returncode != 0, uncaught.stderr
+        assert uncaught.stderr == "<command line>:2:3: division by zero\n", uncaught.stderr
+
+    gc = '''i = 0
+while (i < 2000): junk = (i, " transient", (i, i)), i++.
+kept = (1 / 0) catch (err): (err /message string, (i, i)).
+kept
+'''
+    expected = "(division by zero, (2000, 2000))"
+    check(invoke("-I", "-e", gc), expected)
+    check(invoke("run-native", "-I", "-e", gc), expected)
+
+    test_error_cancellation(root)
+
+
+def test_cli(root):
+    child = root / "cli child.py"
+    child.write_text(CLI_CHILD)
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "grappa-test-child").symlink_to(Path(sys.executable).resolve())
+    for name in ("ls", "printf"):
+        executable = shutil.which(name)
+        assert executable is not None
+        (bin_dir / name).symlink_to(Path(executable).resolve())
+    (root / "my_folder").mkdir()
+    probe = root / "cli.pn"
+    probe.write_text(CLI_PROBE)
+    expected = ("(linux, 1, true, true, 127, nil, success, diagnostic, 0, true, "
+                "--name=two words::trailing, 1, true, known, live, 0)")
+    env = dict(interpreted_environment(), PATH=str(bin_dir), GRAPPA_TEST_REMOVE="inherited")
+    result = subprocess.run([GRAPPA, "-I", probe, "--", root, child],
+                            env=env, text=True, capture_output=True, timeout=15)
+    check(result, expected)
+    check(invoke("run-native", "-I", probe, "--", root, child), expected)
+    check(subprocess.run([GRAPPA, "-e", 'shell printf "%s:%s" "default CLI" works'],
+                         env=env, text=True, capture_output=True, timeout=15), "default CLI:works")
+
+    # A missing source file reports through the `grappa: ` diagnostic prefix.
+    absent = subprocess.run([GRAPPA, str(root / "nope.pn")], text=True, capture_output=True, timeout=15)
+    assert absent.returncode != 0 and absent.stderr.startswith("grappa: "), absent.stderr
+    assert absent.stderr == f"grappa: {root / 'nope.pn'}: FileNotFound\n", absent.stderr
+
+    setup = "cli = CLI(), cli extend systemCLI\n"
+    py = sys.executable
+    killed = 'import os, signal; os.kill(os.getpid(), signal.SIGTERM)'
+    source = setup + 'result = cli run(Command(ARGV at 0, ("-c", ARGV at 1)))\n(result /exitCode, result /signal)'
+    check(invoke("-I", "-e", source, "--", py, killed), "(nil, 15)")
+
+    flood = 'import os; os.write(1, b"A" * 131072); os.write(2, b"B" * 131073)'
+    source = setup + '''result = cli run(Command(ARGV at 0, ("-c", ARGV at 1), (stdout="capture", stderr="capture")))
+    (result /exitCode, result /stdout kind, result /stdout length, result /stderr length)
+'''
+    check(invoke("-I", "-e", source, "--", py, flood), "(0, Bytes, 131072, 131073)")
+
+    cat = shutil.which("cat")
+    assert cat is not None
+    infile = root / "CLI raw input"
+    outfile = root / "CLI raw output"
+    infile.write_bytes(b"Potion\x00\xff")
+    source = setup + '''input = File(ARGV at 1, "r")
+output = File(ARGV at 2, "w")
+result = cli run(Command(ARGV at 0, (), (stdin=input, stdout=output)))
+output write("!")
+output close
+input close
+(result /exitCode, result /stdout)
+'''
+    check(invoke("-I", "-e", source, "--", cat, infile, outfile), "(0, nil)")
+    assert outfile.read_bytes() == b"Potion\x00\xff!"
+
+    for operation, args, diagnostic in (
+        ('cli run(Command(ARGV at 0))', (root / "missing-cli-program",), "command executable not found"),
+        ('cli run(Command(ARGV at 0, (), (cwd=ARGV at 1)))', (py, root / "missing-cli-cwd"),
+         "could not enter command working directory"),
+        ('cli run(Command(ARGV at 0, ("-c", ARGV at 1), (stdout="capture", stderr="capture", captureLimit=32)))',
+         (py, flood), "command capture limit exceeded"),
+        ('other = CLI(2), other extend systemCLI', (), "requested interface version"),
+        ('Command("x", ("bad\\u0000arg",))', (), "cannot contain NUL"),
+    ):
+        result = invoke("-e", setup + operation, "--", *args)
+        assert result.returncode != 0 and diagnostic in result.stderr, result.stderr
+    test_cli_cancellation(root, "run")
+    test_cli_cancellation(root, "streaming")
+    test_cli_cancellation(root, "pipeline")
+
+
+def test_command_dispatch(root):
+    bash = shutil.which("bash")
+    assert bash is not None
+    bin_dir = root / "dispatch-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "cat", "ls", "printf"):
+        executable = shutil.which(name)
+        assert executable is not None
+        (bin_dir / name).symlink_to(Path(executable).resolve())
+    (bin_dir / "argvchild").symlink_to(Path(sys.executable).resolve())
+    child = root / "dispatch argv child.py"
+    child.write_text(ARGV_CHILD)
+    script = root / "dispatch_script"
+    script.write_text(f"#!{sys.executable}\n" + ARGV_CHILD)
+    script.chmod(0o700)
+    existing = root / "dispatch existing"
+    existing.write_text("ok\n")
+    fake_run = bin_dir / "run"
+    fake_run.write_text(f"#!{sys.executable}\nprint('fake run')\n")
+    fake_run.chmod(0o700)
+
+    interpreted_env = dict(interpreted_environment(), PATH=str(bin_dir))
+    native_env = {key: value for key, value in os.environ.items() if key != "GRAPPA_ZIG"}
+    native_env["PATH"] = f"{bin_dir}:{native_env.get('PATH', '')}"
+    modes = (("interpreted", interpreted_env), ("native", native_env))
+    setup = f'tools = CLI(options=(cwd="{root}", stdout="capture", stderr="capture"))\ntools extend systemCLI\n'
+
+    def run(source, env, show=True, input=None):
+        args = [GRAPPA]
+        if env is native_env:
+            args.append("run-native")
+        if show:
+            args.append("-I")
+        args.extend(("-e", source))
+        return subprocess.run(args, env=env, text=True, capture_output=True, input=input, timeout=240)
+
+    def both(source, expected):
+        for _, env in modes:
+            check(run(source, env), expected)
+
+    for program, code in (("/usr/bin/true", 0), ("true", 0), ("false", 1),
+                          ("cd .", 0), ("ls -d .", 0)):
+        both(setup + f"result = tools {program}\nresult /exitCode", str(code))
+    both(setup + 'result = tools [ -f "dispatch existing" ]\nresult /exitCode', "0")
+    both(setup + 'result = tools [ -f "dispatch missing" ]\nresult /exitCode', "1")
+    for _, env in modes:
+        check(run(setup + "result = tools read\nresult /exitCode", env, input="a line\n"), "0")
+
+    def compare_argv(program, words, reference_program, prefix=()):
+        reference = subprocess.run([bash, "-c", reference_program + ' "$@"', "argvchild", *prefix, *words],
+                                   cwd=root, env=interpreted_env, text=True, capture_output=True, timeout=15)
+        assert reference.returncode == 0, reference.stderr
+        source = setup + f"result = tools {program} " + " ".join(json.dumps(word) for word in (*prefix, *words))
+        source += "\n(result /exitCode, result /stdout string)"
+        for _, env in modes:
+            check(run(source, env), f"(0, {reference.stdout})")
+
+    compare_argv("argvchild", ("a name with spaces", "", "--", "a,b|c"), "argvchild", (str(child),))
+    compare_argv("./dispatch_script", ("relative arg",), "./dispatch_script")
+    compare_argv(str(script), ("absolute arg",), str(script))
+    compare_argv('"cat"', ("dispatch existing",), "cat")
+
+    both(setup + 'result = tools "run" x\n(result /exitCode, result /stdout string)', "(0, fake run\n)")
+    both(setup + 'result = tools run(Command("printf", ("ok",), (stdout="capture")))\n'
+         '(result /exitCode, result /stdout string)', "(0, ok)")
+    both(setup + '''rows = tools pipe(Command("printf", ("%s\\n", "row")), stdout="lines") | collect
+rows''', "(row)")
+    both("5 |> 2", "7")
+
+
+BASH_CONTEXT_CHILD = """import os, sys
+print(f"{sys.argv[1]}={os.environ.get(sys.argv[1])}")
+"""
+
+BASH_CONTEXT_SLEEPY = """import ctypes, os, sys, time
+ctypes.CDLL(None).prctl(1, 9)
+open(sys.argv[1], "w").write(str(os.getpid()))
+sys.stdout.write("started\\n")
+sys.stdout.flush()
+time.sleep(60)
+"""
+
+
+def test_bash_context(root):
+    assert shutil.which("bash") is not None
+    git = Path(shutil.which("git")).resolve()
+    bin_dir = root / "context-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "sh", "cat", "wc", "git"):
+        (bin_dir / name).symlink_to(Path(shutil.which(name)).resolve())
+    for name in ("envchild", "sleepy"):
+        (bin_dir / name).symlink_to(Path(sys.executable).resolve())
+    child = root / "bash ctx child.py"
+    child.write_text(BASH_CONTEXT_CHILD)
+    sleepy = root / "bash ctx sleepy.py"
+    sleepy.write_text(BASH_CONTEXT_SLEEPY)
+    (root / "sub").mkdir()
+    (root / "sub" / "note.txt").write_text("inside\n")
+    (root / "sourced").mkdir()
+    (root / "env.sh").write_text("export GRAPPA_SOURCED=yes\ncd sourced\n")
+    repo = root / "context repo"
+    repo.mkdir()
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
+
+    def git_run(*args):
+        subprocess.run([git, *args], cwd=repo, env=git_env, capture_output=True, check=True, timeout=15)
+
+    git_run("init", "-q")
+    (repo / "tracked.txt").write_text("original\n")
+    git_run("add", "--", "tracked.txt")
+    (repo / "tracked.txt").write_text("modified\n")
+
+    interpreted_env = dict(interpreted_environment(), PATH=str(bin_dir))
+    native_env = {key: value for key, value in os.environ.items() if key != "GRAPPA_ZIG"}
+    native_env["PATH"] = f"{bin_dir}:{native_env.get('PATH', '')}"
+    modes = (("interpreted", interpreted_env), ("native", native_env))
+
+    def run(source, env, args=()):
+        argv = [GRAPPA]
+        if env is native_env:
+            argv.append("run-native")
+        argv.extend(("-I", "-e", source))
+        if args:
+            argv.extend(("--", *args))
+        return subprocess.run(argv, env=env, text=True, capture_output=True, timeout=240)
+
+    def both(source, expected, args=()):
+        for _, env in modes:
+            check(run(source, env, args), expected)
+
+    setup = 'cli = CLI(options=(stdout="capture", stderr="capture")), cli extend systemCLI\n'
+    plain = "cli = CLI(), cli extend systemCLI\n"
+    peer_setup = 'peer = CLI(options=(stdout="capture", stderr="capture")), peer extend systemCLI\n'
+    here = os.getcwd()
+    envchild = f'envchild "{child}"'
+
+    both(setup + f'''cli cd "{root}"
+cli cd sub
+first = cli pwd
+listing = cli cat "note.txt"
+{peer_setup}stationary = peer pwd
+(first /stdout string, listing /stdout string, stationary /stdout string)
+''', f"({root}/sub\n, inside\n, {here}\n)")
+
+    both(setup + f'''cli export "GRAPPA_CTX=lifted"
+seen = cli {envchild} "GRAPPA_CTX"
+cli unset "GRAPPA_CTX"
+gone = cli {envchild} "GRAPPA_CTX"
+{peer_setup}before = peer {envchild} "GRAPPA_CTX"
+(seen /stdout string, gone /stdout string, before /stdout string)
+''', "(GRAPPA_CTX=lifted\n, GRAPPA_CTX=None\n, GRAPPA_CTX=None\n)")
+
+    both(setup + f'''cli cd "{root}"
+cli source "{root}/env.sh"
+seen = cli {envchild} "GRAPPA_SOURCED"
+where = cli pwd
+{peer_setup}before = peer {envchild} "GRAPPA_SOURCED"
+(seen /stdout string, where /stdout string, before /stdout string)
+''', f"(GRAPPA_SOURCED=yes\n, {root}/sourced\n, GRAPPA_SOURCED=None\n)")
+
+    both(f'''first = CLI(options=(stdout="capture", stderr="capture")), first extend systemCLI
+second = CLI(options=(stdout="capture", stderr="capture")), second extend systemCLI
+first cd "{root}"
+moved = first pwd
+stationary = second pwd
+(moved /stdout string, stationary /stdout string)
+''', f"({root}\n, {here}\n)")
+
+    failed_source = setup + f'''cli cd "{root}"
+failed = cli cd missing-dir
+after = cli pwd
+failed /stderr string say
+(failed /exitCode > 0, after /stdout string)
+'''
+    for _, env in modes:
+        result = run(failed_source, env)
+        assert result.returncode == 0, result.stderr
+        assert "No such file or directory" in result.stdout, result.stdout
+        assert result.stdout.endswith(f"(true, {root}\n)\n"), result.stdout
+
+    both(setup + f'''cli cd "{root}"
+truth = cli true
+falsehood = cli false
+(truth /exitCode, falsehood /exitCode)
+''', "(0, 1)")
+
+    cancel_source = plain + f'''cli cd "{root}"
+job = cli streaming sleepy "{sleepy}" "{root / 'bash-ctx.pid'}"
+first = job /stdout read(8)
+job cancel
+result = job wait
+(first string, result /signal, result /exitCode)
+'''
+    for _, env in modes:
+        result = run(cancel_source, env)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "(started\n, 9, nil)", result.stdout
+        pid_file = root / "bash-ctx.pid"
+        assert pid_file.read_text().isdigit(), "the bash-routed child never started"
+        assert not Path(f"/proc/{int(pid_file.read_text())}").exists(), "a bash-routed child was not reaped"
+
+    engaged = setup + f'cli cd "{root}"\n'
+    for prefix in (setup, engaged):
+        # `wc -c` prints its count with a trailing newline, and check() strips
+        # the echoed value, so the expected text has no trailing newline.
+        both(prefix + '''pipes = cli bash "-c" "echo hello | wc -c"
+pipes /stdout string
+''', "6")
+        both(prefix + f'''cli bash "-c" "printf %s \\"$1\\" > '{root}/redirect.txt'" cli wrote
+File("{root}/redirect.txt", "r") read(64)
+''', "wrote")
+        both(prefix + '''expanded = cli bash("-c", "printf \\"%s-%s\\" \\"$1\\" \\"$2\\"", "name", "potion", ARGV at 0)
+expanded /stdout string
+''', "potion-gamma", args=("gamma",))
+
+    both(f'''command = gitStatus encode((directory=Directory("{repo}")))
+rows = shell pipe(command) | where((row): (row at "worktreeStatus") == "M".) | take(1) | collect
+row = rows at 0
+(5 |> 2, rows length, row at "path", row at "worktreeStatus")
+''', "(7, 1, tracked.txt, M)")
+
+
+def test_cli_streaming(root):
+    source = root / "cli-stream.pn"
+    source.write_text(CLI_STREAM)
+    payload = root / "binary-input"
+    payload.write_bytes(bytes(range(256)) * 768)
+    args = ("-I", source, "--", sys.executable, CLI_STREAM_CHILD, payload)
+    expected = "(true, true, 196608, o, k, nil, 131073, true, 7, nil, true, true)"
+    check(invoke(*args), expected)
+    check(invoke("run-native", *args), expected)
+
+    env = dict(interpreted_environment(), PATH=os.defpath)
+    example = '''job = shell streaming cat
+n = job /stdin write("hello")
+job /stdin close
+result = job wait
+(n, job /stdout read(16) string, result /exitCode)
+'''
+    check(subprocess.run([GRAPPA, "-I", "-e", example], env=env, text=True, capture_output=True, timeout=15),
+          "(5, hello, 0)")
+
+    close_output = '''job = shell start(Command(ARGV at 0, ("-c", ARGV at 1), (stderr="capture")))
+job /stdout close
+job /stdout close
+result = job wait
+(job /stdout read, job /stderr, result /exitCode, result /stderr string)
+'''
+    closed_pipe_child = """import os, sys
+sys.stdin.buffer.read()
+try:
+    os.write(1, b'stopped')
+except BrokenPipeError:
+    os.write(2, b'closed')
+"""
+    check(invoke("-I", "-e", close_output, "--", sys.executable, closed_pipe_child), "(nil, nil, 0, closed)")
+
+    short_write = '''job = shell start(Command(ARGV at 0, ("-c", ARGV at 1)))
+ready = job /stdout read(1)
+n = job /stdin write("abc")
+result = job wait
+(ready string, n, result /exitCode)
+'''
+    check(invoke("-I", "-e", short_write, "--", sys.executable, 'import os; os.close(0); os.write(1,b"x")'),
+          "(x, 0, 0)")
+
+    cancel = '''job = shell start(Command(ARGV at 0, ("-c", "import time; time.sleep(60)")))
+job cancel
+result = job wait
+(result /pid, result /signal, job /stdout read)
+'''
+    cancelled = invoke("-I", "-e", cancel, "--", sys.executable)
+    assert cancelled.returncode == 0, cancelled.stderr
+    pid, status, stream = cancelled.stdout.strip().strip("()").split(", ")
+    assert status == "9" and stream == "nil" and not Path(f"/proc/{int(pid)}").exists(), cancelled.stdout
+
+    reachable = '''startJob = ():
+  job = shell start(Command(ARGV at 0, ("-c", "print('kept', end='')")))
+  job /stdout
+.
+output = startJob()
+i = 0
+while (i < 1200): junk = (i, i), i++.
+output read string
+'''
+    check(invoke("-I", "-e", reachable, "--", sys.executable), "kept")
+
+    bounded = '''job = shell start(Command(ARGV at 0, ("-c", "print('x' * 10000)"), (captureLimit=32)))
+job wait
+'''
+    failure = invoke("-e", bounded, "--", sys.executable)
+    assert failure.returncode != 0 and "unread command stream limit exceeded" in failure.stderr, failure.stderr
+
+
+def test_git_status(root):
+    git = shutil.which("git")
+    assert git is not None
+    git = Path(git).resolve()
+    repo = root / "répo with spaces"
+    repo.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
+
+    def git_run(*args):
+        subprocess.run([git, *args], cwd=repo, env=env, capture_output=True, check=True, timeout=15)
+
+    git_run("init", "-q")
+    (repo / "old name.txt").write_text("same contents\n")
+    modified = repo / "changed.txt"
+    modified.write_text("original\n")
+    git_run("add", "--", "old name.txt", "changed.txt")
+    git_run("-c", "user.name=Potion Test", "-c", "user.email=potion@example.invalid", "commit", "-qm", "fixture")
+    git_run("config", "status.renames", "true")
+    renamed = "révision\nnew.txt"
+    git_run("mv", "--", "old name.txt", renamed)
+    modified.write_text("staged\n")
+    git_run("add", "--", "changed.txt")
+    modified.write_text("unstaged\n")
+    untracked = "--notes π.txt"
+    (repo / untracked).touch()
+
+    source = root / "git-status.pn"
+    source.write_text(GIT_STATUS)
+    args = ("-I", source, "--", repo, git, renamed, untracked)
+    expected = "(0, git-status-v1-z, 3, true, old name.txt, M, true, nil, true, 1, true, 2, 0, 2, true)"
+    check(subprocess.run([GRAPPA, *args], env=dict(env, PATH="", GRAPPA_ZIG="/nonexistent/grappa-test-zig"),
+                         text=True, capture_output=True, timeout=20), expected)
+    check(subprocess.run([GRAPPA, "run-native", *args], env=env, text=True, capture_output=True, timeout=240), expected)
+
+    encoded = '''defaults = gitStatus encode
+optional = gitStatus encode((directory=nil, paths=(), includeUntracked=nil, executable=nil))
+command = gitStatus encode((paths=("--flag", "", "with spaces"), includeUntracked=false))
+argv = command argv
+base = defaults argv
+other = optional argv
+(defaults /cwd, defaults /program, gitStatus /format, base at(3), other length,
+ argv at(3), argv at(4), argv at(5), (argv at 6) == "", argv at(7))
+'''
+    check(invoke("-I", "-e", encoded),
+          "(nil, git, git-status-v1-z, --untracked-files=all, 4, --untracked-files=no, --, --flag, true, with spaces)")
+
+    without_repo = root / "not a repo"
+    without_repo.mkdir()
+    failure_source = '''command = gitStatus encode((directory=ARGV at 0, executable=ARGV at 1))
+result = shell run(command)
+'''
+    report = subprocess.run([GRAPPA, "-I", "-e", failure_source + '(result /exitCode > 0, result /stderr string)',
+                             "--", without_repo, git], env=env, text=True, capture_output=True, timeout=15)
+    assert report.returncode == 0 and "(true, fatal: not a git repository" in report.stdout, report
+    invalid_result = invoke("-e", failure_source + "gitStatus decode(result)", "--", without_repo, git)
+    assert invalid_result.returncode != 0 and "Git status did not succeed" in invalid_result.stderr, invalid_result.stderr
+
+    file_decode = '''input = File(ARGV at 0, "r")
+gitStatus decode(input read(8192))
+'''
+    encoded_file = root / "git-status.bin"
+    for bad, diagnostic in (
+        (b"?? good\0ZZ bad\0", "byte 8: invalid status"),
+        (b"?? unfinished", "byte 0: missing NUL terminator"),
+        (b"R  new\0", "byte 7: missing NUL-terminated previous path"),
+        (b"C  copy\0\0", "byte 8: empty previous path"),
+    ):
+        encoded_file.write_bytes(bad)
+        result = invoke("-e", file_decode, "--", encoded_file)
+        assert result.returncode != 0 and diagnostic in result.stderr, result.stderr
+    encoded_file.write_bytes(b"C  copy\0source -> untouched\0UU conflict\0!! ignored\0?? raw\xff\0")
+    decoded = subprocess.run([GRAPPA, "-I", "-e", file_decode, "--", encoded_file], capture_output=True, timeout=15)
+    assert decoded.returncode == 0 and b"previousPath=source -> untouched" in decoded.stdout, decoded
+    assert b"indexStatus=U, worktreeStatus=U" in decoded.stdout and b"path=raw\xff" in decoded.stdout, decoded
+
+    for expression, diagnostic in (
+        ('gitStatus encode((includeUntracked="yes"))', "includeUntracked must be Boolean"),
+        ('gitStatus encode((directory=""))', "working directory cannot be empty"),
+        ('gitStatus encode((paths="one"))', "paths must be a tuple"),
+        ('gitStatus encode((paths=(42,)))', "expected a command string"),
+        ('gitStatus encode((unknown=true))', "unknown Git status option 'unknown'"),
+        ('gitStatus decode(shell run(Command(ARGV at 0, ("--version",), (stdout="capture"))))',
+         "expects a result from a Git status command"),
+    ):
+        rejected = invoke("-e", expression, "--", git)
+        assert rejected.returncode != 0 and diagnostic in rejected.stderr, rejected.stderr
+
+    fake = root / "fake git"
+    fake.write_text("#!/bin/sh\nprintf 'git version 2.10.0\\n'\n")
+    fake.chmod(0o700)
+    old = invoke("-e", failure_source, "--", repo, fake)
+    assert old.returncode != 0 and "requires Git 2.11 or later" in old.stderr, old.stderr
+    sleep = shutil.which("sleep")
+    assert sleep is not None
+    fake.write_text(f"#!/bin/sh\nexec {sleep} 60\n")
+    timeout = subprocess.run([GRAPPA, "-e", failure_source, "--", repo, fake], text=True, capture_output=True, timeout=12)
+    assert timeout.returncode != 0 and "command version probe timed out" in timeout.stderr, timeout.stderr
+
+
+def test_cli_pipelines(root):
+    source = root / "cli-pipe.pn"
+    source.write_text(CLI_PIPE)
+    payload = root / "json-pipe-input"
+    payload.write_bytes(b"x" * 196608)
+    args = ("-I", source, "--", sys.executable, CLI_PIPE_CHILD, payload)
+    expected = "((ok, , last), (x y, -z), 0, nil, diagnostic)"
+    env = dict(interpreted_environment(), PATH=os.defpath)
+    check(subprocess.run([GRAPPA, *args], env=env, text=True, capture_output=True, timeout=15), expected)
+    check(invoke("run-native", *args), expected)
+
+    child = root / "split status"
+    marker = root / "split-status-child.pid"
+    child.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+
+Path({str(marker)!r}).write_text(str(os.getpid()))
+if sys.argv[1] == '--version':
+    print('git version 2.40.0')
+    sys.exit()
+for fragment in (b'R  ' + b'x' * 9000 + b'\\0', b'old\\0', b'?? another\\0'):
+    os.write(1, fragment)
+    time.sleep(.05)
+time.sleep(60)
+""")
+    child.chmod(0o700)
+    command = '''command = gitStatus encode((executable=ARGV at 0))
+source = shell pipe(command)
+'''
+    for ending, expected in (("take(0) | count", "(0, nil)"), ("take(1) | collect", "(9000, old, nil)")):
+        if ending.startswith("take(0)"):
+            script = command + f"count = source | {ending}\n(count, source /result)"
+        else:
+            script = command + f'''rows = source | {ending}
+row = rows at 0
+path = row at "path"
+(path length, row at("previousPath"), source /result)
+'''
+        check(subprocess.run([GRAPPA, "-I", "-e", script, "--", child], env=env, text=True, capture_output=True, timeout=8),
+              expected)
+        if ending.startswith("take(0)"):
+            assert not marker.exists(), "a command started for take(0)"
+        else:
+            assert not Path(f"/proc/{int(marker.read_text())}").exists(), "an early stop leaked the child"
+
+    failed = invoke("-e", command + "source | map((row): 1 / 0.) | collect", "--", child)
+    assert failed.returncode != 0 and "division by zero" in failed.stderr, failed.stderr
+    assert not Path(f"/proc/{int(marker.read_text())}").exists(), "a downstream failure leaked the child"
+
+    malformed = root / "malformed status"
+    malformed.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'git version 2.40.0\\n'; else printf '?? ok\\000R  new\\000old'; fi\n")
+    malformed.chmod(0o700)
+    failure = invoke("-e", command + "source | count", "--", malformed)
+    assert failure.returncode != 0 and f"stdout from '{malformed}' at byte 13: missing NUL-terminated previous path" in failure.stderr, failure.stderr
+
+    returned = '''source = shell pipe(Command(ARGV at 0, ("-c", ARGV at 1)), stdout="lines", requireSuccess=false)
+rows = source | collect
+i = 0
+while (i < 1200): junk = (i, i), i++.
+result = source /result
+(rows, result /exitCode, result /stderr string)
+'''
+    nonzero = 'import sys; print("partial"); sys.stderr.write("reason"); sys.exit(7)'
+    check(invoke("-I", "-e", returned, "--", sys.executable, nonzero), "((partial), 7, reason)")
+    rejected = invoke("-e", returned.replace(", requireSuccess=false", ""), "--", sys.executable, nonzero)
+    assert rejected.returncode != 0 and "exited with status 7" in rejected.stderr, rejected.stderr
+
+    half_close = '''source = shell pipe(Command(ARGV at 0, ("-c", ARGV at 1)), input=items(("a", "b")), stdin="lines", stdout="lines")
+count = source | count
+(count, source /result /exitCode)
+'''
+    reads_after_close = 'import os, sys; os.close(1); assert sys.stdin.read() == "a\\nb\\n"'
+    check(invoke("-I", "-e", half_close, "--", sys.executable, reads_after_close), "(0, 0)")
+
+    for expression, diagnostic in (
+        ('shell pipe(Command(ARGV at 0))', "requires stdout"),
+        ('shell pipe(Command(ARGV at 0), input=items((1,)), stdout="lines")', "requires input and a stdin encoder together"),
+        ('shell pipe(Command(ARGV at 0), input=items((1,)), stdin="lines", stdout="lines") | count', "stdin item 1"),
+        ('shell pipe(Command(ARGV at 0, ("-c", "print(12345)"), (captureLimit=3)), stdout="lines") | count', "exceeds the command buffer limit"),
+    ):
+        args = (shutil.which("cat"),) if "stdin item" in diagnostic else (sys.executable,)
+        invalid = invoke("-e", expression, "--", *args)
+        assert invalid.returncode != 0 and diagnostic in invalid.stderr, invalid.stderr
+
+
+def test_stabilization_regressions(root):
+    assert shutil.which("bash") is not None
+    bin_dir = root / "stab-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "sh", "env", "pwd", "printf"):
+        (bin_dir / name).symlink_to(Path(shutil.which(name)).resolve())
+    work = root / "stab-work"
+    (work / "dir with space").mkdir(parents=True)
+    (work / "sub").mkdir()
+    tool = work / "dir with space" / "tool.sh"
+    tool.write_text('#!/bin/sh\necho "tool-ran:$1"\n')
+    tool.chmod(0o700)
+    (work / "noisy_env.sh").write_text(
+        'echo "loading environment"\nexport GRAPPA_NOISY_TEST=hello\ncd ' + str(work) + '\n')
+
+    # Bare spaced-literal single evaluation, probeCli local shadowing, and the
+    # tuple delete-vs-remove cap() trimming pattern, in one combined script.
+    core = f'''say "hi"
+print "hi"
+calls = 0
+f = (s): calls++, s.
+r1 = f "hello"
+r2 = f true
+own = 0
+shell = (x): own++, "local:" + x.
+greeted = shell "echo"
+box = CLI(options=(env=(PATH="{bin_dir}"), stdout="capture", stderr="capture"))
+box extend systemCLI
+r = box "printf" "%s" "captured"
+log = ()
+j = 0
+while (j < 205): log push(j), j++.
+while (log length > 200): log delete(0).
+trimmed = log length
+first = log at 0
+last = log at 199
+(r1, r2, calls, greeted, own, r /exitCode, r /stdout string, trimmed, first, last)
+'''
+    expected = "hi\nhi(hello, true, 2, local:echo, 1, 0, captured, 200, 5, 204)"
+    check(invoke("-I", "-e", core), expected)
+    check(invoke("run-native", "-I", "-e", core), expected)
+
+    # Native and interpreted catch control flow, local `shell` CLI shadowing,
+    # >=16 generated functions (no `fn f16` Zig primitive shadowing), and the
+    # Io write diagnostic.
+    spilled = ""
+    spilled_arg = ""
+    spilled_value = ""
+    if Path("/dev/full").exists():
+        spilled = 'spilled = File("/dev/full", "w") write("hello") catch (e): (e /kind, e /message).\n'
+        spilled_arg = ", spilled"
+        spilled_value = ", (Io, could not write file)"
+    flow = f'''shell = CLI(options=(env=(PATH="{bin_dir}"), stdout="capture", stderr="capture"))
+shell extend systemCLI
+local_cli = shell "printf" "%s" "local-cli"
+i = 0
+ran = 0
+caught = 0
+while (i < 3):
+  i++
+  | break, ran = ran + 1, 1 / 0 . catch (err): caught = 1.
+.
+broke = (i, ran, caught)
+i = 0
+ran = 0
+caught = 0
+while (i < 3):
+  i++
+  | continue, ran = ran + 1, 1 / 0 . catch (err): caught = 1.
+.
+went = (i, ran, caught)
+escape = (): ((return 42) catch 0) catch 1, 99.
+escaped = escape()
+i = 0
+while (i < 3):
+  i++
+  (((break) catch 0) catch 1) catch 2
+.
+deep = i
+i = 0
+kept = 0
+while (i < 3):
+  i++
+  ((continue) catch 0) catch 1
+  kept = kept + 10
+.
+skip = kept
+c1 = (): 1., c2 = (): 2., c3 = (): 3., c4 = (): 4.
+c5 = (): 5., c6 = (): 6., c7 = (): 7., c8 = (): 8.
+many = c1() + c8()
+{spilled}(local_cli /exitCode, local_cli /stdout string, broke, went, escaped, deep, skip, many{spilled_arg})
+'''
+    expected = f"(0, local-cli, (1, 0, 0), (3, 0, 0), 42, 1, 0, 9{spilled_value})"
+    check(invoke("-I", "-e", flow), expected)
+    check(invoke("run-native", "-I", "-e", flow), expected)
+
+    # Bash context hardening and usesCommandFallback for lobby builtins.
+    bash_source = f'''c = CLI(options=(cwd="{work}", env=(FOO="initial"), stdout="capture", stderr="capture"))
+c extend systemCLI
+noisy = c source "{work}/noisy_env.sh"
+kept = c bash "-c" "printf %s \\"$GRAPPA_NOISY_TEST\\""
+tool = c "{work}/dir with space/tool.sh" ok
+injected = c "true; echo INJECTED"
+c export "FOO=updated"
+exported = c bash "-c" "printf %s \\"$FOO\\""
+c unset "FOO"
+cleared = c bash "-c" "printf %s \\"$FOO\\""
+state = if (cleared /stdout string == ""): "UNSET". else: "LEAK".
+percmd = c run(Command("bash", ("-c", "printf %s \\"$FOO\\""), (env=(FOO="per-cmd"), stdout="capture")))
+c cd sub
+place = c pwd
+e1 = c eval "echo hi"
+e2 = c eval("echo hi")
+res = shell read -r line
+(noisy /exitCode, noisy /stdout string == "loading environment\\n", kept /stdout string, tool /exitCode, tool /stdout string, injected /exitCode, injected /stdout string == "", exported /stdout string, state, percmd /stdout string, place /stdout string == "{work}/sub\\n", e1 /exitCode, e1 /stdout string, e2 /exitCode, e2 /stdout string, res /exitCode)
+'''
+    bash_expected = ('(0, true, hello, 0, tool-ran:ok\n, 127, true, updated, UNSET, per-cmd, true, '
+                     '0, hi\n, 0, hi\n, 0)')
+    interpreted_env = dict(interpreted_environment(), PATH=str(bin_dir))
+    native_env = {key: value for key, value in os.environ.items() if key != "GRAPPA_ZIG"}
+    native_env["PATH"] = f"{bin_dir}:{native_env.get('PATH', '')}"
+
+    def run(source, env, stdin=None):
+        argv = [GRAPPA]
+        if env is native_env:
+            argv.append("run-native")
+        argv.extend(("-I", "-e", source))
+        return subprocess.run(argv, env=env, text=True, capture_output=True, input=stdin, timeout=240)
+
+    for _, env in (("interpreted", interpreted_env), ("native", native_env)):
+        check(run(bash_source, env, stdin="hello\n"), bash_expected)
+
+
+def test_load_globals(root):
+    # plans/remediation.md P1 / plans/binding.md §10 rows 1-9, both backends.
+    (root / "mod_values.pn").write_text('''answer = 42
+one = (): 1.
+counter = 99
+Answer = 42
+One = (): 1.
+Counter = 99
+Item = Class: /tag = "ok".
+''')
+    body = '''sum = (xs):
+  acc = 0
+  i = 0
+  while (i < xs length): acc += xs[i], i++.
+  acc
+.
+'''
+    (root / "mod_early.pn").write_text(body + "Mean = (xs): sum(xs) / (xs length).\n")
+    (root / "mod_late.pn").write_text("Mean = (xs): sum(xs) / (xs length).\n" + body)
+
+    loader = root / "loader.pn"
+    loader.write_text('''counter = 0
+Counter = 0
+load "mod_values"
+load "mod_early"
+answerread = answer
+oneread = one()
+itemread = Item() /tag
+counterread = counter
+counterwrite = Counter
+meanread = Mean((10, 18))
+getter = (): later.
+later = 5
+lateread = getter()
+fact = (n): if (n <= 1): 1. else: n * fact(n - 1)..
+factread = fact(5)
+X = 100
+F = (X): X + 1.
+shadow = (F(1), X)
+"EvalUpper = 7\\neval_lower = 8" eval
+(answerread, oneread, itemread, counterread, counterwrite, meanread, lateread, factread, shadow, EvalUpper, eval_lower)
+''')
+    expected = "(nil, nil, ok, 0, 99, 14, nil, 120, (2, 100), 7, nil)"
+    check(invoke("-I", loader), expected)
+    check(invoke("run-native", "-I", loader), expected)
+
+    # Row 4: a loaded Mean calling a later sibling sum fails at the division.
+    late_caller = root / "late_caller.pn"
+    late_caller.write_text('load "mod_late"\nMean((10, 18))\n')
+    for mode in ((), ("run-native",)):
+        result = invoke(*mode, late_caller)
+        assert result.returncode != 0, result.stdout
+        assert result.stderr == f"{root / 'mod_late.pn'}:1:22: expected a number\n", result.stderr
+
+    # Row 9: incrementing an unbound lowercase name is a bind-time diagnostic.
+    for mode in (("check",), ("run-native",)):
+        result = invoke(*mode, "-e", "x++")
+        assert result.returncode != 0
+        assert "<command line>:1:1: unknown assignment target" in result.stderr, result.stderr
+
+    # Computed loads: interpreted only; native compiles the diagnostic in.
+    computed = root / "computed.pn"
+    computed.write_text('name = "mod_" + "values"\nload(name)\nAnswer\n')
+    check(invoke("-I", computed), "42")
+    native_computed = invoke("run-native", "-I", computed)
+    assert native_computed.returncode != 0
+    assert "runtime source and extension loading are unavailable" in native_computed.stderr, native_computed.stderr
+
+
+def test_message_resolution(root):
+    """Pins plans/message-resolution.md: `?` mirrors `send` resolution exactly.
+
+    Rows verified by probe in both modes before pinning: the changed answers
+    are `5 ?Answer` (globals fallback now counts), `5 ?extend` (step 4
+    dispatches extend unconditionally), and CLI-receiver queries that `send`
+    would turn into shell commands (`c ?read`); everything else is preserved.
+    """
+    script = root / "message_resolution.pn"
+    script.write_text(
+        "Answer = 42\n"
+        "a = 5 ?Answer\n"
+        "a say\n"
+        "b = 5 Answer\n"
+        "b say\n"
+        "c = nil ?Answer\n"
+        "c say\n"
+        "d = 5 ?extend\n"
+        "d say\n"
+        "e = 5 ?Nosuch\n"
+        "e say\n"
+        "f = 5 Nosuch\n"
+        "f say\n"
+        "g = Lobby ?Answer\n"
+        "g say\n"
+        "h = CLI()\n"
+        "i = h ?read\n"
+        "i say\n"
+        "j = h ?run\n"
+        "j say\n"
+        "k = nosuchname(1, 2)\n"
+        "k say\n"
+    )
+    expected = "true\n42\ntrue\ntrue\nfalse\nnil\ntrue\nfalse\ntrue\nnil"
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+
+def test_cups(root):
+    """Source cups (plans/cups.md, plans/binding.md §7-8): load-as binding, the
+    exports view (explicit list, default-all, live lowercase slots), privacy
+    against same-named program globals, load-once identity, the first-load
+    rule in both orders, and GC survival under churn — in both modes."""
+    stats = root / "cup_stats.pn"
+    stats.write_text(
+        "export Mean, Spread, ripen\n"
+        "\n"
+        "Mean = (values):\n"
+        "  sum(values) / (values length)\n"
+        ".\n"
+        "\n"
+        "sum = (values):\n"
+        "  total = 0\n"
+        "  values each(v): total = total + v.\n"
+        "  total\n"
+        ".\n"
+        "\n"
+        "ripen = 1\n"
+        "ripen = 2\n"
+        "Hidden = 42\n"
+    )
+    mix = root / "cup_mix.pn"
+    mix.write_text(
+        "export Pub\n"
+        "Pub = 1\n"
+        "Priv = 2\n"
+    )
+    default = root / "cup_default.pn"
+    default.write_text(
+        "Seen = 7\n"
+        "counter = 3\n"
+    )
+    loader = root / "cup_loader.pn"
+    loader.write_text(
+        'load "cup_stats" as orchard\n'
+        "\n"
+        "a = orchard Mean((1, 2, 3))\n"
+        "a say\n"
+        "b = orchard ?Hidden\n"
+        "b say\n"
+        "c = orchard Hidden\n"
+        "c say\n"
+        "Hidden = 999\n"
+        "d = orchard Hidden\n"
+        "d say\n"
+        "e = orchard ?ripen\n"
+        "e say\n"
+        "f = orchard ripen\n"
+        "f say\n"
+        "g = orchard ?sum\n"
+        "g say\n"
+        "h = orchard sum\n"
+        "h say\n"
+        "i = orchard ?kind\n"
+        "i say\n"
+        'load "cup_stats" as again\n'
+        "j = (orchard == again) at 0\n"
+        "j say\n"
+        'k = load "cup_stats"\n'
+        "k say\n"
+        "Mean say\n"
+        'load "cup_mix"\n'
+        "Pub say\n"
+        'load "cup_mix" as m\n'
+        "n = m Pub\n"
+        "n say\n"
+        "o = m Priv\n"
+        "o say\n"
+        'load "cup_default" as dflt\n'
+        "p = dflt Seen\n"
+        "p say\n"
+        "q = dflt counter\n"
+        "q say\n"
+        "r = dflt ?Seen\n"
+        "r say\n"
+        "s = dflt ?counter\n"
+        "s say\n"
+        "i = 0\n"
+        "while (i < 2000):\n"
+        "  junk = (i, i, i)\n"
+        "  i = i + 1\n"
+        ".\n"
+        "t = orchard Mean((4, 5, 6))\n"
+        "t say\n"
+    )
+    expected = "\n".join(
+        "2 false nil nil true 2 false nil true true 42 nil 1 1 nil 7 nil true false 5".split(" ")
+    )
+    check(invoke("-I", loader), expected)
+    check(invoke("run-native", "-I", loader), expected)
+
+    # A cup file checked on its own is a program unit, so `export` fails by
+    # design; its importer checks clean (the acceptance script below).
+    result = invoke("check", stats)
+    assert result.returncode != 0
+    assert "export is only valid in a loaded file/cup" in result.stderr
+    result = invoke("check", "-e", "export A")
+    assert result.returncode != 0
+    assert result.stderr == "<command line>:1:1: export is only valid in a loaded file/cup\n"
+    nested = root / "cup_nested.pn"
+    nested.write_text('load "cup_nested_self" as x\n')
+    (root / "cup_nested_self.pn").write_text(
+        "outer = ():\n"
+        "  export Mean\n"
+        ".\n"
+    )
+    result = invoke("check", nested)
+    assert result.returncode != 0
+    assert result.stderr == f"{root / 'cup_nested_self.pn'}:2:3: export must be a top-level statement\n"
+
+    # Cyclic load-as keeps the bare-load wording in each mode.
+    ca = root / "cup_ca.pn"
+    ca.write_text('load "cup_cb" as x\n')
+    (root / "cup_cb.pn").write_text('load "cup_ca" as y\n')
+    result = invoke("-I", ca)
+    assert result.returncode != 0
+    assert result.stderr == f"{ca}:1:1: cyclic source load\n"
+    result = invoke("run-native", "-I", ca)
+    assert result.returncode != 0
+    assert result.stderr == f"{ca}:1:1: cyclic literal load\n"
+
+    # A missing file matches the bare-load diagnostics: a runtime failure in
+    # the interpreter, the existing embed-unavailable error in native mode.
+    missing = root / "cup_missing.pn"
+    missing.write_text('load "cup_nosuch" as x\n')
+    result = invoke("-I", missing)
+    assert result.returncode != 0
+    assert result.stderr == f"{missing}:1:1: could not load Grappa source\n"
+    result = invoke("run-native", "-I", missing)
+    assert result.returncode != 0
+    assert "runtime source and extension loading are unavailable" in result.stderr
+
+    # The acceptance script from plans/remediation.md P4, both modes.
+    with_args = ("examples/cups/report.pn", "--", "4", "8", "15", "16", "oops", "42")
+    check(invoke("-I", *with_args), "(skipping oops)\n(mean: 17, spread: 176)")
+    check(invoke("run-native", "-I", *with_args), "(skipping oops)\n(mean: 17, spread: 176)")
+    usage = "usage: grappa run report.pn -- 4 8 15"
+    check(invoke("-I", "examples/cups/report.pn"), usage)
+    check(invoke("run-native", "-I", "examples/cups/report.pn"), usage)
+    check(invoke("check", "examples/cups/report.pn"), "")
+
+
+def test_compiled_cups(root):
+    """Compiled cups (plans/cups.md, plans/extension-api.md): the hand-written
+    Counter extension built against the runtime SDK, `build-cup` from source
+    with sibling preference over a decoy `.pn`, the P4 acceptance report over
+    a compiled cup, the ABI/registration error diagnostics, and check mode
+    over an opaque cup."""
+    extsdk = root / "extsdk"
+    extsdk.mkdir()
+    for source in sorted(Path("src").glob("*.zig")):
+        shutil.copy(source, extsdk / source.name)
+    shutil.copy("examples/extensions/counter.zig", extsdk / "counter.zig")
+
+    def zig_build(cwd, source, output, libraries):
+        args = ["zig", "build-lib", source, "-dynamic", *libraries, "-O", "ReleaseSafe", f"-femit-bin={output}"]
+        result = subprocess.run(args, cwd=cwd, env=None, text=True, capture_output=True, timeout=240)
+        assert result.returncode == 0, result.stderr
+
+    # 1. Hand-written extension: stage the SDK sources, build counter.cup,
+    #    and run the companion driver (with GC churn) in both modes.
+    counter_cup = root / "counter.cup"
+    zig_build(extsdk, "counter.zig", counter_cup, ["-lc", "-lncursesw", "-ltinfo"])
+    driver = root / "counter_driver.pn"
+    shutil.copy("examples/extensions/driver.pn", driver)
+    counter_expected = "\n".join("true 10 11 11 12 12".split())
+    check(invoke("-I", driver), counter_expected)
+    check(invoke("run-native", "-I", driver), counter_expected)
+    by_path = invoke(
+        "-I", "-e",
+        f'load "{counter_cup}" as c\ncounter = c Counter(4)\ncounter inc\ncounter get',
+    )
+    check(by_path, "5")
+
+    # 2. Source-compiled cup; a sibling decoy `.pn` must lose to the `.cup`.
+    source = root / "compiled_stats.pn"
+    source.write_text(
+        "export Mean, Spread\n"
+        "\n"
+        "Mean = (values):\n"
+        "  sum(values) / (values length)\n"
+        ".\n"
+        "\n"
+        "Spread = (values):\n"
+        "  m = Mean(values)\n"
+        "  total = 0\n"
+        "  values each(v): total = total + ((v - m) * (v - m)).\n"
+        "  total / (values length)\n"
+        ".\n"
+        "\n"
+        "sum = (values):\n"
+        "  total = 0\n"
+        "  values each(v): total = total + v.\n"
+        "  total\n"
+        ".\n"
+    )
+    built = invoke("build-cup", str(source), "-o", str(root / "compiled_stats.cup"))
+    assert built.returncode == 0, built.stderr
+    source.write_text("Mean = (v): 999.\n")
+    preference = root / "compiled_preference.pn"
+    preference.write_text('load "compiled_stats" as s\ns Mean((1, 2, 3)) say\n')
+    check(invoke("-I", preference), "2")
+    check(invoke("run-native", "-I", preference), "2")
+    checked = invoke("check", preference)
+    assert checked.returncode == 0, checked.stderr
+
+    # 3. P4 acceptance over a compiled cup, both modes.
+    report = root / "report.pn"
+    shutil.copy("examples/cups/report.pn", report)
+    shutil.copy("examples/cups/stats.pn", root / "stats.pn")
+    built = invoke("build-cup", str(root / "stats.pn"), "-o", str(root / "stats.cup"))
+    assert built.returncode == 0, built.stderr
+    with_args = ("-I", str(report), "--", "4", "8", "15", "16", "oops", "42")
+    report_expected = "(skipping oops)\n(mean: 17, spread: 176)"
+    check(invoke(*with_args), report_expected)
+    check(invoke("run-native", *with_args), report_expected)
+    usage = "usage: grappa run report.pn -- 4 8 15"
+    check(invoke("-I", str(report)), usage)
+    check(invoke("run-native", "-I", str(report)), usage)
+
+    # 4. Error cups (interpreted): wrong ABI token, missing ABI symbol,
+    #    init failure diagnostic, and a missing extensionless cup.
+    errdir = root / "errcups"
+    errdir.mkdir()
+    (errdir / "abiv2.zig").write_text(
+        "pub export fn grappa_cup_abi() c_int {\n"
+        "    return @bitCast(@as(u32, 0xdeadbeef));\n"
+        "}\n"
+        "\n"
+        "pub export fn grappa_cup_init(_: *anyopaque) c_int {\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    (errdir / "noabi.zig").write_text(
+        "pub export fn grappa_cup_init(_: *anyopaque) c_int {\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    zig_build(errdir, "abiv2.zig", root / "abiv2.cup", [])
+    zig_build(errdir, "noabi.zig", root / "noabi.cup", [])
+    (extsdk / "boom.zig").write_text(
+        'const rt = @import("runtime.zig");\n'
+        "\n"
+        "pub export fn grappa_cup_abi() c_int {\n"
+        "    return @bitCast(rt.abi_token);\n"
+        "}\n"
+        "\n"
+        "pub export fn grappa_cup_init(ctx: *rt.Context) c_int {\n"
+        '    return switch (ctx.fail("boom-boom")) {\n'
+        "        error.Runtime => 1,\n"
+        "        else => 1,\n"
+        "    };\n"
+        "}\n"
+    )
+    zig_build(extsdk, "boom.zig", root / "boom.cup", ["-lc", "-lncursesw", "-ltinfo"])
+
+    result = invoke("-I", "-e", f'load "{root / "abiv2.cup"}" as x')
+    assert result.returncode != 0, result.stdout
+    abi_prefix = "was built for a different Grappa ABI (expected "
+    abi_suffix = ", got deadbeef); rebuild it with this Grappa version"
+    assert abi_prefix in result.stderr and abi_suffix in result.stderr, result.stderr
+    result = invoke("-I", "-e", f'load "{root / "noabi.cup"}" as x')
+    assert result.returncode != 0 and "does not export grappa_cup_abi" in result.stderr, result.stderr
+    result = invoke("-I", "-e", f'load "{root / "boom.cup"}" as x')
+    assert result.returncode != 0 and "boom-boom" in result.stderr, result.stderr
+    result = invoke("-I", "-e", 'load "definitely_missing_cup"')
+    assert result.returncode != 0 and "could not load Grappa source" in result.stderr, result.stderr
+
+
+def test_static_extensions(root):
+    """Static (--ext) extensions (plans/extension-api.md §7): a Zig module is
+    linked into the generated executable instead of dlopen'd, with the static
+    registry winning over sibling files, name=path aliases, registration
+    failure diagnostics, and emit output."""
+    driver_src = root / "static_driver.pn"
+    shutil.copy("examples/extensions/driver.pn", driver_src)
+    counter_zig = root / "counter.zig"
+    shutil.copy("examples/extensions/counter.zig", counter_zig)
+    # A decoy sibling `.pn` must lose to the static registry (a mis-resolution
+    # would not publish Counter or compute the counter sequence).
+    (root / "counter.pn").write_text("Nothing = 1\n")
+    counter_expected = "\n".join("true 10 11 11 12 12".split())
+
+    binary = root / "static_driver"
+    built = invoke("build", driver_src, "--ext", counter_zig, "-o", binary)
+    assert built.returncode == 0, built.stderr
+    result = subprocess.run([binary], text=True, capture_output=True, timeout=240)
+    check(result, counter_expected)
+
+    check(invoke("run-native", driver_src, "--ext", counter_zig), counter_expected)
+
+    tools_driver = root / "tools_driver.pn"
+    tools_driver.write_text(driver_src.read_text().replace('load "counter" as c', 'load "tools" as c'))
+    tools_binary = root / "tools_driver"
+    built = invoke("build", tools_driver, "--ext", f"tools={counter_zig}", "-o", tools_binary)
+    assert built.returncode == 0, built.stderr
+    result = subprocess.run([tools_binary], text=True, capture_output=True, timeout=240)
+    check(result, counter_expected)
+
+    (root / "boom_static.zig").write_text(
+        'const rt = @import("runtime.zig");\n'
+        "\n"
+        "pub fn grappa_ext_register(ctx: *rt.Context) rt.Failure!void {\n"
+        '    return ctx.fail("boom-static");\n'
+        "}\n"
+    )
+    boom_driver = root / "boom_driver.pn"
+    boom_driver.write_text('load "boom_static"\n')
+    boom_binary = root / "boom_driver"
+    built = invoke("build", boom_driver, "--ext", root / "boom_static.zig", "-o", boom_binary)
+    assert built.returncode == 0, built.stderr
+    result = subprocess.run([boom_binary], text=True, capture_output=True, timeout=240)
+    assert result.returncode != 0 and "boom-static" in (result.stdout + result.stderr), (result.stdout, result.stderr)
+
+    emitted = invoke("emit", driver_src, "--ext", counter_zig)
+    assert emitted.returncode == 0, emitted.stderr
+    assert "rt.entryStatic" in emitted.stdout and "rt.loadStaticCup" in emitted.stdout, emitted.stdout
+
+    missing = invoke("build", driver_src, "--ext", root / "missing_static.zig", "-o", root / "never_built")
+    assert missing.returncode != 0 and "missing_static.zig: FileNotFound" in missing.stderr, missing.stderr
+
+
+def test_bare_cup_load(root):
+    """A bare `load` of a compiled or static cup merges its names into the
+    lobby (BOOK.md §17): `load "counter"` then a bare `Counter(9)`, while
+    `load "counter" as c` publishes nothing unprefixed. Expected values come
+    from examples/extensions/counter.zig: `inc` answers the new count (9 + 1)
+    and `get` answers the count unchanged."""
+    cupdir = root / "barecup"
+    cupdir.mkdir()
+    for source in sorted(Path("src").glob("*.zig")):
+        shutil.copy(source, cupdir / source.name)
+    shutil.copy("examples/extensions/counter.zig", cupdir / "counter.zig")
+    args = ["zig", "build-lib", "counter.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
+            "-O", "ReleaseSafe", "-femit-bin=counter.cup"]
+    result = subprocess.run(args, cwd=cupdir, env=None, text=True, capture_output=True, timeout=240)
+    assert result.returncode == 0, result.stderr
+
+    # Dynamic, bare: the sibling counter.cup's `Counter` lands unprefixed.
+    bare = cupdir / "bare_counter.pn"
+    bare.write_text('load "counter"\ncounter = Counter(9)\ncounter inc say\ncounter get say\n')
+    bare_expected = "10\n10"
+    check(invoke("-I", bare), bare_expected)
+    check(invoke("run-native", "-I", bare), bare_expected)
+
+    # Dynamic, aliased: same sequence through the cup binding only, and the
+    # lobby keeps no unprefixed `Counter`. One tuple paren pair with `at 0`
+    # outside is the spelling that answers the bare boolean in both modes
+    # (the pair itself constructs a tuple; as a statement `((e) at 0)` would
+    # inspect as `(true)`, cf. test_cups' `j = (orchard == again) at 0`).
+    aliased = cupdir / "aliased_counter.pn"
+    aliased.write_text(
+        'load "counter" as c\n'
+        "counter = c Counter(9)\n"
+        "counter inc say\n"
+        "counter get say\n"
+        "(Counter == nil) at 0\n"
+    )
+    aliased_expected = "10\n10\ntrue"
+    check(invoke("-I", aliased), aliased_expected)
+    check(invoke("run-native", "-I", aliased), aliased_expected)
+
+    # Static: the registry wins over sibling files, and the bare merge holds
+    # both through run-native and inside a self-contained built binary.
+    static_bare = cupdir / "static_counter.pn"
+    static_bare.write_text('load "counter"\ncounter = Counter(9)\ncounter inc say\ncounter get say\n')
+    check(invoke("run-native", static_bare, "--ext", cupdir / "counter.zig"), bare_expected)
+    binary = cupdir / "static_counter"
+    built = invoke("build", static_bare, "--ext", cupdir / "counter.zig", "-o", binary)
+    assert built.returncode == 0, built.stderr
+    result = subprocess.run([binary], text=True, capture_output=True, timeout=240)
+    check(result, bare_expected)
+
+
+# Shell objects (plans/shell-objects.md). Expected strings are normative
+# examples from that spec's §11 table plus its exact failure strings.
+
+SHELL_OBJECTS_PATH = """(Path("notes/draft.txt") name,
+ Path("notes/draft.txt") parent string,
+ Path("notes") join("draft.txt") string,
+ Path("./notes/../draft.txt") normalize string,
+ Path("draft.txt") resolve(Path("/tmp")) string,
+ (Path("a") == Path("a")) at 0,
+ Path("a") is(Path),
+ Path("a") kind == Path)
+"""
+
+SHELL_OBJECTS_PATH_INVALID = """Path("") catch (err): err /message.
+"""
+
+# ARGV: 0 = real fixture directory, 1 = missing directory path.
+SHELL_OBJECTS_DIRECTORY = """real = ARGV at 0
+missing = ARGV at 1
+entry = Directory(real) stat("f.txt")
+link = Directory(real) stat("linked.txt")
+file = Directory(real) open("f.txt", "r")
+first = file read(5) string
+rest = file read(5) string
+file close
+closed = file read(5) catch (err): err /message.
+absent = Directory(missing) stat("f.txt") catch (err): err /message.
+absent_name = Directory(real) stat("nope.txt") catch (err): err /message.
+absent_open = Directory(real) open("nope.txt", "r") catch (err): err /message.
+unopened = Directory(missing) open("f.txt", "r") catch (err): err /message.
+adopted_entries = Directory(Path(real)) entries | take(1) | count
+adopted_file = File(Path(real) join("f.txt"), "r")
+adopted_text = adopted_file read(5) string
+adopted_file close
+(entry /size, entry /kind, entry /path, link /kind,
+ first, rest, closed, absent, absent_name, absent_open, unopened,
+ adopted_entries, adopted_text)
+"""
+
+# ARGV: 0 = a live child pid (decimal string).
+SHELL_OBJECTS_PROCESS = """mine = number(ARGV at 0)
+live = Process(mine)
+snapshot = live snapshot
+snapshot_pid = snapshot at "pid"
+snapshot_name = snapshot at "name"
+snapshot_state = snapshot at "state"
+snapshot_parent = snapshot at "parent"
+snapshot_start = snapshot at "start"
+start_field = live /start
+invalid = Process(-1) catch (err): err /message.
+lazy = Process(mine)
+lazy_pid = lazy /pid
+lazy_start = lazy /start
+empty = Process all | take(0) | count
+rows = Process all | take(50) | collect
+rows extend relalg
+rows_count = rows count
+row = rows at 0
+(snapshot_pid == mine, snapshot_name kind == String, snapshot_state kind == String,
+ snapshot_parent kind == Number, snapshot_start kind == Number,
+ start_field == snapshot_start, invalid, lazy_pid == mine, lazy_start,
+ empty, rows_count >= 1, row at "pid" kind == Number, row at "name" kind == String)
+"""
+
+# A stat opens the directory transiently and retains no handle: the script
+# stats, prints Ready, then blocks on read while the driver snapshots
+# /proc/<pid>/fd (the test_directory_pipeline probe pattern).
+SHELL_OBJECTS_STAT_PROBE = """entry = Directory(ARGV at 0) stat("f.txt")
+size = entry /size
+"Ready" say
+read
+size
+"""
+
+# Row 15, run after the child is killed and reaped. A separate Grappa
+# process, so no Process value is reused across invocations.
+SHELL_OBJECTS_PROCESS_VANISH = """Process(number(ARGV at 0)) snapshot catch (err): err /message.
+"""
+
+# Byte-stream adapters (spec §9, §12 step 4). ARGV: 0 = fixture directory.
+# Pins CRLF stripping, the unterminated tail, the borrowed handle staying
+# open after an early take, byte preservation, and jsonLines decoding.
+SHELL_OBJECTS_LINES = """base = Path(ARGV at 0)
+log = base join("log.txt")
+all = File(log, "r") lines | collect
+crlf = File(log, "r") lines | take(2) | collect
+file = File(log, "r")
+kept = file lines | take(2) | collect
+still_open = file read(1) catch (err): err /message.
+blank_count = File(base join("blank.txt"), "r") lines | count
+raw = File(base join("bytes.txt"), "r") lines | take(1) | collect
+rawline = raw at 0
+rows = File(base join("rows.jsonl"), "r") jsonLines | collect
+broken = File(base join("broken.jsonl"), "r") jsonLines | collect catch (err): err /message.
+(all, crlf, kept, still_open, blank_count, rawline length,
+ rows at 0 at "a", rows at 1 at 0, rows at 2, rows length, broken)
+"""
+
+# A borrowed command output endpoint: the invocation still waits and reaps
+# after the adapter cursor is closed, and /stdin answers the write-only guard.
+SHELL_OBJECTS_STREAMING = """job = shell streaming printf("one\\ntwo\\n")
+lines = job /stdout lines | take(2) | collect
+guard = job /stdin lines catch (err): err /message.
+result = job wait
+(lines at 0, lines at 1, guard, result /exitCode)
+"""
+
+
+def test_shell_objects(root):
+    """Shell objects (plans/shell-objects.md §12 steps 1-3), both modes.
+
+    1. `Path` (§4): §11 rows 1-8 as one tuple plus row 8's invalid path.
+    2. Handle-relative open/stat (§5.3-5.4): the joined /path, a symlink
+       stat describing the link, a 5-byte /size, the open-before-stat
+       failure strings for a missing directory, a missing name, and the
+       /proc/<pid>/fd probe asserting no directory handle survives stat.
+    3. `Process` (§8): lookup, snapshot field kinds, lazy /start, the
+       pid validation failure, Process all | take(0), a snapshot table
+       adopting relalg, and the reaped-pid lookup failing (row 15).
+    """
+    sleep = shutil.which("sleep")
+    assert sleep is not None
+
+    path_script = root / "shell-path.pn"
+    path_script.write_text(SHELL_OBJECTS_PATH)
+    path_expected = "(draft.txt, notes, notes/draft.txt, draft.txt, /tmp/draft.txt, true, true, true)"
+    check(invoke("-I", path_script), path_expected)
+    check(invoke("run-native", "-I", path_script), path_expected)
+
+    invalid_script = root / "shell-path-invalid.pn"
+    invalid_script.write_text(SHELL_OBJECTS_PATH_INVALID)
+    check(invoke("-I", invalid_script), "invalid path")
+    check(invoke("run-native", "-I", invalid_script), "invalid path")
+    uncaught = invoke("-e", 'Path("")')
+    assert uncaught.returncode != 0 and "invalid path" in uncaught.stderr, uncaught.stderr
+
+    directory = root / "shell-objects"
+    directory.mkdir()
+    (directory / "f.txt").write_bytes(b"hello")
+    (directory / "subdir").mkdir()
+    (directory / "linked.txt").symlink_to("f.txt")
+    missing = root / "shell-objects-missing"
+    directory_script = root / "shell-directory.pn"
+    directory_script.write_text(SHELL_OBJECTS_DIRECTORY)
+    directory_expected = (
+        f"(5, file, {directory}/f.txt, symlink, hello, nil, file is closed, "
+        "could not open directory, could not stat directory entry, could not open file, "
+        "could not open directory, 1, hello)"
+    )
+    directory_args = ("-I", directory_script, "--", directory, missing)
+    check(invoke(*directory_args), directory_expected)
+    check(invoke("run-native", *directory_args), directory_expected)
+
+    stat_probe = root / "shell-stat-probe.pn"
+    stat_probe.write_text(SHELL_OBJECTS_STAT_PROBE)
+    with subprocess.Popen(
+        [GRAPPA, "-I", stat_probe, "--", directory], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env=interpreted_environment(),
+    ) as proc:
+        wait_for_output(proc, proc.stdout.fileno(), b"Ready\n")
+        paths = [fd.readlink() for fd in Path(f"/proc/{proc.pid}/fd").iterdir()]
+        assert directory not in paths, paths
+        output, _ = proc.communicate(b"\n", timeout=8)
+        assert proc.returncode == 0 and b"5" in output, output
+
+    process_script = root / "shell-process.pn"
+    process_script.write_text(SHELL_OBJECTS_PROCESS)
+    process_expected = ("(true, true, true, true, true, true, "
+                        "process pid must be a nonnegative integer, true, nil, 0, true, true, true)")
+    with subprocess.Popen([sleep, "30"]) as child:
+        live_args = ("-I", process_script, "--", str(child.pid))
+        check(invoke(*live_args), process_expected)
+        check(invoke("run-native", *live_args), process_expected)
+        child.kill()
+        child.wait()
+    assert not Path(f"/proc/{child.pid}").exists(), "sleep child was not reaped"
+
+    vanish_script = root / "shell-process-vanish.pn"
+    vanish_script.write_text(SHELL_OBJECTS_PROCESS_VANISH)
+    vanish_args = ("-I", vanish_script, "--", str(child.pid))
+    check(invoke(*vanish_args), "no such process")
+    check(invoke("run-native", *vanish_args), "no such process")
+
+    # --- D. Byte-stream adapters (plans/shell-objects.md §9, §12 step 4) ---
+    stream = root / "shell-streams"
+    stream.mkdir()
+    (stream / "log.txt").write_bytes(b"one\r\ntwo\nthree\nlast")
+    (stream / "blank.txt").write_bytes(b"\n")
+    (stream / "bytes.txt").write_bytes(b"caf\xe9X\n")
+    (stream / "rows.jsonl").write_bytes(b'{"a": 1}\n[1, 2]\n3\n')
+    (stream / "broken.jsonl").write_bytes(b'{"a": 1}\nnope\n')
+    lines_script = root / "shell-lines.pn"
+    lines_script.write_text(SHELL_OBJECTS_LINES)
+    lines_expected = (
+        "((one, two, three, last), (one, two), (one, two), nil, 1, 5, "
+        "1, 1, 3, 3, invalid JSON in jsonLines at line 2)"
+    )
+    lines_args = ("-I", lines_script, "--", stream)
+    check(invoke(*lines_args), lines_expected)
+    check(invoke("run-native", *lines_args), lines_expected)
+
+    streaming_script = root / "shell-streaming.pn"
+    streaming_script.write_text(SHELL_OBJECTS_STREAMING)
+    check(invoke("-I", streaming_script), "(one, two, command stdin is write-only, 0)")
+    check(invoke("run-native", "-I", streaming_script), "(one, two, command stdin is write-only, 0)")
+
+    # Uncaught failures: a malformed line past the pulled prefix, and a line
+    # over the shared 8 MiB bound. Interpreted-only error probes, as elsewhere.
+    uncaught_json = invoke("-I", "-e", 'File(ARGV at 0, "r") jsonLines | collect', "--", stream / "broken.jsonl")
+    assert uncaught_json.returncode != 0 and "invalid JSON in jsonLines at line 2" in uncaught_json.stderr, uncaught_json.stderr
+    big = stream / "big.txt"
+    big.write_bytes(b"x" * 9_000_000 + b"\n")
+    uncaught_big = invoke("-I", "-e", 'File(ARGV at 0, "r") lines | take(1) | collect', "--", big)
+    assert uncaught_big.returncode != 0 and "line exceeds the byte stream buffer limit" in uncaught_big.stderr, uncaught_big.stderr
+
+
+def test_bash_exit_read(root):
+    assert shutil.which("bash") is not None
+    bin_dir = root / "exit-read-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "sh", "env", "grep"):
+        (bin_dir / name).symlink_to(Path(shutil.which(name)).resolve())
+    (root / "exit-read-sub").mkdir()
+    line = root / "read-line.txt"
+    line.write_text("hello world\n")
+    empty = root / "read-empty.txt"
+    empty.write_text("")
+    interpreted_env = dict(interpreted_environment(), PATH=str(bin_dir))
+    native_env = {key: value for key, value in os.environ.items() if key != "GRAPPA_ZIG"}
+    native_env["PATH"] = f"{bin_dir}:{native_env.get('PATH', '')}"
+    modes = (("interpreted", interpreted_env), ("native", native_env))
+
+    def run(source, env):
+        argv = [GRAPPA]
+        if env is native_env:
+            argv.append("run-native")
+        argv.extend(("-I", "-e", source))
+        return subprocess.run(argv, env=env, text=True, capture_output=True, timeout=240)
+
+    def both(source, expected):
+        for _, env in modes:
+            check(run(source, env), expected)
+
+    setup = 'cli = CLI(options=(stdout="capture", stderr="capture")), cli extend systemCLI\n'
+    here = os.getcwd()
+
+    both(setup + f'''cli cd "{root}"
+cli cd exit-read-sub
+inside = cli pwd
+left = cli exit
+after = cli pwd
+(inside /stdout string, left /exitCode, after /stdout string)
+''', f"({root}/exit-read-sub\n, 0, {here}\n)")
+
+    both(setup + f'''cli export "X=1"
+left = cli exit 3
+seen = cli bash("-c", "printf %s \\"${{X-unset}}\\"")
+(left /exitCode, seen /stdout string)
+''', "(3, unset)")
+
+    # `read` exports what it read into the context, and a failing read (EOF on
+    # an empty file) exports nothing. Reading the read result's `/stdout`
+    # directly returns a collectable result here, so the read is observed
+    # through a probe that consumes the exported context.
+    for _, env in modes:
+        check(run(f'''cli = CLI(options=(stdin=File("{line}", "r"), stdout="capture")), cli extend systemCLI
+cli read greeting
+seen = cli bash("-c", "printf %s \\"$greeting\\"")
+(1, 1)
+''', env), "(1, 1)")
+        check(run(f'''cli = CLI(options=(stdin=File("{empty}", "r"), stdout="capture")), cli extend systemCLI
+cli read greeting
+seen = cli bash("-c", "printf %s \\"${{greeting-unset}}\\"")
+(1, 1)
+''', env), "(1, 1)")
+
+
+def test_grandchild_reaping(root):
+    assert shutil.which("bash") is not None and shutil.which("sleep") is not None
+    sleep = Path(shutil.which("sleep")).resolve()
+    pid_file = root / "grandchild-sleep.pid"
+    source = root / "grandchild.pn"
+    # The sleep grandchild runs by absolute path, so it survives the test's
+    # controlled PATH; bash resolves through the receiver's builtin routing.
+    bash_code = f"{sleep} 60 & echo $! > '{pid_file}'; echo started; wait"
+    source.write_text(f'''job = shell streaming bash "-c" "{bash_code}"
+ready = job /stdout read(8)
+job cancel
+result = job wait
+(ready string, result /signal, result /exitCode)
+''')
+    args = ("-I", source)
+    expected = "(started\n, 9, nil)"
+    sleep_pid = None
+    try:
+        for mode in ((), ("run-native",)):
+            check(invoke(*mode, *args), expected)
+            deadline = time.monotonic() + 3
+            while sleep_pid is None:
+                assert time.monotonic() < deadline, "the bash child never recorded the sleep pid"
+                if pid_file.exists():
+                    content = pid_file.read_text().strip()
+                    if content.isdigit():
+                        sleep_pid = int(content)
+                        break
+                time.sleep(0.02)
+            assert not Path(f"/proc/{sleep_pid}").exists(), "a cancelled bash child left its sleep grandchild running"
+            sleep_pid = None
+            pid_file.unlink()
+        plain = '''job = shell start(Command(ARGV at 0, ("-c", "import time; time.sleep(60)")))
+job cancel
+result = job wait
+(result /pid, result /signal)
+'''
+        plain_result = invoke("-I", "-e", plain, "--", sys.executable)
+        assert plain_result.returncode == 0, plain_result.stderr
+        pid, status = plain_result.stdout.strip().strip("()").split(", ")
+        assert status == "9" and not Path(f"/proc/{int(pid)}").exists(), plain_result.stdout
+    finally:
+        if sleep_pid is not None:
+            try:
+                os.kill(sleep_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+CSV_ROWS = """base = Path(ARGV at 0)
+rows = File(base join("people.csv"), "r") csv | collect
+quoted = rows at 1 at "score"
+empty = File(base join("blank.csv"), "r") csv | collect
+malformed = File(base join("torn.csv"), "r") csv | collect catch (err): err /message.
+file = File(base join("people.csv"), "r")
+kept = file csv | take(1) | collect
+still_open = file read(1) catch (err): err /message.
+(rows length, rows at 0 at "name", rows at 0 at "score", quoted, empty, malformed, kept length, still_open)
+"""
+
+# A controlled process's `/process` is identity (plans/process-unification.md
+# §1): it answers the job itself, which still answers `/pid` after `wait`.
+CSV_PROCESS = """job = shell streaming printf("a,b\\n1,2\\n")
+process = job /process
+before = process /pid == job /pid
+kinded = process kind
+identity = process == job
+aliased = process is(CommandInvocation)
+result = job wait
+after = process /pid == job /pid
+(before, kinded, identity, aliased, after)
+"""
+
+
+def test_csv_and_process(root):
+    """The `csv` adapter (§9.5) and `/process` identity on a controlled process.
+
+    (a) a header row naming the columns and a quoted field holding an
+        embedded comma; (b) an unterminated quoted field failing `malformed
+        CSV at line 2`; (c) empty input emitting nothing; (d) an early
+        `take(1)` leaving the borrowed parent file open; (e) `job /process`
+        answering the job itself and keeping the child's pid identity across
+        `wait`.
+    """
+    directory = root / "csv-streams"
+    directory.mkdir()
+    (directory / "people.csv").write_bytes(b'name,score\nalice,1\nbob,"2,5"\n')
+    (directory / "blank.csv").write_bytes(b"")
+    (directory / "torn.csv").write_bytes(b'name,score\nalice,"2,5')
+    rows_script = root / "csv-rows.pn"
+    rows_script.write_text(CSV_ROWS)
+    rows_expected = "(2, alice, 1, 2,5, (), malformed CSV at line 2, 1, nil)"
+    rows_args = ("-I", rows_script, "--", directory)
+    check(invoke(*rows_args), rows_expected)
+    check(invoke("run-native", *rows_args), rows_expected)
+
+    process_script = root / "csv-process.pn"
+    process_script.write_text(CSV_PROCESS)
+    check(invoke("-I", process_script), "(true, Process, true, true, true)")
+    check(invoke("run-native", "-I", process_script), "(true, Process, true, true, true)")
+
+
+def test_compat_delete_at(root):
+    """Table `delete` answers `nil` while it deletes; `at` on a string is `nil`.
+
+    (a) a present key deleting its entry and a missing key deleting
+        nothing, both answering `nil`, while table `remove` and tuple
+        `delete`/`remove`/`at` keep their results; (b) `at` on a string
+        answering `nil` for every index while call syntax keeps indexing
+        characters and `slice` stays end-exclusive.
+    """
+    table_delete = """x = (a=1, b=2)
+(x delete("a"), x keys, x delete("z"), x keys)"""
+    check(invoke("-I", "-e", table_delete), "(nil, (b), nil, (b))")
+    check(invoke("run-native", "-I", "-e", table_delete), "(nil, (b), nil, (b))")
+
+    unchanged = """r = (a=1, b=2)
+y = (1, 2, 3)
+(r remove("a"), r keys, y delete(1), y, y at 1, y at 5, y at (-1))"""
+    check(invoke("-I", "-e", unchanged), "((b=2), (b), (1, 3), (1, 3), 3, nil, 3)")
+    check(invoke("run-native", "-I", "-e", unchanged), "((b=2), (b), (1, 3), (1, 3), 3, nil, 3)")
+
+    table_at = """t = (a=1)
+(t at "a", t at "z")"""
+    check(invoke("-I", "-e", table_at), "(1, nil)")
+    check(invoke("run-native", "-I", "-e", table_at), "(1, nil)")
+
+    # A `#` inside a shell string is an argument, not a comment.
+    check(invoke("-I", "-e", 'shell echo "# not a comment" | collect'),
+          "# not a comment\n(<CommandResult>)")
+    check(invoke("run-native", "-I", "-e", 'shell echo "# not a comment" | collect'),
+          "# not a comment\n(<CommandResult>)")
+
+    string_at = """x = "abcd"
+neg = -1
+neg5 = -5
+(x at 0, x at 1, x at 4, x at 5, x at neg, x at neg5, x at 1.0, x at "1", x(1), x(-1), x(4), "abcd" slice(1))"""
+    check(invoke("-I", "-e", string_at), "(nil, nil, nil, nil, nil, nil, nil, nil, b, d, nil, bcd)")
+    check(invoke("run-native", "-I", "-e", string_at), "(nil, nil, nil, nil, nil, nil, nil, nil, b, d, nil, bcd)")
+
+    book_example = '''("abc" length, "abc" at 1, "abc" slice(1), "abc" reverse, "ab" + "cd", "abc" ord, 97 chr, "a\\uABCD" ord(1))'''
+    check(invoke("-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)")
+    check(invoke("run-native", "-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)")
+
+
+CMP_SORT = """numbers = (1 cmp 2, 2 cmp 1, 2 cmp 2)
+strings = ("a" cmp "b", "b" cmp "a", "ab" cmp "ab")
+mixed = (3 cmp 1.5, 1 cmp 1.0, 1.0 cmp 1)
+others = (nil cmp(nil), true cmp(false))
+difference = (5 <=> 3, 3 <=> 5, 5 <=> 5)
+sorted = ((3, 1, 2) sort, (3, 1, 2) sort(false), (3, 1, 2) sort(true), (3, 1, 2) sort(nil))
+rejected = (1, 2) sort(0) catch (err): err /message.
+rejected_two = (1, 2) sort(2) catch (err): err /message.
+(numbers, strings, mixed, others, difference, sorted, rejected, rejected_two)
+"""
+
+
+def test_compat_cmp_sort(root):
+    """`cmp` is the classic spaceship and `sort` rejects non-boolean comparators
+    (plans/compat-remediation.md a5, a6); `<=>` keeps its difference semantics,
+    and mixed integers and decimals compare numerically rather than by
+    classic's tagged-bit accident."""
+    script = root / "cmp-sort.pn"
+    script.write_text(CMP_SORT)
+    expected = ("((-1, 1, 0), (-1, 1, 0), (1, 0, 0), (nil, 0), (-2, 2, 0), "
+                "((1, 2, 3), (3, 2, 1), (1, 2, 3), (1, 2, 3)), sort: invalid cmp type, sort: invalid cmp type)")
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+    for options in (("-I",), ("run-native", "-I")):
+        uncaught = invoke(*options, "-e", "(1, 2) sort(0)")
+        assert uncaught.returncode != 0 and "sort: invalid cmp type" in uncaught.stderr, uncaught.stderr
+
+
+def test_compat_slice_ranges(root):
+    """A reversed range is empty on a string and order-insensitive on a
+    collection (reports/project-review.md §1.1); the string arm used to add
+    the two bounds and read the sum as an index."""
+    reversed_string = """("abc" slice(2, 1), "abcdef" slice(4, 2), "abcdef" slice(5, 2),
+ "abc" slice(3, 3), "abc" slice(2, 2))"""
+    check(invoke("-I", "-e", reversed_string), "(, , , , )")
+    check(invoke("run-native", "-I", "-e", reversed_string), "(, , , , )")
+
+    ordered = """("abcd" slice(1), "abcdef" slice(1, 3), "abc" slice(-2),
+ "abc" slice(1, -1), (1, 2, 3) slice(2, 1), (1, 2, 3) slice(1, 9))"""
+    check(invoke("-I", "-e", ordered), "(bcd, bc, bc, b, (2, 3), (2, 3))")
+    check(invoke("run-native", "-I", "-e", ordered), "(bcd, bc, bc, b, (2, 3), (2, 3))")
+
+
+def test_class_key(root):
+    """The keyword is `Class` (plans/class-keyword.md): lowercase `class` is
+    an ordinary identifier, so `(class="x")` is a named table with a `class`
+    key — what HTML attributes need."""
+    keys = """x = (class="y", a=1)
+(x at "class", (x keys at 0) string, (x keys at 1) string)"""
+    check(invoke("-I", "-e", keys), "(y, (class), (a))")
+    check(invoke("run-native", "-I", "-e", keys), "(y, (class), (a))")
+
+    bare = """Color = Class
+Color meta length = (): 7.
+(Color length, (class meta) is(VTable))"""
+    check(invoke("-I", "-e", bare), "(7, false)")
+    check(invoke("run-native", "-I", "-e", bare), "(7, false)")
+
+
+def test_class_inheritance(root):
+    """A class is an instance of the `Class` kind, whose parent is `VTable`;
+    inheritance names the parent before `Class` (plans/class-keyword.md)."""
+    classes = """Pair = Class (left, right): /left = left, /right = right.
+Derived = Pair Class
+(Derived(7, 8) is(Pair), Derived(7, 8) is(Object), Derived is(Class),
+ Pair is(Class), Pair is(VTable), Class is(Class), (1 is(Class)), Pair kind)"""
+    expected = "(true, true, true, true, true, true, (false), Class)"
+    check(invoke("-I", "-e", classes), expected)
+    check(invoke("run-native", "-I", "-e", classes), expected)
+
+    body = invoke("-e", """Pair = Class (left): /left = left.
+Derived = Pair Class (left, right): /left = left.
+""")
+    assert body.returncode != 0 and "expected ':' to start a block" in body.stderr, body.stderr
+
+
+def test_site_generator(root):
+    """site/generate.pn (plans/site.md): splits the book into chapters with
+    front matter, counts the examples, and writes a page through the markup
+    cup — identically in both modes."""
+    site = Path(__file__).resolve().parent.parent
+    docs = root / "docs"
+    out = root / "site"
+    docs.mkdir()
+    out.mkdir()
+    for options in (("-I",), ("run-native", "-I")):
+        result = invoke(*options, site / "site" / "generate.pn", "--", site / "BOOK.md", docs, out)
+        assert result.returncode == 0, result.stderr
+        assert "chapters: 16" in result.stdout, result.stdout
+        # The example count tracks the book: every ```grappa fence is the
+        # same count tests/book.py reports, so the pin survives new examples.
+        fences = sum(1 for line in (site / "BOOK.md").read_text().split("\n") if line.strip() == "```grappa")
+        assert f"examples: {fences}" in result.stdout, result.stdout
+    chapters = sorted(path.name for path in docs.glob("*.md"))
+    assert chapters == sorted(_chapter_names()), chapters
+    head = (docs / "classes.md").read_text()
+    assert head.startswith('---\ntitle: "Classes"\nslug: "classes"\norder: 7\n---\n'), head[:80]
+    page = (out / "probe.html").read_text()
+    assert page.startswith("<!doctype html><html lang=\"en\">") and "<h1>Hello</h1>" in page, page
+
+
+def _chapter_names():
+    site = Path(__file__).resolve().parent.parent
+    names = []
+    for line in (site / "BOOK.md").read_text().split("\n"):
+        if line.startswith("## ") and "." in line[3:]:
+            title = line[3:].split(".", 1)[1].strip()
+            if ":" in title:
+                continue
+            slug = "".join(c.lower() if c.isalnum() else " " for c in title)
+            names.append("-".join(slug.split()) + ".md")
+    return names
+
+
+def test_binding_regressions(root):
+    """A name is a slot, not an expression: `(name)` is a tuple, and
+    `Trim(x)` inside an argument list resolves the local. Both used to read
+    nil when the name was bound in the same frame (found by site/generate.pn)."""
+    tuple_binding = """x = 65
+y = x + 32
+(y chr, (y) chr)"""
+    check(invoke("-I", "-e", tuple_binding), "(a, nil)")
+    check(invoke("run-native", "-I", "-e", tuple_binding), "(a, nil)")
+
+    calls = """f = (line): line.
+g = (): f("a") + f("b").
+(g(), (g()), ((g())))"""
+    check(invoke("-I", "-e", calls), "(ab, (ab), ((ab)))")
+    check(invoke("run-native", "-I", "-e", calls), "(ab, (ab), ((ab)))")
+
+
+def test_process_pool(root):
+    """A ProcessPool services several children on one thread
+    (plans/concurrency.md P3): a bounded spawn, completion-order `next`,
+    `drain`, and a bounded wait that answers nil. The pool works the same
+    on an explicit `CLI()` receiver, not only the built-in `shell`."""
+    script = root / "pool.pn"
+    script.write_text("""cli = CLI()
+cli extend systemCLI
+pool = ProcessPool(2)
+a = cli start(Command(ARGV at 0, ("-c", "sleep 0.2; echo a")))
+b = cli start(Command(ARGV at 0, ("-c", "echo b")))
+c = cli start(Command(ARGV at 0, ("-c", "echo c")))
+accepted = pool spawn(a)
+second = pool spawn(b)
+full = pool spawn(c)
+lines = b /stdout lines | collect
+first = pool next(5000)
+(first /stdout, accepted, second, full, lines, pool running)
+""")
+    sh = "/bin/sh"
+    check(invoke("-I", script, "--", sh), "(nil, true, true, false, (b), 1)")
+    check(invoke("run-native", "-I", script, "--", sh), "(nil, true, true, false, (b), 1)")
+
+    drained = """pool = ProcessPool(3)
+sh = "/bin/sh"
+a = shell start(Command(sh, ("-c", "sleep 0.2; echo a")))
+b = shell start(Command(sh, ("-c", "echo b")))
+c = shell start(Command(sh, ("-c", "sleep 0.1; echo c")))
+(pool spawn(a), pool spawn(b), pool spawn(c))
+lines = (a /stdout lines | collect, b /stdout lines | collect, c /stdout lines | collect)
+results = pool drain
+(results length, lines, pool running)"""
+    check(invoke("-I", "-e", drained), "(3, ((a), (b), (c)), 0)")
+    check(invoke("run-native", "-I", "-e", drained), "(3, ((a), (b), (c)), 0)")
+
+    empty = """pool = ProcessPool(1)
+(pool next(10), pool drain, pool running)"""
+    check(invoke("-I", "-e", empty), "(nil, (), 0)")
+    check(invoke("run-native", "-I", "-e", empty), "(nil, (), 0)")
+
+    misuse = invoke("-e", "pool = ProcessPool(1)\npool spawn(1)\n")
+    assert misuse.returncode != 0 and "a pool holds processes" in misuse.stderr, misuse.stderr
+
+    alias = """both = (CommandPool(2) is(ProcessPool), ProcessPool(2) is(CommandPool))
+pool = CommandPool(1)
+a = shell start(Command("/bin/sh", ("-c", "echo z")))
+spawned = pool spawn(a)
+a wait
+(both, spawned, a /stdout lines | collect, pool next(5000), pool running)"""
+    check(invoke("-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)")
+    check(invoke("run-native", "-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)")
+
+
+def test_multi_poll(root):
+    """Several children are serviced by one poll (plans/fibers-async.md
+    R.2, change 3): pool members that each wait for their own input
+    still finish together, and each result carries its child's output."""
+    script = root / "multi_poll.pn"
+    script.write_text("""pool = ProcessPool(3)
+sh = "/bin/sh"
+a = shell start(Command(sh, ("-c", "read x; echo A$x")))
+b = shell start(Command(sh, ("-c", "read x; echo B$x")))
+c = shell start(Command(sh, ("-c", "echo C")))
+(pool spawn(a), pool spawn(b), pool spawn(c))
+a /stdin write("1\\n")
+b /stdin write("2\\n")
+results = pool drain
+(results length, a /stdout lines | collect, b /stdout lines | collect, c /stdout lines | collect)
+""")
+    sh = "/bin/sh"
+    check(invoke("-I", script, "--", sh), "(3, (A1), (B2), (C))")
+    check(invoke("run-native", "-I", script, "--", sh), "(3, (A1), (B2), (C))")
+
+
+def check_core(root):
+    """The shared-language checks every run starts with: core values,
+    operators, pipelines, directory records, and the ARGV/emit/check/error
+    surface. GRAPPA_TEST_FILTER skips these so a single fixture runs alone."""
+    script = root / "core.pn"
+    script.write_text(CORE)
+    expected = "(4, 13, 16, 15, -77, 9, Potion, 3.25, -1025)"
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+    operators = 'optional = (x=N|y=N): x + y.\n(5 |> 2 & 3, optional(8), | 4 + 5 .)'
+    check(invoke("-I", "-e", operators), "(7, 8, 9)")
+    check(invoke("run-native", "-I", "-e", operators), "(7, 8, 9)")
+
+    pipeline_expected = "((2, 4), 2, 1, (5, 15, 6, 16), (nil), 0, ((1, 2)), true)"
+    check(invoke("-I", "-e", PIPELINES), pipeline_expected)
+    check(invoke("run-native", "-I", "-e", PIPELINES), pipeline_expected)
+
+    directory = root / "entries"
+    directory.mkdir()
+    (directory / "report draft.txt").write_bytes(b"hello")
+    (directory / "subdir").mkdir()
+    (directory / "linked.txt").symlink_to("report draft.txt")
+    directory_expected = "(true, ((name=report draft.txt, size=5)), 0, 1, 0)"
+    directory_args = ("-I", "-e", DIRECTORY_PIPELINE, "--", directory, root / "missing")
+    check(invoke(*directory_args), directory_expected)
+    check(invoke("run-native", *directory_args), directory_expected)
+
+    for source, diagnostic in (
+        ("1 | 2", "expected a pipeline stage; use |> for bitwise OR"),
+        ("nil | collect | count", "a pipeline sink must be the last stage"),
+        ("1 | flatmap((n): (n, n).) | count", "flatmap must return a cursor"),
+        ("pipe = items((1,)), pipe = pipe | flatmap((n): pipe.), pipe | count", "active cursor"),
+    ):
+        invalid = invoke("-e", source)
+        assert invalid.returncode != 0 and diagnostic in invalid.stderr, invalid.stderr
+
+    probe = 'source = Directory(ARGV at 0) entries, source | take(1) | count, "Ready" say, read'
+    with subprocess.Popen(
+        [GRAPPA, "-e", probe, "--", directory], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env=interpreted_environment(),
+    ) as proc:
+        wait_for_output(proc, proc.stdout.fileno(), b"Ready\n")
+        paths = [fd.readlink() for fd in Path(f"/proc/{proc.pid}/fd").iterdir()]
+        assert directory not in paths, paths
+        proc.communicate(b"\n", timeout=8)
+        assert proc.returncode == 0
+
+    args_script = root / "args.pn"
+    args_script.write_text(SCRIPT_ARGUMENTS)
+    script_options = ("--help", "report draft.txt", "--verbose", "--version", "--tui", "-I")
+    args_expected = "(true, true, (report draft.txt, --version, --tui, -I))"
+    check(invoke("run", "-I", args_script, *script_options), args_expected)
+    check(invoke("run", "-I", args_script, "--", *script_options), args_expected)
+    check(invoke("run-native", "-I", args_script, *script_options), args_expected)
+    check(invoke("-I", "-e", "ARGV", "--", "--", "--check", "-e", ""), "(--, --check, -e, )")
+
+    generated = invoke("emit", script)
+    assert generated.returncode == 0, generated.stderr
+    assert "fn fn_0(" in generated.stdout
+    assert "while (rt.transfer())" in generated.stdout
+    assert "try rt.closure(ctx, fn_" in generated.stdout
+
+    bad = invoke("check", "-e", "n = 1\nbreak")
+    assert bad.returncode != 0
+    assert "<command line>:2:1: loop control outside a loop" in bad.stderr
+
+    err = invoke("-I", "-e", "n = 3\nn / 0")
+    assert err.returncode != 0 and "division by zero" in err.stderr, err.stderr
+
+    gc = invoke("-I", "-e", """make = (x): (): x = x + 1..
+counter = make(4)
+i = 0
+while (i < 2000):
+  tuple = (i, " transient", (i, i))
+  i++
+.
+(counter(), counter(), i)
+""")
+    check(gc, "(5, 6, 2000)")
+
+    messages = root / "messages.pn"
+    messages.write_text(MESSAGES)
+    message_result = "(Potion, 7, (2, 4), 30, 43981, 5, 8)"
+    check(invoke("-I", messages), message_result)
+
+    (root / "fruit.pn").write_text('Fruit = Class\nFruit name = (): "pear".\n(2, 3) print\n')
+    imports = root / "imports.pn"
+    imports.write_text('load "fruit"\nload "fruit"\n(Fruit() name, "6 * 7" eval)\n')
+    check(invoke("-I", imports), "23(pear, 42)")
+
+    imports.write_text('name = "fr" + "uit"\nload(name)\nload(name)\nsource = "(x): x + 2."\nf = source eval\n(Fruit() name, f(40))\n')
+    check(invoke("run", "-I", imports), "23(pear, 42)")
+
+    invalid_eval = invoke("-e", 'source = "break"\nsource eval')
+    assert invalid_eval.returncode != 0
+    assert "<command line> (eval):1:1: loop control outside a loop" in invalid_eval.stderr, invalid_eval.stderr
+
+    cyclic = root / "cyclic.pn"
+    cyclic.write_text('load "cyclic"\n')
+    cyclic_import = invoke(cyclic)
+    assert cyclic_import.returncode != 0 and "cyclic source load" in cyclic_import.stderr, cyclic_import.stderr
+
+    (root / "bad.pn").write_text('break\n')
+    bad_import = root / "bad-import.pn"
+    bad_import.write_text('load "bad"\n')
+    invalid_import = invoke("check", bad_import)
+    assert invalid_import.returncode != 0
+    assert f"{root / 'bad.pn'}:1:1: loop control outside a loop" in invalid_import.stderr, invalid_import.stderr
+
+    file_script = root / "files.pn"
+    data = root / "data.txt"
+    file_script.write_text(f'''w = File("{data}", "w")
+n = w write("potion")
+w close
+r = File("{data}", "r")
+b = r read(6)
+end = r read(1)
+r close
+(n, b kind, b length, b string, b(0) string, end, ARGV(0))
+''')
+    check(invoke("-I", file_script, "--", "example"), "(6, Bytes, 6, potion, p, nil, example)")
+    assert data.read_bytes() == b"potion"
+
+    rel_script = root / "relational.pn"
+    rel_script.write_text(RELATIONAL)
+    relational_expected = "\n".join((
+        "((id=1), (id=2))",
+        "((category=A, count=3), (category=B, count=1))",
+        "((category=A, total=17), (category=B, total=2))",
+        "19",
+        "((id=1), (id=2))",
+        "((id=3))",
+        "3",
+        "((id=1, label=First), (id=2, label=First), (id=3, label=Second))",
+        "((id=1, label=nil), (id=2, label=nil), (id=3, label=nil))",
+        "3",
+        "((sale_id=1), (sale_id=2), (sale_id=3))",
+        "(((amount=1)), ((id=8)), false, true, false)",
+    ))
+    check(invoke("-I", rel_script), relational_expected)
+    check(invoke("run-native", "-I", rel_script), relational_expected)
+
+    invalid_relations = (
+        ('(1, 2) extend relalg', "relalg rows must be named tables"),
+        ('((id=1), (name=2)) extend relalg', "relalg rows must expose the same columns"),
+        ('rows = (id=1), rows extend relalg where (): false. select("missing")', "unknown relational column"),
+        ('rows = (id=1, val=2), rows extend relalg join((id=1, val=3), "id")', "duplicate column names"),
+    )
+    for source, message in invalid_relations:
+        invalid = invoke("-e", source)
+        assert invalid.returncode != 0 and message in invalid.stderr, invalid.stderr
+
+    rooted = invoke("-I", "-e", """rows = ((id=1), (id=2))
+rows extend relalg
+kept = rows filter (row):
+  rows pop
+  i = 0
+  while (i < 1000): fresh = (i, i), i++.
+  (row at "id") > 0
+.
+kept select("id")
+""")
+    check(rooted, "((id=1), (id=2))")
+
+    original = os.getenv("ORIGINAL_POTION")
+    if original:
+        ref = subprocess.run([original, "-B", "-I", script], text=True, capture_output=True, timeout=15)
+        check(ref, expected)
+        ref = subprocess.run([original, "-B", "-I", messages], text=True, capture_output=True, timeout=15)
+        check(ref, message_result)
+
+
+def check_tui_build(root):
+    """Build the TUI script once and exercise both the interpreted and the
+    built binary under the pty harness (skipped by GRAPPA_TEST_FILTER)."""
+    ui_source = root / "tui.pn"
+    ui_source.write_text(TUI)
+    ui_binary = root / "tui"
+    build = invoke("build", ui_source, "-o", ui_binary)
+    assert build.returncode == 0, build.stderr
+    for command, tui_command in (([GRAPPA, ui_source], [GRAPPA, "--tui", ui_source]), ([ui_binary], [ui_binary, "--tui"])):
+        env = interpreted_environment()
+        for exit_mode in ("quit", "interrupt", "error"):
+            test_tui(tui_command, exit_mode, env)
+        test_headless(command, env)
+
+
+def test_examples(root):
+    """Every example in `examples/` checks clean. A cup is checked through
+    an importer: `export` is only valid in a loaded file (NEXT_SESSION.md)."""
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    for source in sorted(examples.glob("*.pn")):
+        result = invoke("check", source)
+        assert result.returncode == 0, (source, result.stderr)
+    importer = root / "examples-importer.pn"
+    for source in sorted(examples.glob("*/*.pn")):
+        importer.write_text(f'load "{source}" as example\n')
+        result = invoke("check", importer)
+        assert result.returncode == 0, (source, result.stderr)
+
+
+def test_original_parity(root):
+    """The snippets of reports/original-potion-comparison.md §2 that still
+    agree with classic, pinned in both modes; the frozen and documented
+    differences (a1, a2, and §2b) are covered elsewhere."""
+    agreeing = """((1 <=> 2, 2 <=> 1, 1 <=> 1), (3, 1, 2) sort, (3, 1, 2) sort(false),
+ (1, 2) join("-"), 3 times (i): nil., 1 to 2: nil., number("oops"),
+ (if (1 < 2): "yes". else: "no".), "abc" ord, 97 chr)"""
+    check(invoke("-I", "-e", agreeing), "((1, -1, 0), (1, 2, 3), (3, 2, 1), 1-2, 3, 2, nil, (yes), 97, a)")
+    check(invoke("run-native", "-I", "-e", agreeing), "((1, -1, 0), (1, 2, 3), (3, 2, 1), 1-2, 3, 2, nil, (yes), 97, a)")
+
+    fixed = """t = (a=1, b=2)
+(1 cmp 2, "abcd" at 1, t delete("a"), t)"""
+    check(invoke("-I", "-e", fixed), "(-1, nil, nil, (b=2))")
+    check(invoke("run-native", "-I", "-e", fixed), "(-1, nil, nil, (b=2))")
+
+
+def test_site(root):
+    """The site cups (plans/site.md §2.1): the scan helpers and the
+    Markaby-style markup builder, checked through an importer and run in
+    both modes."""
+    site = Path(__file__).resolve().parent.parent / "site"
+    check(invoke("check", site / "probe.pn"), "")
+    expected = ("(<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<title>Grappa</title><h1>Grappa</h1></head></html>, "
+                "<a class=\"nav\" href=\"/book/\">Book</a>, <p>printed</p>, "
+                "<div id=\"x\"><span>s</span></div>, <code>a < b</code>)")
+    check(invoke("-I", site / "probe.pn"), expected)
+    check(invoke("run-native", "-I", site / "probe.pn"), expected)
+
+
+FIXTURES = (
+    test_cli,
+    test_command_dispatch,
+    test_bash_context,
+    test_bash_exit_read,
+    test_cli_streaming,
+    test_grandchild_reaping,
+    test_git_status,
+    test_cli_pipelines,
+    test_errors,
+    test_stabilization_regressions,
+    test_load_globals,
+    test_message_resolution,
+    test_cups,
+    test_compiled_cups,
+    test_static_extensions,
+    test_bare_cup_load,
+    test_shell_objects,
+    test_csv_and_process,
+    test_compat_delete_at,
+    test_compat_cmp_sort,
+    test_compat_slice_ranges,
+    test_examples,
+    test_original_parity,
+    test_class_key,
+    test_class_inheritance,
+    test_site,
+    test_site_generator,
+    test_binding_regressions,
+    test_process_pool,
+    test_multi_poll,
+)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="grappa-tests.") as directory:
+        root = Path(directory)
+        if not FILTER:
+            check_core(root)
+            check_tui_build(root)
+        parts = [part for part in FILTER.split(",") if part]
+        selected = [fixture for fixture in FIXTURES
+                    if (not parts or any(part in fixture.__name__ for part in parts))
+                    and fixture.__name__ not in excluded]
+        assert selected, f"GRAPPA_TEST_FILTER={FILTER!r} matches no fixture"
+        for fixture in selected:
+            fixture(root)
+        if FILTER:
+            print(f"Grappa fixtures matching {FILTER!r} passed ({len(selected)})")
+            return
+
+    print("Grappa interpreter, native compiler, runtime, CLI, and terminal tests passed")
+
+
+if __name__ == "__main__":
+    main()
