@@ -5,8 +5,6 @@ import contextlib
 import fcntl
 import fnmatch
 import functools
-import hashlib
-import itertools
 import os
 from pathlib import Path
 import pty
@@ -317,6 +315,48 @@ COMPILE_LIMIT = 120
 PROGRAM_LIMIT = 30
 COMPILING = ("build", "build-cup", "run-native")
 
+# Standalone executables are the default product. For each fixture, these
+# programs (a script's file name, or a piece of its text) also go through
+# `build`, compiled beside `run-native`, and both must answer the same. Choose
+# programs that may run twice.
+STANDALONE = {
+    'check_core': ('relational.pn\n',),
+    'test_cli': ('cli.pn\n',),
+    'test_command_dispatch': ('tools ./dispatch_script',),
+    'test_bash_context': ('GRAPPA_CTX=lifted',),
+    'test_bash_exit_read': ('left = cli exit 3',),
+    'test_cli_streaming': ('cli-stream.pn\n',),
+    'test_grandchild_reaping': ('grandchild.pn\n',),
+    'test_git_status': ('git-status.pn\n',),
+    'test_cli_pipelines': ('cli-pipe.pn\n',),
+    'test_errors': ('Box = Class (code)',),
+    'test_stabilization_regressions': ('say "hi"',),
+    'test_load_globals': ('loader.pn\n',),
+    'test_message_resolution': ('message_resolution.pn\n',),
+    'test_cups': ('report.pn\n',),
+    'test_compiled_cups': ('counter_driver.pn\n',),
+    'test_async_cup': ('async_basic.pn\n',),
+    'test_async_faults': ('faults_tamper.pn\n',),
+    'test_shell_objects': ('shell-lines.pn\n',),
+    'test_csv_and_process': ('csv-rows.pn\n',),
+    'test_compat_delete_at': ('neg5 = -5',),
+    'test_compat_cmp_sort': ('cmp-sort.pn\n',),
+    'test_compat_slice_ranges': ('"abcdef" slice(1, 3)',),
+    'test_original_parity': ('(1 <=> 2, 2 <=> 1',),
+    'test_class_key': ('Color meta length',),
+    'test_class_inheritance': ('Derived = Pair Class',),
+    'test_mixins': ('mixin_user.pn\n',),
+    'test_site': ('probe.pn\n',),
+    'test_site_generator': ('generate.pn\n',),
+    'test_binding_regressions': ('f("a") + f("b")',),
+    'test_process_pool': ('pool.pn\n',),
+    'test_multi_poll': ('multi_poll.pn\n',),
+    'test_process_sweep': ('sweep_held.pn\n',),
+    'test_hosted': ('probe.pn\n', 'hosted-calls.pn\n',),
+}
+CURRENT = None  # the fixture or shared check now running
+PROVEN = set()  # its `STANDALONE` programs seen so far
+
 LIVE = set()  # process groups of the commands now running
 STOPPING = False
 COMPILES = []  # seconds of each compile of the fixture now running
@@ -364,7 +404,28 @@ def compile_slot():
         time.sleep(0.05)
 
 
-def execute(args, *, timeout=None, env=None, cwd=None, input=None, text=False, capture_output=True, check=False):
+def execute(args, *, env=None, cwd=None, input=None, text=False, **how):
+    """`run_command`, and for a program of `STANDALONE` the same through
+    `build`: the executable must answer exactly as `run-native` does."""
+    command = [str(arg) for arg in args]
+    plain = functools.partial(run_command, command, env=env, cwd=cwd, input=input, text=text, **how)
+    if command[:2] != [str(GRAPPA), "run-native"] or CURRENT is None:
+        return plain()
+    build, flags, words = split_program(command[2:])
+    program = program_text(build, cwd)
+    wanted = [piece for piece in STANDALONE.get(CURRENT, ()) if piece in program and piece not in PROVEN]
+    if not wanted:
+        return plain()
+    PROVEN.update(wanted)
+    binary = run_directory() / "tmp" / f"standalone-{CURRENT}-{len(PROVEN)}"
+    built, result = together([functools.partial(run_command, [GRAPPA, "build", *build, "-o", binary], env=env, cwd=cwd, text=True), plain])
+    assert built.returncode == 0, built.stderr
+    alone = run_command([binary, *flags, "--", *words], env=env, cwd=cwd, input=input, text=text, timeout=PROGRAM_LIMIT)
+    assert (alone.returncode, alone.stdout, alone.stderr) == (result.returncode, result.stdout, result.stderr), (alone, result)
+    return result
+
+
+def run_command(args, *, timeout=None, env=None, cwd=None, input=None, text=False, capture_output=True, check=False):
     """`subprocess.run` with output captured, a limit by kind of command, and
     the whole process group killed when the command does not finish."""
     command = [str(arg) for arg in args]
@@ -451,38 +512,18 @@ def locked(path):
         yield
 
 
-def compile_program(build, limit=None):
-    """The executable for `build`'s arguments, compiled once a run: its key is
-    what `emit` prints, which embeds every loaded source, and the bytes of
-    every extension. Returns (path, None), or (None, the failed result)."""
-    emitted = execute([GRAPPA, "emit", *build], env=interpreted_environment())
-    if emitted.returncode != 0:
-        return None, subprocess.CompletedProcess(emitted.args, emitted.returncode,
-                                                 emitted.stdout.decode(errors="replace"),
-                                                 emitted.stderr.decode(errors="replace"))
-    digest = hashlib.sha256(emitted.stdout)
-    for option, value in zip(build, build[1:]):
-        if option == "--ext":
-            digest.update(Path(value.split("=", 1)[-1]).read_bytes())
-    binary = run_directory() / "cache" / digest.hexdigest()
-    with locked(f"{binary}.lock"):
-        if not binary.exists():
-            partial = Path(f"{binary}.partial")
-            built = invoke("build", *build, "-o", partial, timeout=limit)
-            if built.returncode != 0:
-                return None, built
-            partial.rename(binary)
-    return binary, None
-
-
-def native(*args, env=None, input=None, compile_limit=None):
-    """What `invoke("run-native", *args)` answers, from a program compiled with
-    `build` (once a run) and executed directly."""
-    build, flags, words = split_program(args)
-    binary, failed = compile_program(build, compile_limit)
-    if failed:
-        return failed
-    return execute([binary, *flags, "--", *words], text=True, env=env, input=input)
+def program_text(build, cwd):
+    """The source that `build`'s arguments name."""
+    words = iter(build)
+    for word in words:
+        if word == "-e":
+            return next(words)
+        if word == "--ext":
+            next(words)
+        else:
+            path = Path(cwd or ".") / word
+            return f"{path.name}\n{path.read_text(errors='replace')}" if path.is_file() else word
+    return ""
 
 
 def together(tasks):
@@ -496,40 +537,29 @@ def together(tasks):
             raise
 
 
-def prebuild(*programs, direct=(), limits=()):
-    """Compile the programs `native` will be asked to run, in parallel, so that
-    whatever a fixture times or cancels runs with no compile beside it. The
-    `direct` cases go through `run-native` itself beside those builds, so they
-    must time nothing; their results are returned."""
-    tasks = [functools.partial(invoke, "run-native", *case[0], **options(case)) for case in direct]
-    tasks += [functools.partial(compile_program, split_program(args)[0], limit)
-              for args, limit in itertools.zip_longest(programs, limits)]
-    return together(tasks)[:len(direct)]
+def proven(name, fixture, root):
+    """Run `fixture`, and fail if a program it lists in `STANDALONE` never ran."""
+    global CURRENT
+    CURRENT = name
+    PROVEN.clear()
+    try:
+        fixture(root)
+        missed = set(STANDALONE.get(name, ())) - PROVEN
+        assert not missed, f"STANDALONE names no program of {name}: {missed}"
+    finally:
+        CURRENT = None
 
 
-def options(case):
-    """The env, input and compile limit of a case (args, expected[, options])."""
-    return case[2] if len(case) > 2 else {}
-
-
-def check_native(direct=(), built=()):
-    """The native half of a fixture. A case is (args, expected[, env and input]),
-    where expected is the stripped output or a function that asserts on the
-    result. `direct` cases go through `run-native` (see `prebuild`); `built`
-    cases run one at a time, after every compile has ended."""
-    results = prebuild(*(case[0] for case in built), direct=direct,
-                       limits=[options(case).get("compile_limit") for case in built])
-
-    def verify(result, expected):
-        if callable(expected):
-            expected(result)
+def check_native(cases):
+    """The native half of a fixture, through `run-native`, one case at a time.
+    A case is (args, expected[, env, input, timeout]), where expected is the stripped
+    output or a function that asserts on the result."""
+    for case in cases:
+        result = invoke("run-native", *case[0], **(case[2] if len(case) > 2 else {}))
+        if callable(case[1]):
+            case[1](result)
         else:
-            check(result, expected)
-
-    for case, result in zip(direct, results):
-        verify(result, case[1])
-    for case in built:
-        verify(native(*case[0], **options(case)), case[1])
+            check(result, case[1])
 
 
 def check(result, expected):
@@ -751,7 +781,7 @@ kept
     check(invoke("-I", "-e", gc), expected)
     built.append((("-I", "-e", gc), expected))
 
-    check_native(direct, built)
+    check_native(direct + built)
 
     test_error_cancellation(root)
 
@@ -875,7 +905,6 @@ def test_command_dispatch(root):
     both(setup + 'result = tools [ -f "dispatch missing" ]\nresult /exitCode', "1")
     source = setup + "result = tools read\nresult /exitCode"
     check(run(source, interpreted_env, input="a line\n"), "0")
-    # Standard input goes through `run-native` itself.
     direct = [(("-I", "-e", source), "0", {"env": native_env, "input": "a line\n"})]
 
     def compare_argv(program, words, reference_program, prefix=()):
@@ -897,7 +926,7 @@ def test_command_dispatch(root):
     both(setup + '''rows = tools pipe(Command("printf", ("%s\\n", "row")), stdout="lines") | collect
 rows''', "(row)")
     both("5 |> 2", "7")
-    check_native(direct, built)
+    check_native(direct + built)
 
 BASH_CONTEXT_CHILD = """import os, sys
 print(f"{sys.argv[1]}={os.environ.get(sys.argv[1])}")
@@ -1060,8 +1089,7 @@ rows = shell pipe(command) | where((row): (row at "worktreeStatus") == "M".) | t
 row = rows at 0
 (5 |> 2, rows length, row at "path", row at "worktreeStatus")
 ''', "(7, 1, tracked.txt, M)")
-    # The first program, which times nothing, goes through `run-native`.
-    check_native(built[:1], built[1:])
+    check_native(built)
 
 
 def test_cli_streaming(root):
@@ -1454,7 +1482,7 @@ res = shell read -r line
 
     check(run(bash_source, interpreted_env, stdin="hello\n"), bash_expected)
     built.append((("-I", "-e", bash_source), bash_expected, {"env": native_env, "input": "hello\n"}))
-    check_native(built[:1], built[1:])
+    check_native(built)
 
 
 def test_load_globals(root):
@@ -1853,8 +1881,7 @@ def test_main(root):
     )
     both((own,), "7\ntrue")
     both((param,), "3\ntrue")
-    # The run with script arguments goes through `run-native` itself.
-    check_native([built.pop(1)], built)
+    check_native(built)
 
     binary = root / "main_mod_bin"
     build = invoke("build", module, "-o", binary)
@@ -2087,8 +2114,7 @@ def test_cups(root):
     built.append((("-I", "examples/cups/report.pn"), usage))
     check(invoke("check", "examples/cups/report.pn"), "")
 
-    # The load diagnostics above are the compiler's own, through `run-native`.
-    check_native(built=built)
+    check_native(built)
 
 
 def test_compiled_cups(root):
@@ -2170,7 +2196,7 @@ def test_compiled_cups(root):
     check(invoke("-I", str(report)), usage)
     cases.append((("-I", str(report)), usage))
 
-    check_native(cases[:1], cases[1:])
+    check_native(cases)
 
     # 4. Error cups (interpreted): wrong ABI token, missing ABI symbol,
     #    init failure diagnostic, and a missing extensionless cup.
@@ -2506,11 +2532,8 @@ await(a, b, c)
         verify = functools.partial(refuses, name, message)
         verify(invoke("-I", script))
         failing.append((("-I", script), verify))
-    # The alias program, the first diagnostic (an exit status) and the static
-    # program go through `run-native`; none of them times anything.
-    direct = [built.pop(1), failing.pop(0), (static_args, basic_expected)]
-    assert direct[0][1] == "true"
-    check_native(direct, built + [(static_args, basic_expected)] + failing)
+    assert built[1][1] == "true"
+    check_native(built + [(static_args, basic_expected)] + failing)
 
 
 def test_async_faults(root):
@@ -2691,8 +2714,7 @@ while (i < 50):
         script.write_text(source)
         check(invoke("-I", script), expected)
         built.append((("-I", script), expected))
-    # `tamper`, which times nothing, goes through `run-native`.
-    check_native(built[:1], built[1:])
+    check_native(built)
 
     # Files that load each other: the compiler refuses a cycle of literal
     # loads, so only the interpreter can get this far.
@@ -2982,13 +3004,10 @@ Broken = (): async(broken).
         "held by a timeout",
     )
 
-    for run in (invoke, native):
-        if run is native:
-            prebuild(("-I", script, "--ext", async_zig))
+    for args in (("-I", script), ("run-native", "-I", script, "--ext", async_zig)):
         marker.unlink(missing_ok=True)
-        args = ("-I", script) if run is invoke else ("-I", script, "--ext", async_zig)
         started = time.monotonic()
-        result = run(*args)
+        result = invoke(*args)
         assert time.monotonic() - started < 30
         # An unawaited `first` of a process held the script until it ended.
         assert marker.exists(), result.stderr
@@ -3084,9 +3103,17 @@ raise "script failed"
     script.write_text(reports)
     failing_script = root / "end_failing.pn"
     failing_script.write_text(failing)
-    native_failing, = prebuild(("-I", ending), ("-I", script), direct=[(("-I", failing_script), None)])
+    # The timed programs are built first, so no compile is inside a measurement.
+    binaries = {source: root / f"{source.stem}-built" for source in (ending, script)}
+    for built in together([functools.partial(invoke, "build", source, "-o", binary) for source, binary in binaries.items()]):
+        assert built.returncode == 0, built.stderr
 
-    for run in (invoke, native):
+    def alone(flag, source):
+        return execute([binaries[source], flag, "--"], text=True)
+
+    check(invoke("run-native", "-I", ending), "script\nouter\ninner\nprocess done\n(handled, handled)")
+
+    for run in (invoke, alone):
         started = time.monotonic()
         result = run("-I", ending)
         elapsed = time.monotonic() - started
@@ -3096,7 +3123,7 @@ raise "script failed"
 
     listed = [(lib, 2, "lib broke"), (script, 4, "first"), (script, 5, "division by zero")]
     listed += [(script, 4, "first")] * 17
-    for run in (invoke, native):
+    for run in (invoke, alone, functools.partial(invoke, "run-native")):
         result = run("-I", script)
         assert result.returncode == 1, (result.returncode, result.stderr)
         assert result.stdout == "still ran\nscript\n", result.stdout
@@ -3106,7 +3133,7 @@ raise "script failed"
             pattern = rf"{re.escape(str(path))}:{number}:\d+: {message}"
             assert re.fullmatch(pattern, line), (pattern, line)
 
-    for result in (invoke("-I", failing_script), native_failing):
+    for result in (invoke("-I", failing_script), invoke("run-native", "-I", failing_script)):
         assert result.returncode == 1, (result.returncode, result.stderr)
         assert result.stdout == "", result.stdout
         pattern = rf"{re.escape(str(failing_script))}:7:\d+: script failed\n"
@@ -3262,22 +3289,17 @@ def test_shell_objects(root):
         "could not open directory, 1, hello)"
     )
     directory_args = ("-I", directory_script, "--", directory, missing)
-    # The directory script, which takes arguments, goes through `run-native`.
-    directory_native, = prebuild(*(("-I", script) for script in (
-        path_script, invalid_script, process_script, vanish_script, lines_script, streaming_script)),
-        direct=[(directory_args,)])
-
     path_expected = "(draft.txt, notes, notes/draft.txt, draft.txt, /tmp/draft.txt, true, true, true)"
     check(invoke("-I", path_script), path_expected)
-    check(native("-I", path_script), path_expected)
+    check(invoke("run-native", "-I", path_script), path_expected)
 
     check(invoke("-I", invalid_script), "invalid path")
-    check(native("-I", invalid_script), "invalid path")
+    check(invoke("run-native", "-I", invalid_script), "invalid path")
     uncaught = invoke("-e", 'Path("")')
     assert uncaught.returncode != 0 and "invalid path" in uncaught.stderr, uncaught.stderr
 
     check(invoke(*directory_args), directory_expected)
-    check(directory_native, directory_expected)
+    check(invoke("run-native", *directory_args), directory_expected)
 
     stat_probe = root / "shell-stat-probe.pn"
     stat_probe.write_text(SHELL_OBJECTS_STAT_PROBE)
@@ -3296,14 +3318,14 @@ def test_shell_objects(root):
     with subprocess.Popen([sleep, "30"]) as child:
         live_args = ("-I", process_script, "--", str(child.pid))
         check(invoke(*live_args), process_expected)
-        check(native(*live_args), process_expected)
+        check(invoke("run-native", *live_args), process_expected)
         child.kill()
         child.wait()
     assert not Path(f"/proc/{child.pid}").exists(), "sleep child was not reaped"
 
     vanish_args = ("-I", vanish_script, "--", str(child.pid))
     check(invoke(*vanish_args), "no such process")
-    check(native(*vanish_args), "no such process")
+    check(invoke("run-native", *vanish_args), "no such process")
 
     # --- D. Byte-stream adapters (plans/shell-objects.md §9, §12 step 4) ---
     stream = root / "shell-streams"
@@ -3319,10 +3341,10 @@ def test_shell_objects(root):
     )
     lines_args = ("-I", lines_script, "--", stream)
     check(invoke(*lines_args), lines_expected)
-    check(native(*lines_args), lines_expected)
+    check(invoke("run-native", *lines_args), lines_expected)
 
     check(invoke("-I", streaming_script), "(one, two, command stdin is write-only, 0)")
-    check(native("-I", streaming_script), "(one, two, command stdin is write-only, 0)")
+    check(invoke("run-native", "-I", streaming_script), "(one, two, command stdin is write-only, 0)")
 
     # Uncaught failures: a malformed line past the pulled prefix, and a line
     # over the shared 8 MiB bound. Interpreted-only error probes, as elsewhere.
@@ -3394,7 +3416,7 @@ cli read greeting
 seen = cli bash("-c", "printf %s \\"${{greeting-unset}}\\"")
 (1, 1)
 ''', "(1, 1)")
-    check_native(built[:1], built[1:])
+    check_native(built)
 
 
 def test_process_sweep(root):
@@ -3461,9 +3483,8 @@ pid
         verify = functools.partial(swept, expected)
         verify(invoke("-I", script))
         built.append((("-I", script), verify))
-    # The script that ends with its child running goes through `run-native`.
     direct = [built.pop()]
-    check_native(direct, built)
+    check_native(direct + built)
 
 
 def test_grandchild_reaping(root):
@@ -3609,7 +3630,7 @@ neg5 = -5
     book_example = '''("abc" length, "abc" at 1, "abc" slice(1), "abc" reverse, "ab" + "cd", "abc" ord, 97 chr, "a\\uABCD" ord(1))'''
     check(invoke("-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)")
     built.append((("-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)"))
-    check_native(built[:1], built[1:])
+    check_native(built)
 
 CMP_SORT = """numbers = (1 cmp 2, 2 cmp 1, 2 cmp 2)
 strings = ("a" cmp "b", "b" cmp "a", "ab" cmp "ab")
@@ -3789,7 +3810,7 @@ results = all at 1500
 (results length, results at(0) /exitCode, results at(1) /exitCode)"""
     check(invoke("-I", "-e", collected), "(2, 3, 4)")
     # The 1500-pair literal alone can take the compiler over COMPILE_LIMIT.
-    built.append((("-I", "-e", collected), "(2, 3, 4)", {"compile_limit": 300}))
+    built.append((("-I", "-e", collected), "(2, 3, 4)", {"timeout": 300}))
 
     empty = """pool = ProcessPool(1)
 (pool next(10), pool drain, pool running)"""
@@ -3807,7 +3828,7 @@ a wait
 (both, spawned, a /stdout lines | collect, pool next(5000), pool running)"""
     check(invoke("-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)")
     built.append((("-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)"))
-    check_native(direct, built)
+    check_native(direct + built)
 
 def test_multi_poll(root):
     """Several children are serviced by one poll (plans/fibers-async.md
@@ -3885,7 +3906,6 @@ def check_core(root):
     args_expected = "(true, true, (report draft.txt, --version, --tui, -I))"
     check(invoke("run", "-I", args_script, *script_options), args_expected)
     check(invoke("run", "-I", args_script, "--", *script_options), args_expected)
-    # Script arguments go through `run-native` itself.
     direct = [(("-I", args_script, *script_options), args_expected)]
     check(invoke("-I", "-e", "ARGV", "--", "--", "--check", "-e", ""), "(--, --check, -e, )")
 
@@ -3997,7 +4017,7 @@ kept select("id")
 """)
     check(rooted, "((id=1), (id=2))")
 
-    check_native(direct, built)
+    check_native(direct + built)
 
     original = os.getenv("ORIGINAL_POTION")
     if original:
@@ -4066,6 +4086,267 @@ def test_site(root):
     check(invoke("run-native", "-I", site / "probe.pn"), expected)
 
 
+# An extension that calls every function `run-native` takes to the host.
+HOSTED_EXTENSION = r"""const std = @import("std");
+const rt = @import("runtime.zig");
+const cli = @import("cli.zig");
+const terminal = @import("terminal.zig");
+extern "c" fn getpid() c_int;
+extern "c" fn raise(signal: c_int) c_int;
+
+const heap = std.heap.c_allocator;
+
+fn body(ctx: *rt.Context, parent: ?*rt.Env, _: rt.Value, args: []const rt.Value) rt.Failure!rt.Value {
+    var temps: [0]rt.Value = .{};
+    var frame = try rt.Frame.prepare(ctx, parent, ctx.lobby, 0, &temps);
+    frame.push(ctx);
+    defer frame.pop(ctx);
+    try rt.define(ctx, ctx.lobby, "Inside", .{ .integer = @intCast(args.len + 7) });
+    return .{ .integer = 3 };
+}
+
+fn mark(_: *rt.Context, _: *anyopaque) callconv(.c) void {}
+fn destroy(_: *rt.Context, _: *anyopaque) callconv(.c) void {}
+var cell: u8 = 0;
+
+/// Calls every function an extension reaches through the host.
+fn exercise(ctx: *rt.Context) rt.Failure!rt.Value {
+    const out = try rt.list(ctx);
+    var kept = [_]rt.Value{ out, .nil, .nil };
+    var roots: rt.Roots = .{ .values = &kept };
+    roots.push(ctx);
+    defer roots.pop(ctx);
+    const env = try rt.makeEnv(ctx, null, 1);
+    env.set(0, 0, .{ .integer = 1 });
+    try rt.push(ctx, out, env.get(0, 0));
+
+    kept[1] = try rt.class(ctx, .nil, .nil);
+    kept[1] = try rt.class(ctx, ctx.lobby, try rt.closure(ctx, body, env, &.{}));
+    _ = try rt.installMethod(ctx, kept[1], "seven", try rt.makeClosure(ctx, .{ .native = body }, env, &.{}));
+    try rt.push(ctx, out, .{ .boolean = rt.hasMessage(ctx, kept[1], "nothing") });
+    try rt.push(ctx, out, .{ .boolean = rt.supportsName(ctx, .{ .integer = 1 }, "nothing") });
+    try rt.push(ctx, out, .{ .boolean = rt.usesCommandFallback(ctx, .{ .integer = 1 }, "nothing") });
+    try rt.push(ctx, out, rt.globalCli(ctx, "nothing") orelse .nil);
+
+    try rt.push(ctx, out, try rt.copyText(ctx, "text"));
+    try rt.push(ctx, out, .{ .integer = @intCast((try rt.copyBytes(ctx, "bytes")).object.payload.bytes.len) });
+    const owned = try ctx.a.dupe(u8, "own");
+    try rt.push(ctx, out, .{ .integer = @intCast((try rt.ownBytes(ctx, owned)).object.payload.bytes.len) });
+
+    kept[2] = try rt.fileInfo(ctx, "/tmp", "name", "file", 3, null);
+    try rt.push(ctx, out, rt.getPath(kept[2], "name"));
+    try rt.setPath(ctx, kept[2], "name", .{ .string = "other" });
+    try rt.push(ctx, out, try rt.send(ctx, kept[2], "name", null));
+
+    try rt.push(ctx, out, .{ .boolean = rt.is(try rt.processValue(ctx, getpid()), .process) });
+    const snapshot = rt.process.readStat(heap, getpid()) catch return ctx.fail("no stat");
+    defer heap.free(snapshot.name);
+    kept[2] = try rt.processTable(ctx, snapshot);
+    try rt.push(ctx, out, .{ .boolean = (try rt.at(ctx, kept[2], .{ .string = "pid" })).integer == getpid() });
+
+    kept[2] = try rt.commandResult(ctx, 1, 4, null, .{ .string = "o" }, .nil, null);
+    try rt.push(ctx, out, .{ .boolean = rt.isCommandResult(ctx, kept[2]) });
+    try rt.push(ctx, out, rt.getPath(kept[2], "exitCode"));
+
+    try cli.pollMany(&.{}, ctx, 0);
+    cli.stopStarted(ctx, 99);
+
+    try rt.push(ctx, out, try rt.runBare(ctx, .{ .native = body }, "probe-bare", .{}));
+    try rt.push(ctx, out, .{ .boolean = rt.isLoaded(ctx, "probe-bare") });
+    kept[2] = try rt.wrapCup(ctx, "probe-bare", .{});
+    try rt.push(ctx, out, try rt.send(ctx, kept[2], "Inside", null));
+    kept[2] = try rt.runCup(ctx, .{ .native = body }, "probe-cup", .{});
+    try rt.mergeCup(ctx, kept[2]);
+
+    // An error from the host comes back as this side's own error.
+    const failed = rt.binary(ctx, .slash, .{ .integer = 1 }, .{ .integer = 0 });
+    if (failed) |_| return ctx.fail("no error") else |err| {
+        if (err != error.Runtime) return ctx.fail("wrong error");
+        try rt.push(ctx, out, try rt.recover(ctx, err));
+    }
+    try terminal.writeAll(1, "exercised\n");
+    return out;
+}
+
+fn exerciseBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, _: [*]const rt.Value, _: usize, out: *rt.Value) callconv(.c) c_int {
+    out.* = exercise(ctx) catch |err| return rt.status(err);
+    return 0;
+}
+fn nativeBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, _: [*]const rt.Value, _: usize, out: *rt.Value) callconv(.c) c_int {
+    const class = rt.class(ctx, ctx.lobby, .nil) catch |err| return rt.status(err);
+    out.* = rt.call(ctx, class, .nil, &.{}) catch |err| return rt.status(err);
+    rt.setNative(ctx, out.*, .{ .ptr = &cell, .mark = mark, .destroy = destroy }) catch |err| return rt.status(err);
+    return 0;
+}
+fn panicBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, _: [*]const rt.Value, _: usize, _: *rt.Value) callconv(.c) c_int {
+    if (ctx.line != 0) @panic("probe panic");
+    return 0;
+}
+fn crashBody(_: *rt.Context, _: ?*rt.Env, _: *const rt.Value, _: [*]const rt.Value, _: usize, _: *rt.Value) callconv(.c) c_int {
+    _ = raise(11);
+    return 0;
+}
+
+pub fn grappa_ext_register(ctx: *rt.Context) rt.Failure!void {
+    try rt.cupSetLocals(ctx, &.{});
+    const env = try rt.makeEnv(ctx, null, 0);
+    try rt.define(ctx, ctx.lobby, "exercise", try rt.makeClosure(ctx, .{ .external = exerciseBody }, env, &.{}));
+    try rt.define(ctx, ctx.lobby, "tagged", try rt.makeClosure(ctx, .{ .external = nativeBody }, env, &.{}));
+    try rt.define(ctx, ctx.lobby, "boom", try rt.makeClosure(ctx, .{ .external = panicBody }, env, &.{}));
+    try rt.define(ctx, ctx.lobby, "crash", try rt.makeClosure(ctx, .{ .external = crashBody }, env, &.{}));
+    try rt.define(ctx, ctx.lobby, "Hidden", .{ .integer = 1 });
+    try rt.cupRestrictExports(ctx, &.{ "exercise", "tagged", "boom", "crash" });
+}
+"""
+
+HOSTED_PROBE = """load "probe"
+results = exercise()
+results say
+x = tagged()
+"tagged" say
+"""
+
+# Blocks the host calls back, errors that pass through it, and what a child
+# process of the script inherits.
+HOSTED_CALLS = """down = (n): down(n + 1) + 0.
+(down(0)) catch (e): (e /message string) say.
+doubled = (1, 2, 3) map((v): v * 2.)
+sorted = items((3, 1, 2)) | where((v): v > 1.) | collect
+caught = (1, 2) map((v): raise("in block " + v string).) catch (e): e /message string.
+nested = (1, 2) map((v): (raise(v) catch (e): e /value + 10.).)
+(doubled, sorted, caught, nested) say
+(ARGV, read) say
+seen = shell sh("-c", "ls /proc/self/fd; grep -hE '^Sig(Blk|Ign|Cgt)' /proc/$PPID/status /proc/self/status; ps -o stat= --ppid $PPID; grep -c 'program.so$' /proc/$PPID/maps")
+(seen stdout) say
+(1, 2) each((v): raise("uncaught").)
+"""
+
+HOSTED_LINES = """i = 0
+while (i < 100000):
+  "line" say
+  i++
+.
+"""
+
+# Stands in for a Zig that compiles something the host does not match.
+HOSTED_OTHER_ZIG = """#!/bin/sh
+for word in "$@"; do
+  case $word in */program.zig) echo 'pub const value: c_int = 1;' > "${word%program.zig}token.zig";; esac
+done
+exec zig "$@"
+"""
+
+
+def test_hosted(root):
+    """`run-native`: the script compiled alone, with `grappa` as its runtime."""
+    extension = root / "probe.zig"
+    extension.write_text(HOSTED_EXTENSION)
+    probe = root / "probe.pn"
+    probe.write_text(HOSTED_PROBE)
+    expected = ("exercised\n(1, false, false, false, nil, text, 5, 3, name, nil, true, true, true, "
+                "4, 3, true, 7, <Error>)\ntagged")
+    calls = root / "hosted-calls.pn"
+    calls.write_text(HOSTED_CALLS)
+    for stress in ("0", "1"):
+        env = {**os.environ, "GRAPPA_GC_STRESS": stress}
+        # `--ext` before the source, and after it.
+        check(invoke("run-native", "--ext", extension, probe, env=env), expected)
+        check(invoke("run-native", probe, "--ext", extension, env=env), expected)
+        result = invoke("run-native", "-I", calls, "one", "two words", input="typed\n", env=env)
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        assert result.stderr.endswith("uncaught\n"), result.stderr
+        lines = result.stdout.splitlines()
+        assert lines[:3] == ["(call depth exceeded)",
+                             "((2, 4, 6), (3, 2), in block 1, ((11), (12)))",
+                             "((one, two words), typed"], lines
+        # The descriptors are the three streams and `ls`'s own; no child of the
+        # compiler is left; the library was deleted before the script ran.
+        assert lines[4:8] == ["0", "1", "2", "3"], lines
+        assert lines[-3:-1] == ["S", "0"], lines
+
+    # A panic and a crash are the script's own process dying by a signal, with
+    # no temporary folder left behind.
+    temporary = root / "hosted-tmp"
+    temporary.mkdir()
+
+    def private(*args, env=None):
+        with compile_slot() as slot:
+            return subprocess.run([GRAPPA, "run-native", *args], text=True, capture_output=True,
+                                  timeout=COMPILE_LIMIT,
+                                  env={**os.environ, **slot, "TMPDIR": str(temporary), **(env or {})})
+
+    for name, call, message in (("panic", "boom()", "panic: probe panic"),
+                                ("crash", "crash()", "Segmentation fault")):
+        script = root / f"hosted-{name}.pn"
+        script.write_text(f'load "probe"\n"before" say\n{call}\n')
+        result = private(script, "--ext", extension)
+        assert result.returncode == -signal.SIGABRT, (result.returncode, result.stderr)
+        assert result.stdout == "before\n" and message in result.stderr, result.stderr
+        assert not list(temporary.iterdir()), list(temporary.iterdir())
+
+    other = root / "other-zig"
+    other.write_text(HOSTED_OTHER_ZIG)
+    other.chmod(0o700)
+    ran = root / "hosted-ran.pn"
+    ran.write_text('"ran" say\n')
+    result = private(ran, env={"GRAPPA_ZIG": str(other)})
+    assert result.returncode == 1 and result.stdout == "", result
+    assert "does not match this runtime" in result.stderr and "GRAPPA_ZIG" in result.stderr, result.stderr
+    assert not list(temporary.iterdir()), list(temporary.iterdir())
+
+    unavailable = root / "unavailable.zig"
+    unavailable.write_text('const rt = @import("runtime.zig");\n'
+                           'pub fn grappa_ext_register(ctx: *rt.Context) rt.Failure!void {\n'
+                           '    _ = ctx;\n    _ = rt.run;\n}\n')
+    loads = root / "hosted-unavailable.pn"
+    loads.write_text('load "unavailable"\n')
+    result = invoke("run-native", loads, "--ext", unavailable)
+    assert result.returncode != 0 and "rt.run is not available under run-native" in result.stderr, result.stderr
+
+    # A closed pipe ends the script by signal, as it ends an executable.
+    lines = root / "hosted-lines.pn"
+    lines.write_text(HOSTED_LINES)
+    binary = root / "hosted-lines"
+    built = invoke("build", lines, "-o", binary)
+    assert built.returncode == 0, built.stderr
+    for command in ([binary], [GRAPPA, "run-native", lines]):
+        with compile_slot() as slot, subprocess.Popen(
+                command, stdout=subprocess.PIPE, env={**os.environ, **slot}) as proc:
+            try:
+                wait_for_output(proc, proc.stdout.fileno(), b"line\n")
+                proc.stdout.close()
+                assert proc.wait(timeout=20) == -signal.SIGPIPE, proc.returncode
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    # Ctrl-C reaches the script and the command it is waiting for.
+    waits = root / "hosted-waits.pn"
+    waits.write_text('"ready" say\nshell sleep("60")\n')
+    with compile_slot() as slot, subprocess.Popen(
+            [GRAPPA, "run-native", waits], stdout=subprocess.PIPE, process_group=0,
+            env={**os.environ, **slot}) as proc:
+        try:
+            wait_for_output(proc, proc.stdout.fileno(), b"ready\n")
+            children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+            deadline = time.monotonic() + 8
+            while not children.read_text().split():
+                assert time.monotonic() < deadline, "the command did not start"
+                time.sleep(0.02)
+            child = int(children.read_text().split()[0])
+            os.killpg(proc.pid, signal.SIGINT)
+            assert proc.wait(timeout=8) == -signal.SIGINT, proc.returncode
+            deadline = time.monotonic() + 8
+            while Path(f"/proc/{child}/cmdline").exists() and Path(f"/proc/{child}/cmdline").read_bytes():
+                assert time.monotonic() < deadline, "the command outlived the script"
+                time.sleep(0.02)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -4105,6 +4386,7 @@ FIXTURES = (
     test_process_pool,
     test_multi_poll,
     test_process_sweep,
+    test_hosted,
 )
 
 
@@ -4136,7 +4418,7 @@ def _run_fixture(fixture, root=None):
     COMPILES.clear()
     started = time.monotonic()
     try:
-        fixture(_worker_root if root is None else root)
+        proven(fixture.__name__, fixture, _worker_root if root is None else root)
         error = None
     except Exception:
         error = traceback.format_exc()
@@ -4209,7 +4491,7 @@ def interrupted(signum, frame):
 # `--changed`: which fixtures a change to a file can affect. The first matching
 # pattern wins; a source file that none matches runs the core set. A `check_`
 # name is one of the shared checks, "book" and "tui" their scripts.
-CORE_SET = ("check_core", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process")
+CORE_SET = ("check_core", "test_hosted", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process")
 PROCESSES = ("test_cli", "test_cli_streaming", "test_cli_pipelines", "test_command_dispatch",
              "test_bash_context", "test_bash_exit_read", "test_process_pool", "test_multi_poll",
              "test_process_sweep", "test_grandchild_reaping")
@@ -4219,6 +4501,8 @@ AFFECTS = (
     ("*.md docs/* plans/* reports/* LICENSE* .gitignore", ()),
     ("tests/book.py", ("book",)),
     ("tests/tui_ncurses.py", ("tui",)),
+    ("src/host.zig src/host_api.zig src/hosted/* src/emitter.zig",
+     ("check_core", "test_hosted", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
     ("src/runtime.zig src/interpreter.zig src/frontend.zig src/binder.zig src/main.zig", CORE_SET),
     ("src/relalg.zig src/mixin.zig", ("check_core", "test_mixins")),
     ("src/cli*.zig src/command_pool.zig src/command_pipeline.zig", PROCESSES),
@@ -4236,7 +4520,8 @@ AFFECTS = (
 # Which of the two Zig test roots a source file belongs to; any other source
 # is part of the runtime.
 BINDER_SOURCES = ("src/binder.zig", "src/frontend.zig", "src/syntax.zig")
-NOT_UNIT_TESTED = ("src/main.zig", "src/emitter.zig", "src/interpreter.zig")
+NOT_UNIT_TESTED = ("src/main.zig", "src/host.zig", "src/host_api.zig", "src/hosted/runtime.zig",
+                   "src/hosted/cli.zig", "src/hosted/terminal.zig", "src/emitter.zig", "src/interpreter.zig")
 
 
 def git(*args):
@@ -4348,7 +4633,7 @@ def main():
             if shared_checks:
                 for shared in shared_checks:
                     started = time.monotonic()
-                    shared(Path(directory) / "core")
+                    proven(shared.__name__, shared, Path(directory) / "core")
                     print(f"ok   {shared.__name__} {time.monotonic() - started:.1f} s", flush=True)
             assert selected or CHANGED is not None, f"GRAPPA_TEST_FILTER={FILTER!r} matches no fixture"
             outcomes, phases = run_fixtures(selected)

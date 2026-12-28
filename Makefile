@@ -2,10 +2,10 @@ ZIG ?= zig
 BUILD_DIR ?= build
 # How many fixtures and book examples run at a time; JOBS=1 runs them one at a time, as before.
 JOBS ?= 4
-SOURCES := $(wildcard src/*.zig)
+SOURCES := $(wildcard src/*.zig src/hosted/*.zig)
 # Fixtures that compile or build (run-native, build, build-cup) and dominate
 # the suite's wall time; `make test-quick` leaves them out.
-COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups
+COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted
 QUICK := $(foreach fixture,$(COMPILED_FIXTURES),-k not $(fixture)) -k not run-native
 
 .PHONY: all test test-quick test-changed site site-preview

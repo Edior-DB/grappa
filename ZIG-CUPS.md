@@ -18,8 +18,17 @@ gate.
 The dynamic route is a real ELF shared object (`-dynamic` is mandatory:
 only `export fn` lands in `.dynsym`). The static route is the same source
 with no ABI token crossing — one runtime copy, shared `Failure!Value`
-errors. `--ext` is valid for `build`, `run-native`, and `emit`; a spec is
+errors under `build`. `--ext` is valid for `build`, `run-native`, and `emit`; a spec is
 `PATH` or `name=PATH`, and the name must match the `load` literal.
+
+Under `run-native` the static extension is compiled with the script and the
+running `grappa` is its runtime. Of `runtime.zig`, `run`, `entry`,
+`entryCode`, `entryStatic` and `runStatic` are then not available; of
+`cli.zig`, neither are the functions that create or start commands; and of the
+other runtime sources only `runtime.zig`, `cli.zig` and `terminal.zig`
+(without `run`) can be imported. A `Code` given to `makeClosure`, `runBare`
+or `runCup` must be known at compile time. Using what is missing is a compile
+error that names it; `build` has all of it.
 
 ## The ABI token
 

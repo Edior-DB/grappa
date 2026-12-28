@@ -4,7 +4,18 @@ const emitter = @import("emitter.zig");
 const interpreter = @import("interpreter.zig");
 const runtime = @import("runtime.zig");
 const terminal = @import("terminal.zig");
+const host = @import("host.zig");
+const host_api = @import("host_api.zig");
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+/// The optimize mode `grappa` was built in: a program it loads must share it,
+/// or the two would not agree on the layout of values.
+const own_mode = switch (@import("builtin").mode) {
+    .debug => "Debug",
+    .safe => "ReleaseSafe",
+    .fast => "ReleaseFast",
+    .small => "ReleaseSmall",
+};
 
 const Command = enum {
     run,
@@ -179,7 +190,9 @@ fn run(init: std.process.Init) !u8 {
         return runtime.run(code, path, script_args, init.minimal.environ, inspect_result, tui, state.actions());
     }
 
-    const generated = if (mode == .@"build-cup")
+    const generated = if (mode == .@"run-native")
+        emitter.generateHosted(a, tree, path, &diagnostic, loader, ext_names.items) catch |err| return report(path, err, diagnostic)
+    else if (mode == .@"build-cup")
         emitter.generateCup(a, tree, path, &diagnostic, loader) catch |err| return report(path, err, diagnostic)
     else
         emitter.generate(a, tree, path, &diagnostic, loader, ext_names.items) catch |err| return report(path, err, diagnostic);
@@ -198,8 +211,21 @@ fn run(init: std.process.Init) !u8 {
     const root = try std.fs.path.join(a, &.{ template, "program.zig" });
     const cache = try std.fs.path.join(a, &.{ template, "cache" });
     try cwd.writeFile(io, .{ .sub_path = root, .data = generated });
-    inline for (.{ "runtime.zig", "terminal.zig", "ncurses.zig", "relalg.zig", "mixin.zig", "pipeline.zig", "directory.zig", "cli.zig", "cli_linux.zig", "git_status.zig", "command_pipeline.zig", "path.zig", "process.zig", "command_pool.zig" }) |module| {
-        const module_path = try std.fs.path.join(a, &.{ template, module });
+    // Under `run-native` the sources go one folder down, and the modules the
+    // program imports by name forward to the runtime in this process.
+    var sources: []const u8 = template;
+    if (mode == .@"run-native") {
+        sources = try std.fs.path.join(a, &.{ template, "host" });
+        try cwd.createDirPath(io, sources);
+        const token = try std.fmt.allocPrint(a, "pub const value: c_int = {d};\n", .{runtime.abi_token});
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ template, "token.zig" }), .data = token });
+        inline for (.{ "runtime.zig", "cli.zig", "terminal.zig" }) |module| {
+            const module_path = try std.fs.path.join(a, &.{ template, module });
+            try cwd.writeFile(io, .{ .sub_path = module_path, .data = @embedFile("hosted/" ++ module) });
+        }
+    }
+    inline for (.{ "runtime.zig", "host_api.zig", "terminal.zig", "ncurses.zig", "relalg.zig", "mixin.zig", "pipeline.zig", "directory.zig", "cli.zig", "cli_linux.zig", "git_status.zig", "command_pipeline.zig", "path.zig", "process.zig", "command_pool.zig" }) |module| {
+        const module_path = try std.fs.path.join(a, &.{ sources, module });
         try cwd.writeFile(io, .{ .sub_path = module_path, .data = @embedFile(module) });
     }
     for (extensions.items, 0..) |extension, index| {
@@ -209,11 +235,16 @@ fn run(init: std.process.Init) !u8 {
     const executable = switch (mode) {
         .build => destination orelse "a.out",
         .@"build-cup" => destination orelse try std.fmt.allocPrint(a, "{s}.cup", .{std.fs.path.stem(path)}),
-        else => try std.fs.path.join(a, &.{ template, "program" }),
+        else => try std.fs.path.join(a, &.{ template, "program.so" }),
     };
     const emit_flag = try std.fmt.allocPrint(a, "-femit-bin={s}", .{executable});
     const driver = init.environ_map.get("GRAPPA_ZIG") orelse "zig";
-    const argv: []const []const u8 = if (mode == .@"build-cup")
+    const argv: []const []const u8 = if (mode == .@"run-native")
+        // Never stripped: `grappa` is not, and the two must be compiled alike.
+        // The system linker: Zig's own, used for Debug, cannot read the script
+        // that stands for libncursesw.so on some systems.
+        &.{ driver, "build-lib", root, "-lc", "-lncursesw", "-ltinfo", "-O", own_mode, "-fllvm", "-flld", "-dynamic", "--cache-dir", cache, emit_flag }
+    else if (mode == .@"build-cup")
         &.{ driver, "build-lib", root, "-lc", "-lncursesw", "-ltinfo", "-O", "ReleaseSafe", "-dynamic", "--cache-dir", cache, emit_flag }
     else
         &.{ driver, "build-exe", root, "-lc", "-lncursesw", "-ltinfo", "-O", "ReleaseSafe", "--cache-dir", cache, emit_flag };
@@ -222,16 +253,33 @@ fn run(init: std.process.Init) !u8 {
         return 1;
     };
     const status = exitStatus(try compiler.wait(io));
-    if (status != 0 or mode == .build or mode == .@"build-cup") return status;
-    var child_args: std.ArrayList([]const u8) = .empty;
-    try child_args.append(a, executable);
-    if (tui) try child_args.append(a, "--tui");
-    if (inspect_result) try child_args.append(a, "-I");
-    try child_args.append(a, "--");
-    for (script_args) |word| try child_args.append(a, word);
+    if (status != 0 or mode != .@"run-native") return status;
+    return runLoaded(a, io, template, executable, script_args, init.minimal.environ, inspect_result, tui);
+}
 
-    var child = try std.process.spawn(io, .{ .argv = child_args.items });
-    return exitStatus(try child.wait(io));
+/// Run a program compiled as a library, with this process as its runtime. The
+/// library is never closed: closures hold its code until the process exits.
+fn runLoaded(a: std.mem.Allocator, io: std.Io, temporary: []const u8, library: []const u8, args: []const [:0]const u8, environment: std.process.Environ, inspect: bool, tui: bool) !u8 {
+    const handle = std.c.dlopen((try a.dupeSentinel(u8, library, 0)).ptr, .{ .NOW = true }) orelse {
+        const detail = std.c.dlerror();
+        std.debug.print("grappa: could not load the compiled program: {s}\n", .{if (detail) |message| std.mem.span(message) else "unknown dynamic loader error"});
+        return 1;
+    };
+    const symbol = std.c.dlsym(handle, "grappa_program") orelse {
+        std.debug.print("grappa: the compiled program exports no grappa_program\n", .{});
+        return 1;
+    };
+    // The mapping outlives the files, so a script that dies leaves nothing.
+    std.Io.Dir.cwd().deleteTree(io, temporary) catch {};
+    // The script sees the signal dispositions of a compiled executable, not the
+    // handlers `grappa`'s own I/O installed: a closed pipe ends it.
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.PIPE, &default, null);
+    std.posix.sigaction(.IO, &default, null);
+    const get: *const fn () callconv(.c) *const host_api.Program = @ptrCast(@alignCast(symbol));
+    const program = get();
+    const cups = try host.attach(a, program) orelse return 1;
+    return runtime.runStatic(.{ .external = program.body }, program.source[0..program.source_len], args, environment, inspect, tui, null, cups);
 }
 
 fn report(path: []const u8, err: frontend.Error, diagnostic: frontend.Diagnostic) u8 {

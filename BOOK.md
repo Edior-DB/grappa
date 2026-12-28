@@ -70,7 +70,7 @@ both:
 | Command | What happens |
 | --- | --- |
 | `grappa script.pn`, `grappa run script.pn`, `grappa -e '…'` | Interpreted, in this process. No Zig needed at runtime. |
-| `grappa run-native script.pn` | Compiles a temporary native executable and launches it (uses `zig` or `GRAPPA_ZIG`). |
+| `grappa run-native script.pn` | Compiles the script and runs it inside `grappa` (uses `zig` or `GRAPPA_ZIG`). |
 | `grappa build script.pn -o ./tool` | Saves a native executable; `./tool -I` prints like the interpreter. |
 | `grappa emit script.pn` | Prints the generated Zig for inspection. |
 | `grappa check script.pn` | Parses and binds only; catches syntax and name errors without running. |

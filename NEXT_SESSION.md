@@ -58,16 +58,25 @@ Landed on top of it:
 - **`first(...)` and `timeout(ms, job)`.** Handles, so they combine under
   `await`. `first` only watches; `timeout` cancels its job (R.10).
 
-Open for the cup: a `pause` without its own stack, a book chapter, and
-`Roots.pop`/`Frame.pop` in the runtime, which search their chain for a
-parked task's entry: 2,000 tasks awaiting each other take 3 s, 4,000 over
-10 s. A back link in both would make it constant. A failed direct `p wait` is not recorded
-on the process, as an awaited one is. `make test-changed` took 9 minutes
-for a change to the runtime, the processes and the cup: nearly all of it
-is native compiles, which a shared runtime should remove.
+- **`run-native` compiles only the script** (`src/host.zig`,
+  `src/host_api.zig`, `src/hosted/`): the library is loaded into the running
+  `grappa`, which is its runtime. A one-line script takes 0.3 s instead of
+  15 s. Only C functions and plain data cross, checked at compile time; the
+  one exception is the allocator an extension reaches through `ctx.a`. The
+  tests' `STANDALONE` table keeps a `build` beside it for each fixture.
+- **`Roots.pop` and `Frame.pop` take constant time**, through a back link:
+  10,000 tasks awaiting each other take 0.5 s.
 
-Testing: a native compile costs about 15 s against 2 ms interpreted, and
-nothing reuses it. Give every probe a hard limit, count compiles, and run
+Next: the REPL, then `build --shared` with cups as separate libraries
+(a prototype exists), then
+`grappa install`.
+
+Open for the cup: a `pause` without its own stack, a book chapter. A failed direct `p wait` is not recorded
+on the process, as an awaited one is. The full
+suite takes 10 minutes with 10 jobs (14 before `run-native` changed).
+
+Testing: `build` costs about 15 s, `run-native` 0.3 s or more and the
+interpreter 2 ms. Give every probe a hard limit, count compiles, and run
 the full suite once per push (see the testing protocol below).
 
 Open: user mixins on built-in kinds or single instances, an `each`

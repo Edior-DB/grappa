@@ -1,5 +1,7 @@
 // Dynamic values for the native backend. Generated functions register their root frames.
 const std = @import("std");
+/// Set in a program that runs inside `grappa`, with `grappa` as its runtime.
+const hosted = @hasDecl(@import("root"), "grappa_hosted");
 const terminal = @import("terminal.zig");
 const relalg = @import("relalg.zig");
 const cli = @import("cli.zig");
@@ -35,6 +37,7 @@ fn computeAbiToken() u32 {
     // identical bytes.
     inline for (.{
         "runtime.zig",
+        "host_api.zig",
         "terminal.zig",
         "ncurses.zig",
         "relalg.zig",
@@ -74,7 +77,10 @@ pub fn status(err: Failure) c_int {
 /// (the cup is the active home, exactly like a compiled cup's init).
 pub const StaticCup = struct {
     name: []const u8,
-    register: *const fn (*Context) Failure!void,
+    register: ?*const fn (*Context) Failure!void = null,
+    /// The same registration for an extension that is in a library of its own,
+    /// where no Zig error value may cross.
+    external: ?*const fn (*Context) callconv(.c) c_int = null,
 };
 
 pub const Code = union(enum) {
@@ -87,8 +93,9 @@ pub const Code = union(enum) {
 
     pub fn run(code: Code, ctx: *Context, parent: ?*Env, self: Value, args: []const Value) Failure!Value {
         return switch (code) {
-            .native => |body| body(ctx, parent, self, args),
-            .interpreted => |body| body.evaluate(body.function, ctx, parent, self, args),
+            // A program inside `grappa` has only `.external` code.
+            .native => |body| if (hosted) unreachable else body(ctx, parent, self, args),
+            .interpreted => |body| if (hosted) unreachable else body.evaluate(body.function, ctx, parent, self, args),
             .external => |body| {
                 // The result is only reachable through `out` while the callback
                 // runs, so root the slot itself for the whole call. `call`
@@ -266,8 +273,9 @@ pub const Frame = struct {
     next: ?*Frame = null,
 
     pub fn prepare(ctx: *Context, parent: ?*Env, self: Value, locals: usize, temps: []Value) Failure!Frame {
-        const values = try ctx.a.alloc(Value, locals);
-        errdefer ctx.a.free(values);
+        const a = ctx.ownAllocator();
+        const values = try a.alloc(Value, locals);
+        errdefer a.free(values);
         @memset(values, .nil);
         const owner = try ctx.object(.{ .env = undefined });
         // A nested scope inherits its parent's home; a root scope takes the home
@@ -408,6 +416,9 @@ pub const Context = struct {
     message_buffer: [256]u8 = undefined,
     raise_value: Value = .nil,
     raising: bool = false,
+    /// The collector, reached through a pointer so that a program running
+    /// inside `grappa` does not compile it in.
+    collector: *const fn (*Context) callconv(.c) void = undefined,
 
     pub fn site(ctx: *Context, line: usize, column: usize, source: []const u8) void {
         ctx.line = line;
@@ -426,7 +437,7 @@ pub const Context = struct {
 
     pub fn checkpoint(ctx: *Context) Failure!void {
         if (ctx.ui) |ui| if (ui.cancelled()) return error.Cancelled;
-        if (ctx.count >= ctx.threshold) ctx.collect();
+        if (ctx.count >= ctx.threshold) ctx.collector(ctx);
     }
 
     /// Make `cup`'s map active (the program map when null) and return the
@@ -474,7 +485,7 @@ pub const Context = struct {
 
     /// The error behind a callback's C-ABI status; the diagnostic it supplied
     /// stays in `message`.
-    fn fromStatus(ctx: *Context, code: c_int) Failure!void {
+    pub fn fromStatus(ctx: *Context, code: c_int) Failure!void {
         return switch (code) {
             0 => {},
             1 => error.Runtime,
@@ -490,8 +501,18 @@ pub const Context = struct {
         return false;
     }
 
+    /// `ctx.a` for code that a program may compile. An allocator's functions
+    /// have no C form, so a program inside `grappa` calls its own copy, which
+    /// is the same libc heap.
+    pub inline fn ownAllocator(ctx: *const Context) Allocator {
+        return if (hosted) std.heap.c_allocator else ctx.a;
+    }
+
     pub fn object(ctx: *Context, payload: Object.Payload) Failure!*Object {
-        const result = try ctx.a.create(Object);
+        // `grappa` could not call such a closure: its errors are numbered in
+        // another compilation.
+        if (hosted and payload == .closure and payload.closure.code != .external) @panic("a closure made under run-native must use an .external body");
+        const result = try ctx.ownAllocator().create(Object);
         result.* = .{ .payload = payload, .next = ctx.objects };
         ctx.objects = result;
         ctx.count += 1;
@@ -500,6 +521,7 @@ pub const Context = struct {
 
     fn init(ctx: *Context) Failure!void {
         ctx.globals = &ctx.program_map;
+        ctx.collector = &collectEntry;
         for (std.meta.fieldNames(Kind), 0..) |name, index| {
             const object_type = try ctx.object(.{ .class = .{ .name = name } });
             ctx.kinds[index] = .{ .object = object_type };
@@ -538,6 +560,10 @@ pub const Context = struct {
     fn markMap(ctx: *Context, map: *const std.StringHashMapUnmanaged(Value)) void {
         var it = map.valueIterator();
         while (it.next()) |item| ctx.mark(item.*);
+    }
+
+    fn collectEntry(ctx: *Context) callconv(.c) void {
+        ctx.collect();
     }
 
     fn collect(ctx: *Context) void {
@@ -1157,14 +1183,14 @@ pub fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
     if (ctx.cups.get(name)) |cup| return cup;
     if (ctx.records.get(name)) |record| if (record.cup) |owner| return .{ .object = owner };
     const registry = ctx.static_cups orelse return ctx.failFmt("static cup '{s}' is not registered", .{name});
-    var register_fn: ?*const fn (*Context) Failure!void = null;
+    var found: ?StaticCup = null;
     for (registry) |cup_entry| {
         if (eql(u8, cup_entry.name, name)) {
-            register_fn = cup_entry.register;
+            found = cup_entry;
             break;
         }
     }
-    const register = register_fn orelse return ctx.failFmt("static cup '{s}' is not registered", .{name});
+    const extension = found orelse return ctx.failFmt("static cup '{s}' is not registered", .{name});
     if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
     if (ctx.isLoading(name) or ctx.in_flight.contains(name)) return ctx.fail("cyclic source load");
 
@@ -1199,7 +1225,7 @@ pub fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
     ctx.recording = record;
     defer ctx.recording = outer;
 
-    try register(ctx);
+    if (extension.external) |register| try ctx.fromStatus(register(ctx)) else try extension.register.?(ctx);
     cup.payload.cup.root = record.root;
     kept[1] = .{ .object = cup };
     record.result = kept[1];
@@ -3451,7 +3477,8 @@ pub fn run(body: Code, source: []const u8, args: []const [:0]const u8, environme
     return runStatic(body, source, args, environment, inspect, tui, actions, null);
 }
 
-fn runStatic(body: Code, source: []const u8, args: []const [:0]const u8, environment: std.process.Environ, inspect: bool, tui: bool, actions: ?SourceActions, statics: ?[]const StaticCup) u8 {
+/// `run` with the program's static cups.
+pub fn runStatic(body: Code, source: []const u8, args: []const [:0]const u8, environment: std.process.Environ, inspect: bool, tui: bool, actions: ?SourceActions, statics: ?[]const StaticCup) u8 {
     var job: Job = .{ .body = body, .source = source, .inspect_result = inspect, .arguments = args, .environment = environment, .source_actions = actions, .static_cups = statics };
     if (tui) {
         terminal.run(&job, Job.perform) catch |err| {

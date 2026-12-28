@@ -92,6 +92,32 @@ pub fn generate(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.
     return program.out.bytes.items;
 }
 
+/// Emit a program for `run-native`: a library that the running `grappa` loads
+/// and is the runtime of.
+pub fn generateHosted(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader, statics: []const []const u8) front.Error![]const u8 {
+    var program: Program = .{ .a = a, .out = .{ .a = a }, .diagnostic = diagnostic, .loader = loader, .path = path, .statics = statics };
+    try program.out.append("const std = @import(\"std\");\nconst rt = @import(\"runtime.zig\");\npub const panic = rt.panic;\npub const grappa_hosted = true;\n");
+    for (statics, 0..) |_, index| {
+        try program.out.print("const ext_{d} = @import(\"ext_{d}.zig\");\n", .{ index, index });
+    }
+    const root_unit = try binder.bind(a, path, tree, .program, diagnostic, null);
+    const entry = try program.function(&root_unit, root_unit.root);
+    try program.out.append("const grappa_cups = [_]rt.StaticCupEntry{\n");
+    for (statics, 0..) |name, index| {
+        try program.out.append("rt.staticCup(");
+        try program.out.string(name);
+        try program.out.print(", ext_{d}.grappa_ext_register),\n", .{index});
+    }
+    try program.out.append("};\nconst grappa_source = ");
+    try program.out.string(path);
+    try program.out.print(
+        ";\nconst grappa_value: rt.Program = .{{ .abi = rt.abi_token, .compiler = @import(\"builtin\").zig_version_string, .layout = rt.layout, .bind = rt.bind, .body = rt.external(fn_{d}), .source = grappa_source, .source_len = grappa_source.len, .cups = &grappa_cups, .cup_count = grappa_cups.len }};\n" ++
+            "export fn grappa_program() *const rt.Program {{\nreturn &grappa_value;\n}}\n",
+        .{entry},
+    );
+    return program.out.bytes.items;
+}
+
 /// Emit a compiled cup: the same function shapes as `generate` with the root
 /// unit bound as a cup, plus the two C-ABI exports the loader requires.
 pub fn generateCup(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader) front.Error![]const u8 {
