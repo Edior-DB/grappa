@@ -18,6 +18,8 @@ $(BUILD_DIR)/grappa: $(SOURCES) Makefile
 test: $(BUILD_DIR)/grappa
 	$(ZIG) test src/binder.zig
 	$(ZIG) test src/runtime.zig -lc
+	$(ZIG) test src/line_editor.zig -lc
+	$(ZIG) test src/show.zig -lc
 	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa"
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BUILD_DIR)/grappa"
 	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BUILD_DIR)/grappa"
@@ -46,6 +48,8 @@ site-preview: site
 test-quick: $(BUILD_DIR)/grappa
 	$(ZIG) test src/binder.zig
 	$(ZIG) test src/runtime.zig -lc
+	$(ZIG) test src/line_editor.zig -lc
+	$(ZIG) test src/show.zig -lc
 	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa" $(QUICK)
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BUILD_DIR)/grappa" $(QUICK)
 	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BUILD_DIR)/grappa"

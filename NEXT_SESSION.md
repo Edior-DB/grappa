@@ -67,9 +67,15 @@ Landed on top of it:
 - **`Roots.pop` and `Frame.pop` take constant time**, through a back link:
   10,000 tasks awaiting each other take 0.5 s.
 
-Next: the REPL, then `build --shared` with cups as separate libraries
-(a prototype exists), then
-`grappa install`.
+- **The REPL** (`src/repl.zig`, `src/line_editor.zig`, `src/show.zig`):
+  each entry binds as a `session` unit whose root scope already holds the
+  earlier names, and runs in one `Env` that grows between entries. An
+  `else` on a line of its own comes too late: write `. else:`. Not checked:
+  Ctrl-Z and `fg`, the terminal after an abort, Ctrl-C against a command
+  that ignores it.
+
+Next: `build --shared` with cups as separate libraries, the editor folders,
+then `grappa install`.
 
 Open for the cup: a `pause` without its own stack, a book chapter. A failed direct `p wait` is not recorded
 on the process, as an awaited one is. The full

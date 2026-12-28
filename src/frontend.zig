@@ -5,7 +5,10 @@ const List = std.ArrayList;
 
 pub const Error = Allocator.Error || error{Syntax};
 pub const Location = struct { line: usize, column: usize };
-pub const Diagnostic = struct { loc: Location = .{ .line = 1, .column = 1 }, message: []const u8 = "", source: ?[]const u8 = null };
+pub const Diagnostic = struct { loc: Location = .{ .line = 1, .column = 1 }, message: []const u8 = "", source: ?[]const u8 = null,
+    /// The source ended before what it opened: more text could complete it.
+    incomplete: bool = false,
+};
 pub const Source = struct { path: []const u8, text: []const u8 };
 pub const Loader = struct {
     context: *anyopaque,
@@ -71,7 +74,7 @@ pub const Kind = enum {
     catch_op,
 };
 
-const Token = struct { kind: Kind, text: []const u8, loc: Location, start: usize, end: usize };
+pub const Token = struct { kind: Kind, text: []const u8, loc: Location, start: usize, end: usize };
 
 pub const Node = struct {
     loc: Location,
@@ -146,7 +149,7 @@ fn wordKind(word: []const u8) Kind {
     }).get(word) orelse .identifier;
 }
 
-fn tokenize(a: Allocator, src: []const u8, diagnostic: *Diagnostic) Error![]Token {
+pub fn tokenize(a: Allocator, src: []const u8, diagnostic: *Diagnostic) Error![]Token {
     var result: List(Token) = .empty;
     var i: usize = 0;
     var line: usize = 1;
@@ -263,11 +266,11 @@ fn tokenize(a: Allocator, src: []const u8, diagnostic: *Diagnostic) Error![]Toke
                     });
                 }
             } else {
-                diagnostic.* = .{ .loc = loc, .message = "unterminated string" };
+                diagnostic.* = .{ .loc = loc, .message = "unterminated string", .incomplete = true };
                 return error.Syntax;
             }
             if (i == 0 or src[i - 1] != c) {
-                diagnostic.* = .{ .loc = loc, .message = "unterminated string" };
+                diagnostic.* = .{ .loc = loc, .message = "unterminated string", .incomplete = true };
                 return error.Syntax;
             }
             try result.append(a, .{ .kind = .string, .text = try decoded.toOwnedSlice(a), .loc = loc, .start = start, .end = i });
@@ -350,7 +353,7 @@ const Parser = struct {
         return p.token().kind == .identifier and std.mem.eql(u8, p.token().text, text);
     }
     fn fail(p: *Parser, description: []const u8) Error {
-        p.diagnostic.* = .{ .loc = p.token().loc, .message = description };
+        p.diagnostic.* = .{ .loc = p.token().loc, .message = description, .incomplete = p.token().kind == .end };
         return error.Syntax;
     }
     fn failAt(p: *Parser, loc: Location, description: []const u8) Error {

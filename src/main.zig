@@ -6,6 +6,10 @@ const runtime = @import("runtime.zig");
 const terminal = @import("terminal.zig");
 const host = @import("host.zig");
 const host_api = @import("host_api.zig");
+const repl = @import("repl.zig");
+
+extern "c" fn isatty(fd: c_int) c_int;
+const version = "0.1.0";
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
 /// The optimize mode `grappa` was built in: a program it loads must share it,
@@ -32,6 +36,10 @@ const Command = enum {
 const usage =
     \\usage: grappa [run|run-native|build|build-cup|emit|check] [options] SOURCE [-- SCRIPT_ARGS...]
     \\       grappa [options] -e SOURCE [-- SCRIPT_ARGS...]
+    \\       grappa [repl]
+    \\
+    \\With no arguments at a terminal, and as `repl`, grappa reads and runs
+    \\entries one at a time.
     \\
     \\For run and run-native, put launcher options before SOURCE.
     \\Arguments after SOURCE are available to the script in ARGV.
@@ -84,6 +92,11 @@ fn run(init: std.process.Init) !u8 {
     var output: ?[]const u8 = null;
     var ext_specs: std.ArrayList(ExtensionSpec) = .empty;
     var cursor: usize = 1;
+    const asked = args.len > 1 and std.mem.eql(u8, args[1], "repl");
+    if (asked or (args.len == 1 and isatty(0) != 0 and isatty(1) != 0)) {
+        if (args.len > 2) return invalid("repl takes no arguments");
+        return interact(a, io, init.minimal.environ);
+    }
     if (cursor < args.len) {
         if (std.meta.stringToEnum(Command, args[cursor])) |command| {
             mode = command;
@@ -105,7 +118,7 @@ fn run(init: std.process.Init) !u8 {
             try terminal.writeAll(1, usage);
             return 0;
         } else if (same(u8, word, "-v") or same(u8, word, "--version")) {
-            try terminal.writeAll(1, "Grappa 0.1.0\n");
+            try terminal.writeAll(1, "Grappa " ++ version ++ "\n");
             return 0;
         } else if (same(u8, word, "-c") or same(u8, word, "--compile")) {
             mode = .build;
@@ -255,6 +268,15 @@ fn run(init: std.process.Init) !u8 {
     const status = exitStatus(try compiler.wait(io));
     if (status != 0 or mode != .@"run-native") return status;
     return runLoaded(a, io, template, executable, script_args, init.minimal.environ, inspect_result, tui);
+}
+
+fn interact(a: std.mem.Allocator, io: std.Io, environment: std.process.Environ) !u8 {
+    var source_loader: SourceLoader = .{ .io = io, .root = try std.process.currentPathAlloc(io, a) };
+    const loader: frontend.Loader = .{ .context = &source_loader, .load = SourceLoader.load, .cup = SourceLoader.resolveCup };
+    var interpreter_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer interpreter_arena.deinit();
+    var state: interpreter.State = .{ .a = interpreter_arena.allocator(), .loader = loader };
+    return repl.run(state.a, &state, version, environment);
 }
 
 /// Run a program compiled as a library, with this process as its runtime. The

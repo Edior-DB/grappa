@@ -25,6 +25,9 @@ pub const UnitKind = enum {
     /// `load "x" as y`: every scope pre-registers its assignment targets.
     /// A program with a top-level `export` does the same (plans/binding.md §2).
     cup,
+    /// One entry of an interactive session: classic source-order binding in a
+    /// root scope that already holds the names of the earlier entries.
+    session,
 
     pub fn prebinds(kind: UnitKind) bool {
         return kind == .cup;
@@ -72,6 +75,8 @@ pub const BoundUnit = struct {
     /// bound, unless the unit assigns `Main` itself.
     main_reads: std.ArrayList(*Node) = .empty,
     assigns_main: bool = false,
+    /// A session entry assigns the session's `it`.
+    assigns_it: bool = false,
 
     pub fn deinit(unit: *BoundUnit, a: Allocator) void {
         unit.locals.deinit(a);
@@ -189,11 +194,30 @@ pub fn bind(
         try probe.prebind(tree);
         unit.prebinds = probe.exporting;
     }
-    unit.root = try bindScope(a, path, kind, literal_checker, &unit, null, tree, &.{}, false, diagnostic);
+    unit.root = try bindScope(a, path, kind, literal_checker, &unit, null, tree, &.{}, false, &.{}, diagnostic);
     // `Main` is a constant of the unit kind: true only for the unit that was
     // run directly. Rewriting the node leaves both backends unchanged.
     if (!unit.assigns_main) for (unit.main_reads.items) |node| {
         node.data = .{ .boolean = kind == .program };
+    };
+    return unit;
+}
+
+/// Bind one session entry. `names` are the root scope's names in slot order;
+/// the new table comes back in `top_locals`, only if the entry binds.
+pub fn bindEntry(
+    a: Allocator,
+    path: []const u8,
+    tree: *Node,
+    names: []const []const u8,
+    assigns_main: bool,
+    diagnostic: *front.Diagnostic,
+) front.Error!BoundUnit {
+    var unit: BoundUnit = .{ .path = path, .kind = .session, .root = undefined, .prebinds = false, .assigns_main = assigns_main };
+    errdefer unit.deinit(a);
+    unit.root = try bindScope(a, path, .session, null, &unit, null, tree, &.{}, false, names, diagnostic);
+    if (!unit.assigns_main) for (unit.main_reads.items) |node| {
+        node.data = .{ .boolean = true };
     };
     return unit;
 }
@@ -213,6 +237,7 @@ fn bindScope(
     body: *Node,
     params: []const syntax.Parameter,
     constructor: bool,
+    seed: []const []const u8,
     diagnostic: *front.Diagnostic,
 ) front.Error!FunctionInfo {
     var binder: Binder = .{
@@ -225,6 +250,7 @@ fn bindScope(
         .diagnostic = diagnostic,
     };
     defer binder.locals.deinit(a);
+    for (seed, 0..) |name, i| try binder.locals.put(a, name, i);
     for (params, 0..) |param, i| {
         if (Binder.isMain(param.name)) unit.assigns_main = true;
         try binder.locals.put(a, param.name, i);
@@ -232,7 +258,7 @@ fn bindScope(
     if (unit.prebinds) try binder.prebind(body);
     try binder.visit(body);
     if (parent == null) switch (kind) {
-        .cup, .bare_load => {
+        .cup, .bare_load, .session => {
             var it = binder.locals.iterator();
             while (it.next()) |entry| try unit.top_locals.put(a, entry.key_ptr.*, entry.value_ptr.*);
         },
@@ -274,6 +300,12 @@ const Binder = struct {
             if (current.locals.get(name)) |index| return .{ .depth = depth, .index = index };
         }
         return null;
+    }
+
+    fn scopeAt(b: *Binder, depth: usize) *Binder {
+        var scope = b;
+        for (0..depth) |_| scope = scope.parent.?;
+        return scope;
     }
 
     fn visit(b: *Binder, node: *Node) front.Error!void {
@@ -380,7 +412,7 @@ const Binder = struct {
                 switch (b.kind) {
                     .eval => return b.fail(node, "export is only valid in a loaded file/cup"),
                     // A program publishes nothing, so its list is inert.
-                    .program, .bare_load, .cup => {},
+                    .program, .bare_load, .cup, .session => {},
                 }
                 if (b.parent != null) return b.fail(node, "export must be a top-level statement");
                 try recordExports(b.unit, b.a, names);
@@ -484,6 +516,7 @@ const Binder = struct {
     fn targetName(b: *Binder, node: *Node, name: []const u8, create: bool) front.Error!void {
         if (isMain(name)) b.unit.assigns_main = true;
         if (b.resolve(name)) |local| {
+            if (b.unit.kind == .session and std.mem.eql(u8, name, "it") and b.scopeAt(local.depth).parent == null) b.unit.assigns_it = true;
             try b.unit.locals.put(b.a, node, local);
         } else if (!isGlobalName(name)) {
             if (!create) return b.fail(node, "unknown assignment target");
@@ -496,7 +529,7 @@ const Binder = struct {
     fn closure(b: *Binder, node: *Node, constructor: bool) front.Error!void {
         const item = node.data.function;
         const params = try syntax.signature(b.a, b.path, b.diagnostic, item.params);
-        const info = try bindScope(b.a, b.path, b.kind, b.checker, b.unit, b, item.body, params, constructor, b.diagnostic);
+        const info = try bindScope(b.a, b.path, b.kind, b.checker, b.unit, b, item.body, params, constructor, &.{}, b.diagnostic);
         for (params) |param| if (param.default) |default| try b.visit(default);
         try b.unit.functions.put(b.a, node, info);
     }

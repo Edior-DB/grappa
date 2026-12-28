@@ -107,6 +107,58 @@ sees its own value, inside functions too. A file that assigns `Main` itself
 (or takes a parameter of that name) keeps the ordinary meaning of `Main`
 everywhere in that file, and `Main(...)` or `x Main` are always ordinary sends.
 
+### The interactive session
+
+`grappa` with no arguments, at a terminal, reads entries and shows their
+values one at a time. No Zig toolchain is needed.
+
+```text
+Grappa 0.1.0 · :help for help, Ctrl-D to leave
+
+› x = 5
+= 5
+› double = (n):
+·   n * x
+· .
+= function(n)
+› x = 6, double(7)
+= 42
+› (1, 2) at("x") + it
+                 ^
+  expected a number
+› rows = ((name="ann", score=91), (name="bob", score=7))
+= name  score
+  ───────────
+  ann      91
+  bob       7
+› :quit
+```
+
+- **One scope.** Names, globals, classes and loaded cups last. A name keeps
+  one slot, so a function made earlier sees a later assignment. As in a file,
+  a name a function uses before anything assigned it is a message send, not
+  that later local.
+- **Values.** The value of an entry is shown unless it is `nil`, and `it`
+  names the last one shown (until you assign `it` yourself). `say` and `print`
+  write as they always do.
+- **Several lines.** An entry goes on while a block, bracket or string is
+  open. An `else` belongs on the line that closes the block, `. else:`; on a
+  line of its own it comes too late. A pasted block is one entry.
+- **Editing.** Arrows, Ctrl-A and Ctrl-E, Alt-B and Alt-F, Ctrl-W, Ctrl-U,
+  Ctrl-K, Ctrl-L, Tab to complete, Up and Down for history (kept in
+  `~/.local/state/grappa/history`; an entry that starts with a space is not).
+  Alt-Enter adds a line.
+- **Ctrl-C** drops the entry being typed, or stops the one running and keeps
+  the session. It reaches every process in the terminal's foreground group,
+  those an earlier entry started included.
+- **Commands.** `:help`, `:names`, `:clear` (the screen) and `:quit`.
+
+`load` resolves from the current folder, and a file loaded once is not read
+again. Tasks of the async cup move only while something awaits them, and
+leaving does not wait for them. `grappa repl` reads entries from a pipe,
+without prompt or colour, and exits with status 1 if one failed. `NO_COLOR`
+turns colour off; under `TERM=dumb` the terminal edits the line itself.
+
 ## 2. Values and kinds
 
 Grappa has a small set of built-in kinds. `kind` tells you which one, and

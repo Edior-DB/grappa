@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ast
+import codecs
 import concurrent.futures
 import contextlib
 import fcntl
@@ -8,15 +9,19 @@ import functools
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
 import signal
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import termios
 import time
+import unicodedata
 import json
 import multiprocessing
 import traceback
@@ -50,6 +55,7 @@ SERIAL_FIXTURES = frozenset({
     "test_async_first",
     "test_process_pool",
     "test_process_sweep",
+    "test_repl",
 })
 
 CORE = """make = (n):
@@ -430,7 +436,7 @@ def run_command(args, *, timeout=None, env=None, cwd=None, input=None, text=Fals
     the whole process group killed when the command does not finish."""
     command = [str(arg) for arg in args]
     grappa = command[0] == str(GRAPPA)
-    compiles = command[0] == "zig" or (grappa and command[1] in COMPILING)
+    compiles = command[0] == "zig" or (grappa and len(command) > 1 and command[1] in COMPILING)
     if timeout is None:
         if compiles:
             # `run-native` compiles and then runs the program.
@@ -4347,6 +4353,422 @@ def test_hosted(root):
                 proc.wait()
 
 
+class Screen:
+    """What a terminal would show: the escape codes the session emits, applied
+    to a grid, with the deferred wrap at the last column."""
+
+    def __init__(self, columns, rows):
+        self.columns, self.rows = columns, rows
+        self.lines = [[" "] * columns for _ in range(rows)]
+        self.row = self.column = 0
+        self.wrapping = False
+        self.scrolled = []
+
+    def down(self):
+        if self.row + 1 < self.rows:
+            self.row += 1
+        else:
+            self.scrolled.append("".join(self.lines.pop(0)).rstrip())
+            self.lines.append([" "] * self.columns)
+
+    def feed(self, text):
+        for match in re.finditer(r"\x1b\[([?0-9;]*)([a-zA-Z])|(.)", text, re.S):
+            code, final, char = match.groups()
+            if final:
+                count = int(code) if code.isdigit() else 1
+                if final in "ABCDH":
+                    self.wrapping = False
+                if final == "A":
+                    self.row = max(0, self.row - count)
+                elif final == "B":
+                    self.row = min(self.rows - 1, self.row + count)
+                elif final == "C":
+                    self.column = min(self.columns - 1, self.column + count)
+                elif final == "D":
+                    self.column = max(0, self.column - count)
+                elif final == "H":
+                    self.row = self.column = 0
+                elif final in "KJ":
+                    if final == "J" and code == "2":
+                        self.lines = [[" "] * self.columns for _ in range(self.rows)]
+                        continue
+                    self.lines[self.row][self.column:] = [" "] * (self.columns - self.column)
+                    if final == "J":
+                        for row in range(self.row + 1, self.rows):
+                            self.lines[row] = [" "] * self.columns
+                else:
+                    assert final in "mhl", match.group(0)
+            elif char == "\r":
+                self.column, self.wrapping = 0, False
+            elif char == "\n":
+                self.down()
+                self.wrapping = False
+            else:
+                assert char >= " ", repr(char)
+                if unicodedata.combining(char):
+                    self.lines[self.row][max(0, self.column - (0 if self.wrapping else 1))] += char
+                    continue
+                wide = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+                if self.wrapping or self.column + wide > self.columns:
+                    self.column, self.wrapping = 0, False
+                    self.down()
+                self.lines[self.row][self.column:self.column + wide] = [char, ""][:wide]
+                if self.column + wide >= self.columns:
+                    self.column, self.wrapping = self.columns - 1, True
+                else:
+                    self.column += wide
+
+    def text(self):
+        lines = self.scrolled + ["".join(line).rstrip() for line in self.lines]
+        return "\n".join(lines).rstrip()
+
+
+class Terminal:
+    """A session on a pty of its own, as its controlling terminal."""
+
+    def __init__(self, root, columns=60, rows=40, **environment):
+        self.master, self.slave = pty.openpty()
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        self.saved = termios.tcgetattr(self.slave)
+        self.screen = Screen(columns, rows)
+        self.log = bytearray()
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.unfinished = ""
+        env = {**interpreted_environment(), "PATH": os.environ["PATH"], "TERM": "xterm",
+               "XDG_STATE_HOME": str(root / "state"), **environment}
+        env = {name: value for name, value in env.items() if value is not None}
+        env.pop("NO_COLOR", None) if "NO_COLOR" not in environment else None
+        self.proc = subprocess.Popen([GRAPPA], stdin=self.slave, stdout=self.slave, stderr=self.slave,
+                                     env=env, cwd=root, start_new_session=True,
+                                     preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        LIVE.add(self.proc.pid)
+
+    def __enter__(self):
+        self.until(lambda new: b"\x1b[?25h" in new or new.endswith("› ".encode()), 0)
+        return self
+
+    def __exit__(self, *_):
+        if self.proc.poll() is None:
+            kill_group(self.proc.pid)
+            self.proc.wait()
+        LIVE.discard(self.proc.pid)
+        os.close(self.master)
+        os.close(self.slave)
+
+    def read(self, wait):
+        if not select.select([self.master], [], [], wait)[0]:
+            return False
+        data = os.read(self.master, 65536)
+        self.log.extend(data)
+        text = self.unfinished + self.decoder.decode(data)
+        cut = re.search(r"\x1b(\[[?0-9;]*)?$", text)
+        self.unfinished = text[cut.start():] if cut else ""
+        self.screen.feed(text[:cut.start()] if cut else text)
+        return True
+
+    def until(self, done, mark):
+        deadline = time.monotonic() + 8
+        while not done(bytes(self.log[mark:])):
+            assert time.monotonic() < deadline, (self.screen.text(), bytes(self.log[mark:])[-500:])
+            self.read(0.05)
+
+    def settle(self):
+        while self.read(0.15):
+            pass
+
+    def send(self, keys):
+        """Type `keys` and take in what they draw."""
+        os.write(self.master, keys.encode())
+        self.settle()
+
+    def enter(self, keys):
+        """Type `keys`, which submit, and wait for the next prompt."""
+        mark = len(self.log)
+        os.write(self.master, keys.encode())
+        self.until(lambda new: b"\x1b[?25h" in new.partition(b"\x1b[?2004h")[2], mark)
+        self.settle()
+        shown = self.screen.text()
+        return shown
+
+    def last(self, keys):
+        """What the entry `keys` added below itself."""
+        shown = self.enter(keys + "\r").removesuffix("\n›")
+        return shown[shown.rfind("\n› ") + 1:]
+
+    def interrupt(self, source, pause=0.4):
+        mark = len(self.log)
+        os.write(self.master, (source + "\r").encode())
+        self.until(lambda new: b"\x1b[?2004l" in new, mark)
+        time.sleep(pause)
+        mark = len(self.log)
+        os.write(self.master, b"\x03")
+        self.until(lambda new: b"\x1b[?25h" in new.partition(b"\x1b[?2004h")[2], mark)
+        self.settle()
+        assert self.screen.text().endswith("  interrupted\n›"), self.screen.text()
+
+    def leave(self, how):
+        if how == "sigterm":
+            self.proc.send_signal(signal.SIGTERM)
+        else:
+            os.write(self.master, how.encode())
+        deadline = time.monotonic() + 8
+        while self.proc.poll() is None:
+            assert time.monotonic() < deadline, self.screen.text()
+            self.read(0.05)
+        assert self.proc.returncode == (-signal.SIGTERM if how == "sigterm" else 0), self.proc.returncode
+        assert termios.tcgetattr(self.slave) == self.saved
+
+
+def session(source, root=None, stress=True, **environment):
+    """Entries through `grappa repl` without a terminal."""
+    env = {**interpreted_environment(), **environment}
+    if not stress:
+        env["GRAPPA_GC_STRESS"] = "0"
+    return run_command([GRAPPA, "repl"], input=source, text=True, env=env, cwd=root)
+
+
+def check_session_scope(root):
+    def expect(source, output, errors="", status=0):
+        for stress in (True, False):
+            result = session(source, root, stress)
+            assert (result.stdout, result.stderr, result.returncode) == (output, errors, status), (source, result)
+
+    # One slot for each name: a closure made earlier sees what comes later.
+    expect("x = 5\nf = (): x.\nx = 6\nf()\nx += 1, f()\n", "= 5\n= function()\n= 6\n= 6\n= 7\n")
+    # Globals and classes last; the scope grows past many closures.
+    expect("Point = Class (a): /a = a.\np = Point(3)\np /a\nG = 2\n(): G.\n",
+           "= Point\n= <Point a=3>\n= 3\n= 2\n= function()\n")
+    many = "".join(f"v{i} = ({i}, (): v{i}.)\n" for i in range(60))
+    result = session(many + "keep = 0\nv0(1)() at(0) + v59(1)() at(0)\n", root)
+    assert result.returncode == 0 and result.stdout.endswith("= 0\n= 59\n"), result
+    # Nothing to show: nil, `say`, `print`. An empty string is a value.
+    expect('nil\n"a" say\n"b" print\n\n""\ny = nil\n', 'a\nb= ""\n')
+    expect('it\n41\nit + 1\nsay "x"\nit\n', "= 41\n= 42\nx\n= 42\n")
+    expect('it = 3\n10\nit\nf = (): it.\nit = 4\nf()\n', "= 3\n= 10\n= 3\n= function()\n= 4\n= 4\n")
+    # A line that is open goes on; a wrong one is reported at once.
+    expect('if true:\n  1\n.\n(2,\n3)\n"a\nb"\n4 +\n5\nt = (k=\n1)\n',
+           '= 1\n= (2, 3)\n= "a\\nb"\n= 9\n= (k=1)\n')
+    expect("x = )\n2\n", "= 2\n", "entry 1:1:6: expected an expression\n", 1)
+    expect("if x\n3\n", "= 3\n", "entry 1:1:5: expected ':' to start a block\n", 1)
+    # An entry that fails half way keeps what it assigned; one that does not
+    # bind adds nothing.
+    expect("a = 1, b = 1 / 0\na\nb\n", "= 1\n", "entry 1:1:14: division by zero\n", 1)
+    expect("zz = 1, qq ++\nzz\n", "", "entry 1:1:9: unknown assignment target\n", 1)
+    expect('boom = (): 1 / 0.\nboom()\n', "= function()\n", "entry 1:1:14: division by zero\n", 1)
+    expect('raise("x")\n(1 / 0) catch (e): e /message.\n', '= "division by zero"\n', "entry 1:1:1: x\n", 1)
+    expect("Main\nARGV\nreturn 7\n", "= true\n= ()\n= 7\n")
+    expect("line = read\nfrom input\nline\n", '= "from input\\n"\n' * 2)
+
+    # `load` resolves from the current folder.
+    (root / "helper.pn").write_text("export Twice\nTwice = (n): n * 2.\nMain\n")
+    (root / "plain.pn").write_text("Shared = 8\n")
+    expect('load "helper" as h\nh Twice(4)\nload "plain"\nShared\n', "= <cup>\n= 8\n= 8\n= 8\n")
+    result = session("x = 1\n:names\n:help\n:what\n:quit\n9\n", root)
+    assert result.returncode == 1 and "  x  1\n" in result.stdout, result
+    assert ":names" in result.stdout and "unknown command" in result.stdout and "= 9" not in result.stdout, result
+    assert "  nothing defined yet\n" == session(":names\n", root).stdout
+    assert "\x1b" not in result.stdout
+
+    result = execute([GRAPPA], text=True, env=interpreted_environment())
+    assert result.returncode == 2 and "missing source file" in result.stderr, result
+    result = execute([GRAPPA, "repl", "x"], text=True, env=interpreted_environment())
+    assert result.returncode == 2 and "takes no arguments" in result.stderr, result
+
+
+def check_session_look(root):
+    with Terminal(root) as tty:
+        assert re.match(r"Grappa \S+ · :help for help, Ctrl-D to leave\n\n›$", tty.screen.text()), tty.screen.text()
+        assert tty.last("x = 5") == "› x = 5\n= 5"
+        tty.send("double = (n):\r")
+        tty.send("if n:\rn * 2\r.\r")
+        assert tty.last(".") == "› double = (n):\n·   if n:\n·     n * 2\n·   .\n· .\n= function(n)"
+        assert tty.last('"no newline" print') == '› "no newline" print\nno newline⏎'
+        assert tty.last('(1, 2) at("x") + 1') == '› (1, 2) at("x") + 1\n                 ^\n  expected a number'
+        assert tty.last("x = )") == "› x = )\n       ^\n  expected an expression"
+        assert tty.last('"a" say, 1 / 0') == '› "a" say, 1 / 0\na\n  "a" say, 1 / 0\n             ^\n  division by zero'
+        tty.send("boom = ():\r1 / 0\r")
+        tty.enter(".\r")
+        assert tty.last("boom()") == "› boom()\n  entry 7:2:5: division by zero"
+        assert tty.last('t = (a="x", b=(1, nil, true))') == '› t = (a="x", b=(1, nil, true))\n= (a="x", b=(1, nil, true))'
+        assert tty.last('(name="a long enough text", other="another long text here", n=1)') == (
+            '› (name="a long enough text", other="another long text here\n  ", n=1)\n'
+            '= (\n    name="a long enough text",\n    other="another long text here",\n    n=1\n  )')
+        tty.enter("big = ()\r")
+        tty.enter("1 to 1000 (i): big push(i).\r")
+        assert tty.last("big") == ("› big\n= (\n    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,\n"
+                                   "    17, 18, 19, 20, … 980 more\n  )")
+        rows = '((name="日本", n=1, ok=true), (name="ascii", n=250, ok=nil))'
+        assert tty.last(rows).endswith(
+            '\n= name     n  ok\n  ────────────────\n  日本     1  true\n  ascii  250  nil'), tty.screen.text()
+        wide = tty.last('((text="' + "w" * 90 + '", n=1), (text="s", n=2))').split("\n")
+        assert wide[-1] == '  "s"' + " " * 47 + "  2" or wide[-1].endswith("  2"), wide
+        assert wide[-2].endswith("…  1") and max(map(len, wide)) <= 60, wide
+        slow = tty.last('shell bash -c "sleep 1.2"')
+        assert re.search(r"(\n |>)  ?1\.\d s$", slow), slow
+        beside = tty.last('shell bash -c "sleep 1.2", 1')
+        assert re.search(r"\n= 1  1\.\d s$", beside), beside
+        tty.enter("row = (name=1)\r")
+        assert tty.last('(("x" + "y", row), "' + "q" * 80 + '")').count("\n") > 1
+        assert "\x1b[32m\"x\"" in tty.log.decode() and "\x1b[1;35m› " in tty.log.decode()
+        mark = len(tty.log)
+        tty.send('load "f" (G)')
+        tty.send(' # note')
+        typed = tty.log[mark:].decode()
+        for colored in ("\x1b[35mload", '\x1b[32m"f"', "\x1b[33mG", "\x1b[2m# note", "\x1b[1;4m)"):
+            assert colored in typed, (colored, typed[-200:])
+        # Input that is not finished is never red.
+        tty.send('\x15x = "open')
+        assert b"\x1b[31m" not in tty.log[mark:]
+        tty.send("\x03")
+        tty.leave("\x04")
+    for environment in ({"NO_COLOR": "1"}, {"TERM": "dumb"}):
+        with Terminal(root, **environment) as tty:
+            mark = len(tty.log)
+            os.write(tty.master, b'("s", 1 / 0)\r')
+            tty.until(lambda new: b"division by zero" in new and "› ".encode() in new.partition(b"division")[2], mark)
+            os.write(tty.master, b":quit\r")
+            tty.settle()
+            assert not re.search(rb"\x1b\[[0-9;]*m", tty.log), tty.log
+            if "TERM" in environment:
+                assert b"\x1b" not in tty.log, tty.log
+            assert "\n          ^\n  division by zero" in tty.screen.text(), tty.screen.text()
+            assert tty.proc.wait(timeout=8) == 0 and termios.tcgetattr(tty.slave) == tty.saved
+
+
+def check_session_keys(root):
+    history = root / "state" / "grappa" / "history"
+    shutil.rmtree(history.parent, ignore_errors=True)
+    with Terminal(root) as tty:
+        # Ctrl-A, Delete, Ctrl-E, Ctrl-W.
+        assert tty.last("19 + 1 junk\x01\x1b[3~2\x05\x17") == "› 29 + 1\n= 30"
+        # Alt-B, Ctrl-K, Ctrl-Left, Ctrl-U, Alt-F, arrows and Backspace.
+        assert tty.last("11 + 22 + 33\x1bb\x1bb\x0b44") == "› 11 + 44\n= 55"
+        assert tty.last("zz\x1b[1;5D\x1b[C\x1b[C\x157\x1bf") == "› 7\n= 7"
+        assert tty.last("123\x1b[D\x7f\x1b[C0") == "› 130\n= 130"
+        # A pasted block is one entry, kept as it was.
+        tty.send("\x1b[200~p = 1\r\nq = 2\rif p:\r  p + q\r.\r\x1b[201~")
+        assert tty.screen.text().endswith("› p = 1\n· q = 2\n· if p:\n·   p + q\n· ."), tty.screen.text()
+        assert tty.enter("\r").endswith("· .\n= 3\n›")
+        tty.enter(" 111\r")
+        # Up and Down: the block is one item, the half-typed line is kept.
+        tty.send("ha\x1b[A")
+        assert tty.screen.text().endswith("› p = 1\n· q = 2\n· if p:\n·   p + q\n· ."), tty.screen.text()
+        tty.send("\x1b[B")
+        assert tty.screen.text().endswith("\n› ha"), tty.screen.text()
+        tty.send("\x03")
+        # Completion: the common prefix, then the list; commands too.
+        tty.enter("alphaOne = 1, alphaTwo = 2\r")
+        tty.send("alp\t")
+        assert tty.screen.text().endswith("\n› alpha"), tty.screen.text()
+        tty.send("\t")
+        assert tty.screen.text().endswith("\n› alpha\n  alphaOne  alphaTwo"), tty.screen.text()
+        tty.send("T\t")
+        assert tty.screen.text().endswith("\n› alphaTwo"), tty.screen.text()
+        tty.send("\x15leng\t")
+        assert tty.screen.text().endswith("\n› length"), tty.screen.text()
+        tty.send("\x15:na\t")
+        assert tty.screen.text().endswith("\n› :names"), tty.screen.text()
+        assert "alphaTwo  2" in tty.enter("\r")
+        tty.enter('alphaLong = (1111111, 2222222, 3333333, 4444444, 5555555, 6666666, 7777777, 8888888)\r')
+        assert re.search(r"\n  alphaLong  \(1111111, .*…\n", tty.enter(":names\r"))
+        # A line wider than the screen.
+        tty.send('s = "' + "0123456789" * 9)
+        assert tty.screen.text().endswith('› s = "' + "0123456789" * 5 + "01\n  " + "23456789" + "0123456789" * 3), tty.screen.text()
+        tty.send("\x0c")
+        assert tty.screen.text().startswith('› s = "0123'), tty.screen.text()
+        fcntl.ioctl(tty.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+        tty.screen.columns = 100
+        tty.screen.lines = [(line + [" "] * 40)[:100] for line in tty.screen.lines]
+        tty.proc.send_signal(signal.SIGWINCH)
+        tty.settle()
+        assert tty.screen.text() == '› s = "' + "0123456789" * 9, tty.screen.text()
+        tty.send("\x03")
+        assert tty.screen.text().endswith("^C\n›"), tty.screen.text()
+        tty.leave(":quit\r")
+    kept = history.read_text().split("\n")
+    assert stat.S_IMODE(history.stat().st_mode) == 0o600
+    assert "p = 1\\nq = 2\\nif p:\\n  p + q\\n." in kept and " 111" not in kept, kept
+    # Another session sees it; the file keeps the last thousand entries.
+    history.write_text("".join(f"{i}\n" for i in range(1500)))
+    with Terminal(root) as one, Terminal(root) as two:
+        one.enter('"one"\r')
+        two.enter('"two"\r')
+        one.leave("\x04")
+        two.leave("\x04")
+    kept = history.read_text().split("\n")
+    assert len(kept) == 1001 and kept[-3:] == ['"one"', '"two"', ""], (len(kept), kept[-3:])
+    # A folder that cannot be written is no error.
+    with Terminal(root, XDG_STATE_HOME="/proc/nowhere") as tty:
+        assert tty.last("1") == "› 1\n= 1"
+        tty.leave("\x04")
+
+
+def check_session_interrupt(root):
+    build_async_cup(root)
+
+    def children():
+        found = []
+        for stat_file in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                text = stat_file.read_text()
+            except OSError:
+                continue
+            fields = text.rsplit(")", 1)[1].split()
+            if int(fields[1]) == tty.proc.pid and fields[0] != "Z":
+                found.append(text)
+        return found
+
+    with Terminal(root) as tty:
+        tty.enter("n = 0\r")
+        tty.interrupt("while true: n = n + 1.")
+        assert tty.last("n > 0") == "› n > 0\n= true"
+        tty.interrupt('m = 1, while true: nil., m = 2')
+        assert tty.last("m") == "› m\n= 1"
+        tty.interrupt("shell sleep 30")
+        assert not children(), children()
+        tty.interrupt("(while true: nil.) catch 1")
+        tty.interrupt("line = read")
+        tty.enter('load "async"\r')
+        tty.interrupt("await(pause(30000))")
+        tty.interrupt("await(async((): while true: nil..))")
+        tty.enter('later = async((): await(pause(100)), 4.)\r')
+        assert tty.last("await later") == "› await later\n= 4"
+        tty.interrupt('await(shell start(Command("sleep", ("30",))))')
+        assert not children(), children()
+        assert tty.last("n > 0") == "› n > 0\n= true"
+        # A task and a process still going do not hold up leaving.
+        tty.enter('forever = async((): await(pause(60000)).)\r')
+        tty.enter('left = shell start(Command("sleep", ("30",)))\r')
+        started = children()
+        assert started
+        # What `read` leaves to the terminal it can use.
+        mark = len(tty.log)
+        os.write(tty.master, b"read\r")
+        tty.until(lambda new: b"\x1b[?2004l" in new, mark)
+        assert "typed" in tty.enter("typed\r")
+        tty.leave("\x04")
+        for text in started:
+            path = Path(f"/proc/{text.split()[0]}/stat")
+            deadline = time.monotonic() + 8
+            while path.exists() and path.read_text().rsplit(")", 1)[1].split()[0] != "Z":
+                assert time.monotonic() < deadline, "a child outlived the session"
+                time.sleep(0.02)
+    for how in ("sigterm", ":quit\r"):
+        with Terminal(root) as tty:
+            tty.send("half")
+            tty.leave(how if how == "sigterm" else "\x15" + how)
+
+
+def test_repl(root):
+    """The interactive session: one scope across entries, plain reading
+    without a terminal, and on a pty its look, line editor, history, Ctrl-C
+    and the state of the terminal afterwards."""
+    check_session_scope(root)
+    check_session_look(root)
+    check_session_keys(root)
+    check_session_interrupt(root)
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -4387,6 +4809,7 @@ FIXTURES = (
     test_multi_poll,
     test_process_sweep,
     test_hosted,
+    test_repl,
 )
 
 
@@ -4491,7 +4914,8 @@ def interrupted(signum, frame):
 # `--changed`: which fixtures a change to a file can affect. The first matching
 # pattern wins; a source file that none matches runs the core set. A `check_`
 # name is one of the shared checks, "book" and "tui" their scripts.
-CORE_SET = ("check_core", "test_hosted", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process")
+CORE_SET = ("check_core", "test_hosted", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process",
+            "test_repl")
 PROCESSES = ("test_cli", "test_cli_streaming", "test_cli_pipelines", "test_command_dispatch",
              "test_bash_context", "test_bash_exit_read", "test_process_pool", "test_multi_poll",
              "test_process_sweep", "test_grandchild_reaping")
@@ -4504,6 +4928,7 @@ AFFECTS = (
     ("src/host.zig src/host_api.zig src/hosted/* src/emitter.zig",
      ("check_core", "test_hosted", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
     ("src/runtime.zig src/interpreter.zig src/frontend.zig src/binder.zig src/main.zig", CORE_SET),
+    ("src/repl.zig src/line_editor.zig src/show.zig", ("test_repl",)),
     ("src/relalg.zig src/mixin.zig", ("check_core", "test_mixins")),
     ("src/cli*.zig src/command_pool.zig src/command_pipeline.zig", PROCESSES),
     ("src/process.zig src/path.zig src/directory.zig",
@@ -4511,7 +4936,7 @@ AFFECTS = (
     ("src/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
     ("src/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("src/terminal*.zig src/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
-    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first")),
+    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl")),
     ("examples/extensions/*", ("test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
     ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
@@ -4521,7 +4946,9 @@ AFFECTS = (
 # is part of the runtime.
 BINDER_SOURCES = ("src/binder.zig", "src/frontend.zig", "src/syntax.zig")
 NOT_UNIT_TESTED = ("src/main.zig", "src/host.zig", "src/host_api.zig", "src/hosted/runtime.zig",
-                   "src/hosted/cli.zig", "src/hosted/terminal.zig", "src/emitter.zig", "src/interpreter.zig")
+                   "src/hosted/cli.zig", "src/hosted/terminal.zig", "src/emitter.zig", "src/interpreter.zig", "src/repl.zig")
+# Source files with unit tests of their own.
+OWN_TESTS = ("src/line_editor.zig", "src/show.zig")
 
 
 def git(*args):
@@ -4568,7 +4995,7 @@ def plan(files, base):
 
     for path in files:
         if path.startswith("src/") and path.endswith(".zig") and path not in NOT_UNIT_TESTED:
-            units.add("src/binder.zig" if path in BINDER_SOURCES else "src/runtime.zig")
+            units.add(path if path in OWN_TESTS else "src/binder.zig" if path in BINDER_SOURCES else "src/runtime.zig")
         if path == "src/interpreter.zig":
             choose(("book-interpreted",), path)
         if path == "tests/compatibility.py":
@@ -4626,7 +5053,7 @@ def main():
             selected = [fixture for fixture in FIXTURES if fixture.__name__ in chosen]
             shared_checks = tuple(shared for shared in (check_core, check_tui_build) if shared.__name__ in chosen)
             for unit in units:
-                command = ["zig", "test", unit, *(["-lc"] if unit == "src/runtime.zig" else [])]
+                command = ["zig", "test", unit, *(["-lc"] if unit != "src/binder.zig" else [])]
                 if not run_step(command):
                     failed_steps.append(unit)
         try:

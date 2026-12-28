@@ -559,6 +559,7 @@ pub fn start(ctx: *Context, scratch: std.mem.Allocator, argv: [:null]const ?[*:0
         const stream: Stream = if (configured == .default) if (ctx.ui == null) .inherit else .discard else configured;
         switch (stream) {
             .inherit => {
+                if (index != 0) ctx.spoke = true;
                 if (ctx.ui != null and isatty(@intCast(index)) != 0) return ctx.fail("terminal streams belong to the TUI");
             },
             .discard => {

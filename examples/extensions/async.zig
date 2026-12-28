@@ -568,7 +568,8 @@ fn fail(task: *Task) void {
     // Never trust the tag of an error that crossed from host code on the
     // dynamic route: cancellation is recorded by our own request flag or by
     // the task's await when its park answered .cancelled.
-    if (task.cancel_requested or task.cancelled) {
+    const interrupted = if (ctx.interrupt) |flag| flag.load(.monotonic) else false;
+    if (task.cancel_requested or task.cancelled or interrupted) {
         task.state = .cancelled;
         return;
     }

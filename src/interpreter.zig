@@ -29,6 +29,28 @@ pub const State = struct {
         const unit = try s.a.create(Unit);
         unit.* = .{ .state = s, .bound = try binder.bind(s.a, path, tree, kind, diagnostic, if (s.check_literals) &checker else null) };
         if (s.check_literals) s.warnings = try checker.warnings(s.a);
+        return s.build(unit);
+    }
+
+    /// Bind one entry of a session against the names of the earlier ones. The
+    /// session changes only if the entry binds. `path` and the tree's source
+    /// must live as long as the state: closures keep both.
+    pub fn prepareEntry(s: *State, session: *Session, path: []const u8, tree: *Node, diagnostic: *front.Diagnostic) front.Error!rt.Code {
+        const unit = try s.a.create(Unit);
+        unit.* = .{ .state = s, .bound = try binder.bindEntry(s.a, path, tree, session.names.items, session.assigns_main, diagnostic) };
+        const code = try s.build(unit);
+        const known = session.names.items.len;
+        try session.names.resize(s.a, unit.bound.top_locals.count());
+        var it = unit.bound.top_locals.iterator();
+        while (it.next()) |entry| if (entry.value_ptr.* >= known) {
+            session.names.items[entry.value_ptr.*] = entry.key_ptr.*;
+        };
+        session.assigns_main = unit.bound.assigns_main;
+        session.assigns_it = session.assigns_it or unit.bound.assigns_it;
+        return code;
+    }
+
+    fn build(s: *State, unit: *Unit) std.mem.Allocator.Error!rt.Code {
         var it = unit.bound.functions.iterator();
         while (it.next()) |entry| {
             const function = try s.a.create(Function);
@@ -185,6 +207,34 @@ fn unitMeta(a: std.mem.Allocator, bound: *const binder.BoundUnit) std.mem.Alloca
     var it = bound.top_locals.iterator();
     while (it.next()) |entry| try locals.append(a, .{ .name = entry.key_ptr.*, .slot = entry.value_ptr.* });
     return .{ .exports = bound.exports, .locals = try locals.toOwnedSlice(a) };
+}
+
+/// What lasts between the entries of a session: the root scope's names, in
+/// slot order. Their values are in one `rt.Env` that only grows.
+pub const Session = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    assigns_main: bool = false,
+    assigns_it: bool = false,
+};
+
+/// Run a prepared entry in the session's scope. The scope grows first: nothing
+/// is running between entries, so no slice of the old values is held.
+pub fn runEntry(ctx: *rt.Context, env: *rt.Env, session: *const Session, code: rt.Code) rt.Failure!Value {
+    const known = env.values.len;
+    if (session.names.items.len > known) {
+        env.values = try ctx.a.realloc(env.values, session.names.items.len);
+        @memset(env.values[known..], .nil);
+    }
+    const function: *const Function = @ptrCast(@alignCast(code.interpreted.function));
+    var frame: rt.Frame = .{ .env = env, .self = ctx.lobby, .temps = &.{} };
+    frame.push(ctx);
+    defer frame.pop(ctx);
+    var evaluator: Evaluator = .{ .unit = function.unit, .ctx = ctx, .frame = &frame };
+    return evaluator.expression(function.info.body) catch |err| switch (err) {
+        error.Return => evaluator.return_value,
+        error.Break, error.Continue => ctx.fail("loop control outside a loop"),
+        else => |failure| return failure,
+    };
 }
 
 const Unit = struct {

@@ -390,6 +390,11 @@ pub const Context = struct {
     kinds: [std.meta.fieldNames(Kind).len]Value = @splat(.nil),
     lobby: Value = .nil,
     ui: ?*terminal.Session = null,
+    /// Set by an interactive session's Ctrl-C; the next checkpoint unwinds.
+    interrupt: ?*const std.atomic.Value(bool) = null,
+    /// Set when an evaluation writes to the terminal or echoes a line typed to
+    /// it; a session then does not draw an error's caret right under its entry.
+    spoke: bool = false,
     on_key: Value = .nil,
     source_actions: ?SourceActions = null,
     environment: std.process.Environ = .empty,
@@ -421,6 +426,7 @@ pub const Context = struct {
 
     pub fn checkpoint(ctx: *Context) Failure!void {
         if (ctx.ui) |ui| if (ui.cancelled()) return error.Cancelled;
+        if (ctx.interrupt) |flag| if (flag.load(.monotonic)) return error.Cancelled;
         if (ctx.count >= ctx.threshold) ctx.collector(ctx);
     }
 
@@ -2537,6 +2543,15 @@ pub fn fileFlags(mode: []const u8, nonblocking: bool) ?std.c.O {
     return flags;
 }
 
+/// A blocking read retries after a signal, so an interruptible evaluation
+/// waits here for input, where a checkpoint can end it.
+fn awaitInput(ctx: *Context, fd: std.posix.fd_t) Failure!void {
+    if (ctx.interrupt == null) return;
+    var watched = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    while ((std.posix.poll(&watched, 25) catch return) == 0) try ctx.checkpoint();
+    try ctx.checkpoint();
+}
+
 fn openFile(ctx: *Context, args: []const Argument) Failure!Value {
     const name = arg(args, 0, "path", .nil);
     const path = pathText(name) orelse return ctx.fail("file path must be a string");
@@ -2557,6 +2572,7 @@ fn readFile(ctx: *Context, file: File, count: i64) Failure!Value {
     if (count == 0) return .nil;
     const buffer = try ctx.a.alloc(u8, @intCast(count));
     defer ctx.a.free(buffer);
+    try awaitInput(ctx, file.fd);
     const amount = std.posix.read(file.fd, buffer) catch return ctx.fail("could not read file");
     if (amount == 0) return .nil;
     return copyBytes(ctx, buffer[0..amount]);
@@ -2729,7 +2745,15 @@ fn order(_: void, a: Value, b: Value) bool {
     return @backingInt(kindOf(a)) < @backingInt(kindOf(b));
 }
 
-fn formatOwned(ctx: *Context, value: Value) Failure![]u8 {
+/// Its address tells the empty string that `say` and `print` answer from one
+/// a script wrote, so that a session does not show it.
+pub var said = [_]u8{0};
+
+pub fn builtinNames() []const []const u8 {
+    return builtin_names.keys();
+}
+
+pub fn formatOwned(ctx: *Context, value: Value) Failure![]u8 {
     var writer: std.Io.Writer.Allocating = .init(ctx.a);
     defer writer.deinit();
     format(&writer.writer, value, ctx, 0, false) catch return error.OutOfMemory;
@@ -3005,7 +3029,7 @@ fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Fail
                 const rendered = try formatOwned(ctx, displayed);
                 defer ctx.a.free(rendered);
                 _ = try writeFile(ctx, recv.object.payload.file, .{ .string = rendered });
-                return .{ .string = "" };
+                return .{ .string = said[0..0] };
             }
             const displayed = if (equal(recv, ctx.lobby) and args.len > 0) input else recv;
             if (op == .string and text(displayed) != null) return displayed;
@@ -3018,13 +3042,14 @@ fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Fail
             }
             if (op == .string) return ownText(ctx, try writer.toOwnedSlice());
             const bytes = writer.written();
+            ctx.spoke = true;
             if (ctx.ui) |session| {
                 session.publish(bytes);
             } else {
                 try terminal.writeAll(1, bytes);
                 if (op != .print) try terminal.writeAll(1, "\n");
             }
-            return .{ .string = "" };
+            return .{ .string = said[0..0] };
         },
         .number, .integer, .decimal => return convert(ctx, if (equal(recv, ctx.lobby)) input else recv, op),
         .kind => return if (number(recv) != null) ctx.kinds[@backingInt(Kind.Number)] else kindValue(ctx, recv),
@@ -3269,6 +3294,8 @@ fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Fail
             if (is(recv, .command_stream)) return recv.object.payload.command_stream.read(ctx, arg(args, 0, "n", .{ .integer = 8192 }));
             if (is(recv, .file)) return readFile(ctx, recv.object.payload.file, intArg(arg(args, 0, "n", .nil), 0));
             if (ctx.ui != null) return ctx.fail("terminal input belongs to TUI");
+            try awaitInput(ctx, 0);
+            ctx.spoke = true;
             const line = terminal.readLine(ctx.a) catch |err| {
                 if (err == error.Io) ctx.message = "could not read input";
                 return err;

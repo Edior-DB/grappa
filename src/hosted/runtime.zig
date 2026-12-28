@@ -251,6 +251,9 @@ pub const entryCode = unavailable("entryCode");
 pub const entryStatic = unavailable("entryStatic");
 pub const run = unavailable("run");
 pub const runStatic = unavailable("runStatic");
+pub const said = unavailable("said");
+pub const builtinNames = unavailable("builtinNames");
+pub const formatOwned = unavailable("formatOwned");
 
 comptime {
     for (@typeInfo(core).@"struct".decl_names) |name| {

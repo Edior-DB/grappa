@@ -27,6 +27,11 @@ make test-quick
 make test-changed
 ```
 
+`build/grappa` with no arguments, at a terminal, is an interactive session:
+one scope across entries, a line editor with history and completion, values
+shown in colour and rows drawn as tables. `build/grappa repl` reads entries
+from a pipe without prompt or colour. See [the Book](BOOK.md#the-interactive-session).
+
 `test` runs everything, including the native-compiler fixtures and the pty
 suite. `test-quick` runs the interpreter-only half (no `run-native` or
 `build` fixtures, interpreted TUI runs only); set
