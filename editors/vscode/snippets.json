@@ -1,0 +1,44 @@
+{
+  "Class": {
+    "prefix": "class",
+    "description": "A class with a constructor and a method",
+    "body": [
+      "${1:Name} = Class (${2:value}): /${2:value} = ${2:value}.",
+      "${1:Name} ${3:method} = ():",
+      "\t$0",
+      "."
+    ]
+  },
+  "Mixin": {
+    "prefix": "mixin",
+    "description": "A mixin and its use",
+    "body": [
+      "${1:Name} = Mixin(requires=(\"${2:label}\"))",
+      "${1:Name} ${3:method} = ():",
+      "\t$0",
+      ".",
+      "${4:Klass} extend ${1:Name}"
+    ]
+  },
+  "if Main": {
+    "prefix": "main",
+    "description": "Run only when the file is run directly",
+    "body": [
+      "if Main:",
+      "\t$0",
+      "."
+    ]
+  },
+  "Async job": {
+    "prefix": "async",
+    "description": "Start a job and await it (needs the async cup)",
+    "body": [
+      "load \"async\"",
+      "${1:work} = ():",
+      "\t$0",
+      ".",
+      "${2:job} = async ${1:work}",
+      "await ${2:job}"
+    ]
+  }
+}

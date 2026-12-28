@@ -65,6 +65,29 @@ Set `ORIGINAL_POTION` to the absolute path of the original executable when runni
 
 Use `|>` for integer bitwise OR. For example, `5 |> 2` returns `7`. Infix `|` connects pipeline stages. Update legacy infix bitwise `|` expressions to use `|>`.
 
+## Editors
+
+`editors/vscode` and `editors/vim` are ready-to-use folders, with no build step:
+colours, indentation and `grappa check` problems in the text. From the
+repository root:
+
+```sh
+# VS Code (restart it afterwards)
+ln -s "$PWD/editors/vscode" ~/.vscode/extensions/grappa.grappa-0.1.0
+
+# Vim 8+, as a package
+mkdir -p ~/.vim/pack/grappa/start
+ln -s "$PWD/editors/vim" ~/.vim/pack/grappa/start/grappa
+
+# Neovim, as a package
+mkdir -p ~/.local/share/nvim/site/pack/grappa/start
+ln -s "$PWD/editors/vim" ~/.local/share/nvim/site/pack/grappa/start/grappa
+```
+
+`:helptags ALL` then gives `:help grappa`. See [editors/vscode](editors/vscode/README.md)
+for its commands and settings. `make test-editors` compares both with Grappa's
+lexer.
+
 ## Relational algebra
 
 `extend relalg` attaches relational methods to a named table, a record instance, or a tuple of records. It returns the receiver, and aliases to that receiver see the same methods. Extending a user-defined class opts in its future instances, including instances of derived classes.

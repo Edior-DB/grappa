@@ -1,0 +1,102 @@
+{
+  "name": "grappa",
+  "displayName": "Grappa",
+  "description": "Colours, editing and checking for Grappa (.pn)",
+  "version": "0.1.0",
+  "publisher": "grappa",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:grappa",
+    "onCommand:grappa.runFile",
+    "onCommand:grappa.runNative"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Colours and editing work. Checking and running need a trusted folder.",
+      "restrictedConfigurations": [
+        "grappa.path"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Checking and running need files on disk."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "grappa",
+        "aliases": [
+          "Grappa"
+        ],
+        "extensions": [
+          ".pn"
+        ],
+        "firstLine": "^#!.*\\bgrappa\\b",
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "grappa",
+        "scopeName": "source.grappa",
+        "path": "./grappa.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "grappa",
+        "path": "./snippets.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "grappa.runFile",
+        "title": "Run file",
+        "category": "Grappa"
+      },
+      {
+        "command": "grappa.runNative",
+        "title": "Run native",
+        "category": "Grappa"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "grappa.runFile",
+          "when": "editorLangId == grappa && isWorkspaceTrusted"
+        },
+        {
+          "command": "grappa.runNative",
+          "when": "editorLangId == grappa && isWorkspaceTrusted"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Grappa",
+      "properties": {
+        "grappa.path": {
+          "type": "string",
+          "default": "grappa",
+          "scope": "machine",
+          "description": "The grappa executable: a name on PATH or an absolute path. A workspace cannot set it."
+        },
+        "grappa.check": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Run `grappa check` when a Grappa file is opened or saved."
+        }
+      }
+    }
+  }
+}

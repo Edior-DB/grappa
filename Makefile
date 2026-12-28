@@ -53,3 +53,8 @@ test-quick: $(BUILD_DIR)/grappa
 	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa" $(QUICK)
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BUILD_DIR)/grappa" $(QUICK)
 	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BUILD_DIR)/grappa"
+
+# The editor folders under editors/, checked against the lexer. Not in `test`.
+.PHONY: test-editors
+test-editors: $(BUILD_DIR)/grappa
+	ZIG="$(ZIG)" python3 tests/editors.py "$(BUILD_DIR)/grappa"

@@ -1,0 +1,88 @@
+{
+  "name": "Grappa",
+  "scopeName": "source.grappa",
+  "patterns": [
+    {
+      "name": "comment.line.number-sign.grappa",
+      "match": "#.*$"
+    },
+    {
+      "name": "string.quoted.single.grappa",
+      "begin": "'",
+      "end": "'",
+      "applyEndPatternLast": 1,
+      "patterns": [
+        {
+          "name": "constant.character.escape.grappa",
+          "match": "''"
+        }
+      ]
+    },
+    {
+      "name": "string.quoted.double.grappa",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.grappa",
+          "match": "\\\\(?:u[0-9A-Fa-f]{4}|U\\{[0-9A-Fa-f]+\\}|.|$)"
+        }
+      ]
+    },
+    {
+      "name": "constant.numeric.grappa",
+      "match": "0[xX][0-9A-Fa-f]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    },
+    {
+      "name": "variable.other.member.path.grappa",
+      "match": "/[A-Za-z_$@\\x{80}-\\x{10FFFF}](?:[A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}])*\\??"
+    },
+    {
+      "name": "keyword.control.grappa",
+      "match": "(?:if|elsif|else|while|loop|return|break|continue)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "name": "keyword.other.grappa",
+      "match": "(?:load|export|extend|async|await)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "match": "(?<=[\"\\'])[ \\t]*(as)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)(?=[ \\t]+[A-Za-z_$@\\x{80}-\\x{10FFFF}])",
+      "captures": {
+        "1": {
+          "name": "keyword.other.grappa"
+        }
+      }
+    },
+    {
+      "name": "keyword.operator.word.grappa",
+      "match": "(?:and|or|not|catch)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "name": "constant.language.grappa",
+      "match": "(?:nil|true|false)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "name": "support.class.grappa",
+      "match": "(?:Class|Mixin)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "name": "support.function.grappa",
+      "match": "(?:say|print|raise)(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "name": "variable.language.grappa",
+      "match": "self(?![A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|\\?)"
+    },
+    {
+      "name": "variable.other.global.grappa",
+      "match": "[A-Z](?:[A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}])*\\??"
+    },
+    {
+      "match": "[A-Za-z_$@\\x{80}-\\x{10FFFF}](?:[A-Za-z0-9_$@\\x{80}-\\x{10FFFF}]|[.:][A-Za-z0-9_$@\\x{80}-\\x{10FFFF}])*\\??"
+    },
+    {
+      "name": "keyword.operator.grappa",
+      "match": "<=>|\\+\\+|--|\\*\\*|<<|>>|==|!=|<=|>=|&&|\\|\\||:=|\\+=|-=|\\*=|/=|%=|\\|>|[-=+*/%~!<>|^&?]"
+    }
+  ]
+}

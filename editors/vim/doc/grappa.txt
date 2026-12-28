@@ -1,0 +1,26 @@
+*grappa.txt*	Grappa support for Vim 8+ and Neovim
+
+							*grappa* *ft-grappa*
+Files named *.pn, and scripts whose first line is `#!... grappa`, get the
+filetype "grappa": colours that follow Grappa's lexer, `#` comments and
+indentation.
+
+							*grappa-make*
+`:make` runs `grappa check` on the current file and puts the problem in the
+quickfix list. Save first. See it with `:copen`, jump with `:cc`. Grappa
+reports one error at a time; warnings come together.
+
+							*g:grappa_command*
+The executable, `grappa` on PATH by default. Set it before opening a file: >
+	let g:grappa_command = '/path/to/grappa'
+<
+							*grappa-indent*
+A line is indented once inside the line that opened the innermost block `:`,
+`(` or `[`; a line starting with `.`, `)` or `]` lines up with that line. A
+line ending in an operator continues onto the next, indented once more.
+A dot with a space before it, inside a line, is taken for a command word
+(`cp a .`), not for the end of a block.
+
+No keys are mapped and nothing runs by itself.
+
+ vim:tw=78:ts=8:ft=help:norl:

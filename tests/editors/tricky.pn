@@ -1,0 +1,55 @@
+#!/usr/bin/env grappa
+# Lexer corner cases for editor colours: "not a string", 'nor this', /no path
+a = 8 / 2
+b = a/ 2
+c = a /2
+d = a/b
+e = a /= 2
+f = /usr/bin/true
+g = /if /nil /while.true /a:b /x? /über /$v /@w /_u
+h = (/left + /right) / 2
+if.x = x.if + x.nil + a.true:false + while:1 + or.2
+iff = ifx + nil? + if? + true_ + _nil + $if + @while + elsewhere + load_ + Classes
+q = x ?Counter
+r = obj empty? and obj nil? or not obj key? catch nil
+s = 'it''s' + '''' + '' + 'back\slash' + "say \"hi\"" + "\\" + "tab\t\q" + "\u0041\U{1F600}" + ""
+t = 'multi
+line # not a comment
+  ''quoted'' if nil'
+u = "multi
+\" still # in
+  true" # comment 'after' "it"
+v = 0x1F + 0XaB + 12 + 1.5 + 1e3 + 2.5E-2 + 7e+1 + 1.x + 5abc + 1if + 3nil + 1.e + 4e
+w = x1 + a.1 + v2.0b + n:3
+ü = héllo + ქართული + naïve? + x€y +日本.語 + é
+Gl = Obj.Field + A:b + X?
+k = a.b.c? d:e f..g
+if (a == 1): "one" say. elsif (a != 2): nil. else: false..
+while (i < 3): i = i + 1, continue.
+loop: break.
+load "cups/scan" as scan
+load 'x' as y
+as = 1
+x = "as" + as
+export A, b
+T extend relalg
+job = async work
+await job
+z = Class (p, q=Number, r:=1): /p = p.
+M = Mixin()
+print ("#" + '#') raise self Main ARGV
+i++, i--, a ** 2 << 1 >> 0 <=> 1 |> 2 && 1 || !true ~5 ^ 2 & 3 | 4 % 5
+x=#trailing
+load "a"as b
+é = if.é + é + a b é.if
+x = a.b'c' "d"#e
+a = 1	and	2
+x if? y ?if
+5.if 0x1Fif 1e5nil 1..if
+a::b :c d: e.:f
+"\U{41}" + '#' + "#"
+café = if́ + x if + .́ + ​nil
+#́ c
+"́q" + '́q'
+/́p + 1 + a.́
+"ends at eof"
