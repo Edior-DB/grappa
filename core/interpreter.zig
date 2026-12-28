@@ -112,9 +112,14 @@ pub const State = struct {
         const origin = ctx.source orelse "<load>";
         const alias = try std.mem.concat(temporary, u8, &.{ origin, "\x00", name });
         if (s.module_aliases.get(alias)) |path| {
-            // A home cup answers with its cup, as a compiled one does.
-            const known = if (s.home_cups.contains(path)) ctx.cups.get(path) else ctx.modules.get(path);
-            if (known) |result| return result;
+            // A compiled cup, or one of the home, is merged by every bare
+            // load; any other source keeps the kind of its first load.
+            if (s.home_cups.contains(path) or std.mem.endsWith(u8, path, ".cup")) {
+                if (ctx.cups.get(path)) |cup| {
+                    try rt.mergeCup(ctx, cup);
+                    return cup;
+                }
+            } else if (ctx.modules.get(path)) |result| return result;
         }
         if (try s.compiledCup(temporary, ctx, origin, name, alias)) |loaded| {
             // A bare load of a compiled cup keeps the classic merge-into-lobby

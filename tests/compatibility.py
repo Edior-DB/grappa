@@ -5173,10 +5173,8 @@ def test_home_cups(root):
     once_out = "tick loaded\n(1, 2, 3, 4)\n"
     once([])
 
-    # From source: a bare load is that of a cup too.
-    # A bare load after `as` in one file merges nothing in the interpreter,
-    # from source as with a compiled cup.
-    bare, aliased = "(8, nil, 7)\n", "(8, 7, nil)\n(nil, nil)\n"
+    # From source: a bare load is that of a cup too, also after `as`.
+    bare, aliased = "(8, nil, 7)\n", "(8, 7, nil)\n(2, nil)\n"
     says((app / "bare.pn",), bare)
     says((app / "as.pn",), aliased)
     says((app / "use-user.pn",), "4\n")
@@ -5260,6 +5258,28 @@ def test_home_cups(root):
     # A file found upward of the program wins over the home.
     put(root / "project", {"words.pn": 'Mean = (x): x.\nHidden = 1\n', "main.pn": 'load "words"\n(Mean(4), Hidden) say\n'})
     says((root / "project/main.pn",), "(4, 1)\n")
+
+    # A project's compiled cup is merged by every bare load too, after `as`
+    # or another bare one, in this file or another. A project's own source
+    # keeps the kind of its first load.
+    own = root / "own"
+    put(own, {"kept.pn": 'export K\nK = (): 1.\n', "plain.pn": 'export P\nP = (): 2.\n',
+              "over.pn": 'export K, P\nK = (): 5.\nP = (): 6.\n',
+              "lib-as.pn": 'load "kept" as k\nload "plain" as p\n',
+              "same.pn": 'load "kept" as k\nload "plain" as p\nload "kept"\nload "plain"\n(K(), P()) say\n',
+              "across.pn": 'load "lib-as"\nload "kept"\nload "plain"\n(K(), P()) say\n',
+              "again.pn": 'load "kept"\nload "plain"\nload "over"\nload "kept"\nload "plain"\n(K(), P()) say\n'})
+    compile_("build-cup", own / "kept.pn", "-o", own / "kept.cup")
+    (own / "kept.pn").unlink()
+    merged = {"same.pn": "(1, nil)\n", "across.pn": "(1, nil)\n", "again.pn": "(1, 6)\n"}
+    for name, expected in merged.items():
+        says((own / name,), expected)
+        assert compile_("run-native", own / name).stdout == expected, name
+    together([functools.partial(compile_, "build", own / name, "-o", own / Path(name).stem) for name in merged])
+    for name, expected in merged.items():
+        result = execute([own / Path(name).stem], text=True)
+        assert (result.returncode, result.stdout, result.stderr) == (0, expected, ""), (name, result)
+    assert compile_("run-native", app / "as.pn").stdout == aliased
 
     # Every other mode. A standalone program holds what it loads from the home.
     both = "(8, nil, 2, 6)\n"
