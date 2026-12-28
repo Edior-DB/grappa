@@ -1575,3 +1575,11 @@ test "async syntax: a bare name after `async` and `await` is the argument" {
         try testing.expectEqual(Local{ .depth = 0, .index = 0 }, defined.locals.get(target).?);
     }
 }
+
+test "an escaped line break in a string counts as a line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diagnostic: front.Diagnostic = .{};
+    try testing.expectError(error.Syntax, bindText(arena.allocator(), "x = \"a\\\nb\"\n(1 +)", .program, &diagnostic));
+    try testing.expectEqual(front.Location{ .line = 3, .column = 6 }, diagnostic.loc);
+}

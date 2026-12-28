@@ -232,6 +232,10 @@ pub fn tokenize(a: Allocator, src: []const u8, diagnostic: *Diagnostic) Error![]
                 if (i == src.len) break;
                 const escaped = src[i];
                 i += 1;
+                if (escaped == '\n') {
+                    line += 1;
+                    line_start = i;
+                }
                 if (escaped == 'u' or escaped == 'U') {
                     var first = i;
                     var last = i;
