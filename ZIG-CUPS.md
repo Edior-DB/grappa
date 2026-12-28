@@ -2,8 +2,7 @@
 
 A **cup** is a module Grappa loads by name. One is written in Grappa
 (`examples/cups/stats.pn`); this page is about the other kind, a cup
-written in Zig and made available to a Grappa program. The normative
-contract is `plans/extension-api.md`; this page is the guide.
+written in Zig and made available to a Grappa program.
 
 `examples/extensions/counter.zig` is the worked example, and
 `test_compiled_cups` / `test_static_extensions` pin both routes in the
@@ -42,8 +41,7 @@ cup 'foo.cup' was built for a different Grappa ABI (expected 9f3ac217, got 41bd0
 ```
 
 The rule that follows: a `.cup` is rebuilt whenever the host is rebuilt,
-with the same Zig version. Cross-toolchain cups are not supported (the
-ABI v2 sketch in `plans/extension-api.md` §8 is trigger-gated).
+with the same Zig version. Cross-toolchain cups are not supported.
 
 ## The callback ABI
 
@@ -98,8 +96,8 @@ wants to publish needs none.
 
 ## The blessed surface
 
-From `plans/extension-api.md` §5 — everything else in the runtime is
-private and may change behind the ABI token.
+Everything in the runtime outside this list is private and may change
+behind the ABI token.
 
 - **values**: `Context`, `Value`, `Env`, `Frame.prepare`, `Roots`,
   `Parameter`, `Argument`, `Failure`

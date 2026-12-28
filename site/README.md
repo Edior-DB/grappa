@@ -82,8 +82,7 @@ it.
 ## What it does not do yet
 
 The chapter bodies are not rendered to HTML: `probe.html` is a single
-page. The renderer, the sidebar, and the Publii theme are the next steps in
-`plans/site.md`.
+page. The renderer, the sidebar, and the Publii theme are the next steps.
 
 ## Limits worth knowing
 

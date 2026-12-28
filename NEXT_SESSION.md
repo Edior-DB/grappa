@@ -9,6 +9,36 @@ What is left are the standing library tracks. The session histories now
 live in `reports/session-log.md`; this memo keeps state, protocol, and
 idioms.
 
+## Done: 28 Dec 2026
+
+The full gate owed by the 27 Dec units (async cup, bare-load merge,
+parallel runner) ran to the end on `f812296` with `JOBS=12`: green, 26
+minutes. The "tests to be continued" note below is settled; the rest of
+that section is a record.
+
+Landed on top of it:
+
+- **Process cleanup.** A swept controlled `Process` cancels, reaps and
+  frees its child; a pool owns only its slots; `Pool.drain` roots its
+  results; the async cup roots what it awaits. Children still running
+  when a script ends are stopped. Fixture `test_process_sweep`.
+- **User mixins.** `Mixin(requires=("a", "b"))`, `extend` through
+  `src/mixin.zig`, a class's own methods before `relalg` on instances
+  (`plans/mixins.md`, `plans/message-resolution.md` step 1). Fixture
+  `test_mixins`.
+- **`Main` and `export`.** `Main` is a bind-time constant, true only in
+  the file run directly; a program accepts a top-level `export` and then
+  pre-binds like a cup. Fixture `test_main`.
+- **`grappa check` warning** for `a at k` with a local `k`. Fixture
+  `test_check_warnings`.
+- `plans/`, `probes/`, `research/` and `reports/` are local notes now:
+  ignored and untracked, so public documents must not link to them.
+
+Open: user mixins on built-in kinds or single instances, an `each`
+pipeline sink, a byte-aware GC threshold and a bound on the `eval` cache.
+U3 (the async docs), the `gh-pages` regeneration and the static site are
+unchanged.
+
 ## In flight: 27 Dec 2026
 
 The cup's full gate was **cancelled by the maintainer** at 15:18, 25

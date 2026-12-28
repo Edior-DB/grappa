@@ -12,12 +12,7 @@ optional native compiler turns the same script into a standalone
 executable. The language surface is identical in both modes unless a
 chapter says otherwise.
 
-Companion documents: [README](README.md) for build and usage in brief,
-[plans/binding.md](plans/binding.md) for the complete binding
-specification, [plans/message-resolution.md](plans/message-resolution.md)
-for message lookup, [plans/shell-objects.md](plans/shell-objects.md) for
-the filesystem and process objects, [plans/errors.md](plans/errors.md)
-for failure design.
+Companion document: [README](README.md) for build and usage in brief.
 
 ## Contents
 
@@ -191,9 +186,9 @@ prints `(1, 2, nil)`.
 A lowercase name assigned later in the same file does *not* resolve
 lexically from a closure defined earlier — it becomes a dynamic send.
 A name assigned before the closure that references it (including the
-closure's own name, for recursion) works everywhere. The full rules,
-including how loaded modules and cups change them, are the normative
-[plans/binding.md](plans/binding.md).
+closure's own name, for recursion) works everywhere. A cup is bound
+differently, so its functions can call helpers defined later; see
+[§17](#17-cups-modules-and-extensions).
 
 ## 4. Blocks and functions
 
@@ -590,7 +585,7 @@ c = (raise 9 catch (err): raise(err /value) .) catch (err): err /value .
 is `((boom, Raise), 42, 9)`. A closure handler can re-`raise` from
 inside. Two failures are never catchable: TUI cancellation
 (`Cancelled`) and out-of-memory, so closing a session still unwinds
-everything. See [plans/errors.md](plans/errors.md).
+everything.
 
 ## 12. Files and paths
 
@@ -774,8 +769,7 @@ result = job wait
 ```
 
 `wait` still drains and reaps; `/stdin` answers `command stdin is
-write-only`. The full contract is
-[plans/shell-objects.md](plans/shell-objects.md) §9.
+write-only`.
 
 ## 15. Running commands
 
@@ -884,9 +878,6 @@ one invocation, pass `input` with a `stdin` encoder: `"lines"` writes
 each string with a trailing LF; `"jsonLines"` serializes each value,
 including named tables and record fields.
 
-The full plan, including the versioned-adapter model, is
-[plans/cli.md](plans/cli.md).
-
 ## 16. Git status records
 
 `gitStatus` converts a named table into a `git status --porcelain=v1 -z`
@@ -950,8 +941,7 @@ zig build-lib counter.zig -dynamic -lc -lncursesw -ltinfo -O ReleaseSafe -femit-
 For trusted bundled extensions there is a static route: `grappa build
 driver.pn --ext counter.zig -o driver` links the extension into the
 generated executable instead of loading a `.cup`. Both routes are in
-[ZIG-CUPS.md](ZIG-CUPS.md), the authoring guide, and the normative
-contract in [plans/extension-api.md](plans/extension-api.md).
+[ZIG-CUPS.md](ZIG-CUPS.md), the authoring guide.
 
 A cup file may also be run directly, or checked on its own: a top-level
 `export` there publishes nothing, but the file is pre-bound as a cup is, so
@@ -990,8 +980,7 @@ TUI cancellation is never catchable — closing always unwinds pipelines,
 files, and children.
 
 Headless execution is one thread, a TUI session exactly two; the data
-thread closes owned sources and reaps children on exit. The plan is
-[plans/tui.md](plans/tui.md).
+thread closes owned sources and reaps children on exit.
 
 **Named keys.** Function and navigation keys arrive by name instead of
 being ignored: `up`, `down`, `left`, `right`, `home`, `end`, `pageup`,
@@ -1038,7 +1027,7 @@ is busy — and post `(select=index)` events; Enter posts
 `(activate=index)`. Both reach the same `TUI on` handler as named
 tables. Because a session shows one view, a table handler records the
 event and re-publishes the table; a `TUI show` would replace it and end
-the table. [plans/tui-views.md](plans/tui-views.md) has the full contract.
+the table.
 
 ## 19. Pitfalls
 
@@ -1167,6 +1156,5 @@ controlled`, `invalid JSON in jsonLines at line N`, `line exceeds the
 byte stream buffer limit`, and the language's own diagnostics like
 `division by zero`.
 
-That's the language. The repository's `plans/` directory holds the
-normative specifications behind every chapter, and
-`tests/compatibility.py` holds this book's executable form.
+That's the language. `tests/compatibility.py` holds this book's
+executable form.

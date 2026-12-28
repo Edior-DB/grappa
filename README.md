@@ -4,6 +4,8 @@ Grappa is a Zig interpreter for classic Potion. It parses source, resolves lexic
 
 New to the language? [The Grappa Book](BOOK.md) is a hands-on, example-driven guide — every example in it runs. This README stays the build/usage and feature reference.
 
+Potion was designed by [a superhuman](https://en.wikipedia.org/wiki/Why_the_lucky_stiff), redesigned by humans, and implemented by AI: Opus, Sonnet, Haiku, Astra, Sol, GLM, and a few flash models.
+
 ## Design and implementation
 
 The design is human: the language, its semantics and what is built next are the maintainers', who decide and review. The implementation is done by AI assistants working to that design, one specified unit at a time, with every landing gated by the full test suite.
@@ -37,11 +39,11 @@ time or drive a terminal always run alone, after the others. Use
 
 `run-native` compiles a temporary native executable and launches it. `build` saves a native executable, and `emit` prints the generated Zig. Set `GRAPPA_ZIG` to use a different compiler path for `run-native` and `build`.
 
-Both modes share classes, metaclasses, messages, object paths, closures, collections, file I/O, object pipelines, and the garbage collector. In the interpreter, `eval` accepts computed strings and `load` accepts computed `.pn` paths. Native compilation embeds literal source imports and literal string `eval`. Open compatibility work is continuations (parked; see `NEXT_SESSION.md`); two library differences are frozen by decision — collections compare by identity and a table keeps its keys in insertion order (`plans/compat-remediation.md`).
+Both modes share classes, metaclasses, messages, object paths, closures, collections, file I/O, object pipelines, and the garbage collector. In the interpreter, `eval` accepts computed strings and `load` accepts computed `.pn` paths. Native compilation embeds literal source imports and literal string `eval`. Open compatibility work is continuations (parked; see `NEXT_SESSION.md`); two library differences are frozen by decision — collections compare by identity and a table keeps its keys in insertion order.
 
 Set `ORIGINAL_POTION` to the absolute path of the original executable when running the tests to compare shared fixtures.
 
-Use `|>` for integer bitwise OR. For example, `5 |> 2` returns `7`. Infix `|` connects pipeline stages. Update legacy infix bitwise `|` expressions to use `|>`. [Operator syntax](plans/object-pipelines.md#source-and-syntax)
+Use `|>` for integer bitwise OR. For example, `5 |> 2` returns `7`. Infix `|` connects pipeline stages. Update legacy infix bitwise `|` expressions to use `|>`.
 
 ## Relational algebra
 
@@ -70,7 +72,7 @@ Relation results carry `relalg` so they can be used in another operation. On an 
 
 ## Mixins
 
-`Mixin(requires=("area", "label"))` makes a mixin. Define methods on it as on a class, and apply it with `Square extend Describable`. `extend` first checks that the class answers every required message and otherwise fails, naming the missing ones and changing nothing. The check looks at names only, not arities, and happens when `extend` runs. Methods resolve from the class's own members, then its mixins latest first, then its parent. A class's own method also wins over a `relalg` operation on its instances. See [the Book](BOOK.md#8-classes) and [plans/mixins.md](plans/mixins.md).
+`Mixin(requires=("area", "label"))` makes a mixin. Define methods on it as on a class, and apply it with `Square extend Describable`. `extend` first checks that the class answers every required message and otherwise fails, naming the missing ones and changing nothing. The check looks at names only, not arities, and happens when `extend` runs. Methods resolve from the class's own members, then its mixins latest first, then its parent. A class's own method also wins over a `relalg` operation on its instances. See [the Book](BOOK.md#8-classes).
 
 ## Object pipelines
 
@@ -117,8 +119,6 @@ file = File("log.txt", "r")
 first_two = file lines | take(2) | collect
 rows = File("events.jsonl", "r") jsonLines | collect
 ```
-
-[Shell objects specification](plans/shell-objects.md) defines these objects, their exact failure strings, and the §9 borrow contract.
 
 ## Script arguments
 
@@ -172,7 +172,7 @@ A `.cup` need not come from Grappa source. [ZIG-CUPS.md](ZIG-CUPS.md) is the gui
 zig build-lib counter.zig -dynamic -lc -lncursesw -ltinfo -O ReleaseSafe -femit-bin=counter.cup
 ```
 
-`examples/extensions/driver.pn` loads `counter.cup` (`load "counter" as c`), instantiates `Counter`, increments it twice, and survives a GC churn loop; `grappa run` and `grappa run-native` both print `true`, `10`, `11`, `11`, `12`, `12`. See [plans/extension-api.md](plans/extension-api.md) for the full authoring contract.
+`examples/extensions/driver.pn` loads `counter.cup` (`load "counter" as c`), instantiates `Counter`, increments it twice, and survives a GC churn loop; `grappa run` and `grappa run-native` both print `true`, `10`, `11`, `11`, `12`, `12`.
 
 The loader checks the ABI token before running any cup code; a mismatch fails with a diagnostic naming both tokens and the remedy, for example:
 
@@ -189,7 +189,7 @@ grappa build driver.pn --ext counter.zig -o driver
 ./driver
 ```
 
-prints the same `true`, `10`, `11`, `11`, `12`, `12` sequence. `--ext` is repeatable, accepts `name=PATH` (the default registry name is the file stem), and is valid for `build`, `run-native`, and `emit`; for example `grappa run-native driver.pn --ext counter.zig` and `grappa emit driver.pn --ext counter.zig`. The extension is copied beside the generated program as `ext_0.zig` and called through `rt.entryStatic`; a literal `load "counter"` resolves through `rt.loadStaticCup`, and the static registry wins over sibling `.cup` and `.pn` files. There is a single runtime copy, so no ABI token or C-ABI error shim is involved. Registration failures surface at the `load` site and a built executable exits nonzero with the message; a missing `--ext` file fails like a missing script (`grappa: PATH: FileNotFound`). `tests/compatibility.py::test_static_extensions` pins the built and `run-native` outputs, precedence over a decoy `.pn`, `name=PATH`, failure diagnostics, and `emit` output. See [plans/extension-api.md](plans/extension-api.md) §7 for the static contract.
+prints the same `true`, `10`, `11`, `11`, `12`, `12` sequence. `--ext` is repeatable, accepts `name=PATH` (the default registry name is the file stem), and is valid for `build`, `run-native`, and `emit`; for example `grappa run-native driver.pn --ext counter.zig` and `grappa emit driver.pn --ext counter.zig`. The extension is copied beside the generated program as `ext_0.zig` and called through `rt.entryStatic`; a literal `load "counter"` resolves through `rt.loadStaticCup`, and the static registry wins over sibling `.cup` and `.pn` files. There is a single runtime copy, so no ABI token or C-ABI error shim is involved. Registration failures surface at the `load` site and a built executable exits nonzero with the message; a missing `--ext` file fails like a missing script (`grappa: PATH: FileNotFound`). `tests/compatibility.py::test_static_extensions` pins the built and `run-native` outputs, precedence over a decoy `.pn`, `name=PATH`, failure diagnostics, and `emit` output.
 
 ## Error handling
 
@@ -209,7 +209,7 @@ The right side is an ordinary expression. A closure receives the error record as
 retry = (n): raise(n) catch (err): err /value + 1..
 ```
 
-The record exposes `/kind` (`"Runtime"`, `"Io"`, or `"Raise"`), `/message`, `/path`, `/line`, `/column`, `/value`, and `/cause` (`nil` today). TUI cancellation and out-of-memory failures are never caught: `Cancelled` and `OutOfMemory` pass through `catch`, so `q` still closes the session and reaps child processes. Both the interpreter and `run-native` produce the same records. See [plans/errors.md](plans/errors.md) for the full design.
+The record exposes `/kind` (`"Runtime"`, `"Io"`, or `"Raise"`), `/message`, `/path`, `/line`, `/column`, `/value`, and `/cause` (`nil` today). TUI cancellation and out-of-memory failures are never caught: `Cancelled` and `OutOfMemory` pass through `catch`, so `q` still closes the session and reaps child processes. Both the interpreter and `run-native` produce the same records.
 
 ## External commands
 
@@ -243,7 +243,7 @@ Set `stdin`, `stdout`, or `stderr` to a `File`, `"inherit"`, or `"discard"`. For
 
 Command sends wait for the child and return a `CommandResult` with `/pid`, `/exitCode`, `/signal`, `/stdout`, and `/stderr`. A normal nonzero exit sets `/exitCode`. Termination by a signal sets `/signal` to its Linux number. Uncaptured streams are `nil`. Failed launches and capture overflow produce runtime errors.
 
-For per-command settings, `shell run(Command(program, argv, options))` takes a command descriptor. Pass a tuple of strings as `argv`. `command argv` returns a copy of the stored tuple. [CLI plan](plans/cli.md)
+For per-command settings, `shell run(Command(program, argv, options))` takes a command descriptor. Pass a tuple of strings as `argv`. `command argv` returns a copy of the stored tuple.
 
 ### Receiver Bash context
 
@@ -343,7 +343,7 @@ TUI on (key):
 
 The main thread owns the terminal and redraws the latest view. One managed data thread owns the script, objects, and key callbacks. The library copies view text across the thread boundary. Press `q` or Ctrl-C to close the session, or call `TUI close` from the script. `TUI width` and `TUI height` report the terminal dimensions. Headless execution uses one thread.
 
-The terminal backend is wide-character `ncursesw`, linked through `pkg-config` for the interpreter and directly for compiled scripts; building requires an ncursesw installation. View text renders as wide characters, each key event is a whole UTF-8 string, and terminal resizes take effect during a session, including while a command is blocked. The terminal is restored after quitting, an interrupt, an error, and when the controlling pty disappears. The session enters through `newterm`, so a `TERM` with no terminfo entry fails cleanly. [TUI backend plan](plans/tui.md)
+The terminal backend is wide-character `ncursesw`, linked through `pkg-config` for the interpreter and directly for compiled scripts; building requires an ncursesw installation. View text renders as wide characters, each key event is a whole UTF-8 string, and terminal resizes take effect during a session, including while a command is blocked. The terminal is restored after quitting, an interrupt, an error, and when the controlling pty disappears. The session enters through `newterm`, so a `TERM` with no terminfo entry fails cleanly.
 
 Special keys arrive by name: `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, and `f1` onward, while Enter, Tab, and Escape stay their control-byte strings and backspace is `\b`. `TUI view` publishes a styled frame: a tuple of lines, where a line is a string or a tuple of spans and a span is a string or a `(text=…, style=…)` table. A style is space-separated tokens — `bold`, `dim`, `underline`, `reverse`, `standout`, a color name, and `on <color>` for the background — resolved to terminal colors and attributes, falling back to plain text on a colorless terminal.
 
@@ -361,21 +361,3 @@ TUI on (event):
   .
 .
 ```
-
-[TUI library views specification](plans/tui-views.md) defines the key names, the style grammar, the table events, and their exact failure strings.
-
-## Design notes
-
-- [The Grappa Book](BOOK.md) is the example-driven language guide; every
-      code sample in it is verified against the interpreter.
-- [Compiler and runtime plan](plans/compiler-and-pipelines.md) covers source compatibility and optional native compilation.
-- [Shell objects specification](plans/shell-objects.md) covers `Path`, handle-relative `Directory` access, `Process`, and the byte-stream contract.
-- [CLI mixin plan](plans/cli.md) covers OS-specific command execution and adapters for arguments and output.
-- [Object pipeline plan](plans/object-pipelines.md) covers pipeline syntax, object identity, and resource cleanup.
-- [Built-in TUI plan](plans/tui.md) covers thread ownership, messages, cancellation, and terminal restoration.
-- [TUI library views specification](plans/tui-views.md) covers named key events, styled views, selectable tables, and the `newterm` startup.
-- [Feasibility report](reports/feasibility.md) records the native execution and TUI probes that informed the implementation.
-- [Frontend compatibility research](research/potion-frontend.md) and [pipeline semantics research](research/pipeline-semantics.md) supply reference material from earlier studies.
-- [Native execution probe](probes/README.md) checks compiled closures and the TUI thread topology on Linux.
-
-The separate [Saga backend plan for Potion in D](../potion.d/plans/saga-pattern-backend.md) covers checked record and mixin composition.
