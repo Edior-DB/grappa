@@ -1619,6 +1619,74 @@ def test_main(root):
             assert result.returncode != 0 and message in result.stderr, (source, result.stderr)
 
 
+def test_check_warnings(root):
+    """`grappa check` warns when a local follows a message as another message:
+    `a at k` for `a at(k)`. Nothing else reports it, and doubtful cases stay
+    quiet."""
+    helper = root / "warn_helper.pn"
+    helper.write_text(
+        "export Pick\n"
+        "Pick = (items, i):\n"
+        "  items at i\n"
+        ".\n"
+    )
+    source = root / "warn_main.pn"
+    source.write_text(
+        'load "warn_helper" as h\n'
+        'table = (x="one")\n'
+        'key = "x"\n'
+        "table at key say\n"
+        "if table at key: nil.\n"
+        "read = (spot): table at spot.\n"
+        "read(key) say\n"
+    )
+    text = "{}:{}:{}: warning: '{}' is a local variable; did you mean at({})?\n"
+    expected = "".join(
+        text.format(path, line, column, name, name)
+        for path, line, column, name in (
+            (helper, 3, 12, "i"),
+            (source, 4, 10, "key"),
+            (source, 5, 13, "key"),
+            (source, 6, 25, "spot"),
+        )
+    )
+    result = invoke("check", source)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", expected), result.stderr
+    for mode in ("run", "run-native", "emit"):
+        result = invoke(mode, source)
+        assert result.returncode == 0 and result.stderr == "", (mode, result.stderr)
+    built = invoke("build", source, "-o", root / "warn_bin")
+    assert (built.returncode, built.stderr) == (0, ""), built.stderr
+
+    result = invoke("check", "-e", 'a = (x=1), k = "x", a at k')
+    assert result.returncode == 0
+    assert result.stderr == text.format("<command line>", 1, 26, "k", "k"), result.stderr
+
+    # An error still wins over warnings.
+    result = invoke("check", "-e", 'a = (x=1), k = "x", a at k, missing ++')
+    assert result.returncode != 0 and "warning" not in result.stderr, result.stderr
+
+    quiet = 'a = (x=1), k = "x"\n'
+    for body in (
+        "a at /k",  # the path form
+        "a at(k)",
+        "a at other",  # not a local
+        "a k",  # nothing precedes it to take an argument
+        "a at(1) k",  # the preceding message has its argument
+        "length = 1\na first length",  # a builtin name
+        "Box = Class: nil.\nBox k = (): 1.\na first k",  # also a method
+        "Box = Class: /k = 1.\na first k",  # also a field
+        "shell at k",  # words for a program
+        "shell echo remote k",
+        "tools = CLI()\ntools push k",
+        "git = shell extend(Mixin((\"x\",)))\ngit push k",
+        "a remote k",  # `remote` takes no argument here, so these may be words
+        "if a wait k: nil.",  # nor does `wait`, in a plain chain
+    ):
+        result = invoke("check", "-e", quiet + body)
+        assert (result.returncode, result.stderr) == (0, ""), (body, result.stderr)
+
+
 def test_cups(root):
     """Source cups (plans/cups.md, plans/binding.md §7-8): load-as binding, the
     exports view (explicit list, default-all, live lowercase slots), privacy
@@ -3102,6 +3170,7 @@ FIXTURES = (
     test_load_globals,
     test_message_resolution,
     test_main,
+    test_check_warnings,
     test_cups,
     test_compiled_cups,
     test_static_extensions,

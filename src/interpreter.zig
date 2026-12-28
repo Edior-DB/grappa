@@ -15,6 +15,8 @@ pub const State = struct {
     a: std.mem.Allocator,
     loader: front.Loader,
     check_literals: bool = false,
+    /// What check mode has to say about a source that binds.
+    warnings: []const binder.Warning = &.{},
     eval_depth: usize = 0,
     expression_depth: usize = 0,
     active_modules: [32][]const u8 = undefined,
@@ -27,9 +29,10 @@ pub const State = struct {
     }
 
     fn prepareKind(s: *State, path: []const u8, tree: *Node, kind: binder.UnitKind, diagnostic: *front.Diagnostic) front.Error!rt.Code {
-        var checker: binder.LiteralChecker = .{ .loader = s.loader };
+        var checker: binder.LiteralChecker = .{ .loader = s.loader, .builtin = rt.isBuiltinName };
         const unit = try s.a.create(Unit);
         unit.* = .{ .state = s, .bound = try binder.bind(s.a, path, tree, kind, diagnostic, if (s.check_literals) &checker else null) };
+        if (s.check_literals) s.warnings = try checker.warnings(s.a);
         var it = unit.bound.functions.iterator();
         while (it.next()) |entry| {
             const function = try s.a.create(Function);

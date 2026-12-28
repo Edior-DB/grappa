@@ -33,7 +33,7 @@ by default; `JOBS=1` runs them one at a time). The fixtures that measure
 time or drive a terminal always run alone, after the others. Use
 `test-quick` for the inner loop and `test` before a commit.
 
-`grappa script.pn`, `run`, and `-e` interpret by default. `check` validates syntax and lexical bindings. `-I` prints the returned value.
+`grappa script.pn`, `run`, and `-e` interpret by default. `check` validates syntax and lexical bindings. It also warns, with exit status 0, when a local follows a message as if it were its argument: with a local `key`, `table at key` sends `key` to the result of `at`, so write `table at(key)`. The warning is left out where the words may be a program's arguments or the name is also a field, method or builtin. `-I` prints the returned value.
 
 `run-native` compiles a temporary native executable and launches it. `build` saves a native executable, and `emit` prints the generated Zig. Set `GRAPPA_ZIG` to use a different compiler path for `run-native` and `build`.
 

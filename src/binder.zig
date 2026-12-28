@@ -86,15 +86,72 @@ pub const BoundUnit = struct {
 /// its first literal load (plans/binding.md §8) and the names it exports.
 pub const CheckedModule = struct { kind: UnitKind, exports: []const []const u8 };
 
+/// `recv message name` with a local `name`, where `message(name)` was most
+/// likely meant. Only `grappa check` reports these.
+pub const Warning = struct {
+    path: []const u8,
+    loc: front.Location,
+    name: []const u8,
+    message: []const u8,
+    /// The receiver of the command words this was read from, if any.
+    command: ?*const Node,
+};
+
 /// State for validating literal `eval`/`load` sub-units in check mode. It
 /// carries the loader used to resolve `load` arguments plus the recursion
 /// guards (eval depth, active module stack, already-checked modules).
 pub const LiteralChecker = struct {
     loader: front.Loader,
+    /// Whether a name is a runtime builtin, which is never reported.
+    builtin: *const fn ([]const u8) bool = noBuiltin,
     eval_depth: usize = 0,
     active_modules: [32][]const u8 = undefined,
     module_depth: usize = 0,
     checked_modules: std.StringHashMapUnmanaged(CheckedModule) = .empty,
+    // Candidate warnings, and what every checked unit says about names, so
+    // that `warnings` can drop the doubtful ones once all units are bound.
+    candidates: std.ArrayList(Warning) = .empty,
+    /// Names defined as fields or methods.
+    members: std.StringHashMapUnmanaged(void) = .empty,
+    /// Methods defined with parameters.
+    methods: std.StringHashMapUnmanaged(void) = .empty,
+    /// Names assigned from `shell`, `CLI` or another of these.
+    clis: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// The warnings to report, in the order the source was bound: only after a
+    /// message known to take an argument. Words after a CLI receiver are
+    /// program arguments, and the binder cannot know which receivers are CLIs,
+    /// so command words also need a receiver that does not come from `shell`
+    /// or `CLI`.
+    pub fn warnings(checker: *const LiteralChecker, a: Allocator) Allocator.Error![]const Warning {
+        var kept: std.ArrayList(Warning) = .empty;
+        for (checker.candidates.items) |item| {
+            if (checker.members.contains(item.name)) continue;
+            if (!argument_builtins.has(item.message) and !checker.methods.contains(item.message)) continue;
+            if (item.command) |receiver| if (checker.isCli(receiver)) continue;
+            try kept.append(a, item);
+        }
+        return kept.toOwnedSlice(a);
+    }
+
+    /// Whether any step of a receiver chain is `shell`, `CLI` or a name
+    /// assigned from one of them.
+    fn isCli(checker: *const LiteralChecker, node: *const Node) bool {
+        var cursor = node;
+        while (true) switch (cursor.data) {
+            .name => |msg| {
+                if (std.mem.eql(u8, msg.name, "shell") or std.mem.eql(u8, msg.name, "CLI") or checker.clis.contains(msg.name)) return true;
+                cursor = msg.receiver orelse return false;
+            },
+            .invoke => |item| cursor = item.callee,
+            .command_send => |item| cursor = item.receiver,
+            else => return false,
+        };
+    }
+
+    fn noBuiltin(_: []const u8) bool {
+        return false;
+    }
 
     pub fn isLoading(checker: *const LiteralChecker, path: []const u8) bool {
         for (checker.active_modules[0..checker.module_depth]) |active| {
@@ -103,6 +160,14 @@ pub const LiteralChecker = struct {
         return false;
     }
 };
+
+const argument_builtins = std.StaticStringMap(void).initComptime(.{
+    .{"at"},     .{"put"},    .{"push"},   .{"append"},  .{"remove"}, .{"delete"},
+    .{"slice"},  .{"join"},   .{"each"},   .{"map"},     .{"filter"}, .{"is"},
+    .{"kind?"},  .{"isa?"},   .{"def"},    .{"on"},      .{"step"},   .{"to"},
+    .{"extend"}, .{"write"},  .{"encode"}, .{"decode"},  .{"pipe"},   .{"raise"},
+    .{"open"},   .{"resolve"},
+});
 
 /// Bind one compilation unit: walk the AST, record every binding decision
 /// into the returned `BoundUnit`, and report binding diagnostics through
@@ -188,6 +253,10 @@ const Binder = struct {
     loops: usize = 0,
     /// Set by `prebind` when the scope holds an `export` statement.
     exporting: bool = false,
+    /// While visiting the message reading of command words: the receiver of
+    /// the outermost words, and the node that `.command_receiver` stands for.
+    command: ?*const Node = null,
+    slot: ?*const Node = null,
     depth: usize = 0,
 
     fn fail(b: *Binder, node: *Node, message: []const u8) front.Error {
@@ -231,11 +300,22 @@ const Binder = struct {
                 if (local) |binding| try b.unit.locals.put(b.a, node, binding);
                 if (msg.args) |args| try b.arguments(args);
                 if (syntax.bareName(node)) |name| if (isMain(name)) try b.unit.main_reads.append(b.a, node);
+                if (b.checker) |checker| try b.noteMessage(checker, node, msg);
                 if (local == null) if (b.checker) |checker| try b.checkLiteral(checker, node, msg);
             },
             .command_send => |item| {
                 try b.visit(item.receiver);
-                if (item.ordinary) |ordinary| try b.visit(ordinary);
+                if (item.ordinary) |ordinary| {
+                    const command = b.command;
+                    const slot = b.slot;
+                    b.command = command orelse item.receiver;
+                    b.slot = item.receiver;
+                    defer {
+                        b.command = command;
+                        b.slot = slot;
+                    }
+                    try b.visit(ordinary);
+                }
             },
             .command_receiver => {},
             .index => |item| {
@@ -267,6 +347,7 @@ const Binder = struct {
             .assign => |item| {
                 try b.target(item.target, true);
                 try b.visit(item.value);
+                if (b.checker) |checker| try b.noteAssignment(checker, item.target, item.value);
             },
             .increment => |item| try b.target(item.target, false),
             .function => try b.closure(node, false),
@@ -323,6 +404,31 @@ const Binder = struct {
         const exports = try merged.toOwnedSlice(a);
         if (unit.exports) |previous| a.free(previous);
         unit.exports = exports;
+    }
+
+    /// Record `a message name` with a local `name` as a candidate warning,
+    /// and `def("name", …)` as a member definition.
+    fn noteMessage(b: *Binder, checker: *LiteralChecker, node: *Node, msg: Node.Message) Allocator.Error!void {
+        if (std.mem.eql(u8, msg.name, "def")) if (msg.args) |args| {
+            if (args.len != 0 and args[0].data == .string) try checker.members.put(b.a, args[0].data.string, {});
+        };
+        var receiver: *const Node = msg.receiver orelse return;
+        if (receiver.data == .command_receiver) receiver = b.slot orelse return;
+        if (msg.args != null or msg.path or msg.query or receiver.data != .name) return;
+        const previous = receiver.data.name;
+        if (previous.receiver == null or previous.args != null or previous.path or previous.query) return;
+        if (b.resolve(msg.name) == null or checker.builtin(msg.name)) return;
+        try checker.candidates.append(b.a, .{ .path = b.path, .loc = node.loc, .name = msg.name, .message = previous.name, .command = b.command });
+    }
+
+    /// Record the member a target defines, or that the name now holds a CLI.
+    fn noteAssignment(b: *Binder, checker: *LiteralChecker, dest: *const Node, value: *const Node) Allocator.Error!void {
+        if (dest.data != .name) return;
+        const msg = dest.data.name;
+        if (checker.isCli(value)) try checker.clis.put(b.a, msg.name, {});
+        if (msg.receiver == null and !msg.path) return;
+        try checker.members.put(b.a, msg.name, {});
+        if (value.data == .function and value.data.function.params.len != 0) try checker.methods.put(b.a, msg.name, {});
     }
 
     fn arguments(b: *Binder, nodes: []*Node) front.Error!void {
@@ -1087,6 +1193,39 @@ test "Main: a constant of the unit kind unless the unit assigns it" {
         const unit = try bindText(a, source, .program, &diagnostic);
         try testing.expect(unit.root.body.data.sequence[0].data == .name);
     }
+}
+
+test "warnings: a local used as an argument of the preceding message" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diagnostic: front.Diagnostic = .{};
+    var stub = StubLoader{ .module = null };
+    var checker: LiteralChecker = .{ .loader = stub.loader() };
+
+    const source =
+        \\a = 1
+        \\k = 2
+        \\a at k
+        \\tools = CLI()
+        \\tools push k
+        \\shell at k
+        \\a remote k
+        \\if a has k: 1.
+        \\if a at k: 1.
+        \\a at /k
+        \\a at k say
+        \\shell at k say
+        \\git log k say
+    ;
+    _ = try bindChecked(a, source, .program, &diagnostic, &checker);
+    const found = try checker.warnings(a);
+    try testing.expectEqual(@as(usize, 3), found.len);
+    try testing.expectEqualStrings("at", found[2].message);
+    try testing.expectEqual(front.Location{ .line = 11, .column = 6 }, found[2].loc);
+    try testing.expectEqualStrings("at", found[0].message);
+    try testing.expectEqual(front.Location{ .line = 3, .column = 6 }, found[0].loc);
+    try testing.expectEqual(front.Location{ .line = 9, .column = 9 }, found[1].loc);
 }
 
 test "export: the list ends at its last complete name" {

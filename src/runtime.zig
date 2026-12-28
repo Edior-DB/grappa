@@ -2187,6 +2187,10 @@ const builtin_names = std.StaticStringMap(Builtin).initComptime(.{
     .{ "cmp", .cmp_op },
 });
 
+pub fn isBuiltinName(name: []const u8) bool {
+    return builtin_names.has(name);
+}
+
 fn supports(ctx: *Context, receiver: Value, op: Builtin) bool {
     const collection = is(receiver, .collection);
     const string = text(receiver) != null;

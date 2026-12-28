@@ -1052,6 +1052,11 @@ These bite everyone; the fixtures guard each one.
   arguments.** `p is Path` sends `is` with *no* argument and then chains
   `Path`; write `p is(Path)`. Computed arguments need contiguous
   parentheses: `raise(value)`, not `raise value`.
+- **A local after a message is not its argument.** `table at key` sends
+  `at` with nothing and then sends `key` to the result, quietly giving
+  `nil`; write `table at(key)`. `grappa check` warns about this where it can
+  tell; it stays silent when the words may be for a program, or the name is
+  also a field, method or builtin such as `name`.
 - **`and`/`or` bind below assignment.** `x = a or b` assigns `a` and
   discards the rest. Use them in condition positions — `if (a or b):`
   — where the unwrap applies.

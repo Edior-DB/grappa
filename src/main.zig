@@ -172,7 +172,10 @@ fn run(init: std.process.Init) !u8 {
         defer interpreter_arena.deinit();
         var state: interpreter.State = .{ .a = interpreter_arena.allocator(), .loader = loader, .check_literals = mode == .check };
         const code = state.prepare(path, tree, &diagnostic) catch |err| return report(path, err, diagnostic);
-        if (mode == .check) return 0;
+        if (mode == .check) {
+            for (state.warnings) |warning| std.debug.print("{s}:{d}:{d}: warning: '{s}' is a local variable; did you mean {s}({s})?\n", .{ warning.path, warning.loc.line, warning.loc.column, warning.name, warning.message, warning.name });
+            return 0;
+        }
         return runtime.run(code, path, script_args, init.minimal.environ, inspect_result, tui, state.actions());
     }
 
