@@ -40,9 +40,9 @@ The run reports one line per chapter and a total:
 
 ```
 chapters: 16
-(A first session → a-first-session (2))
+(A first session → a-first-session (3))
 ...
-(examples: 52)
+(examples: 53)
 ```
 
 The count in parentheses is the number of `grappa` fences in the chapter;

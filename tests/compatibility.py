@@ -1542,6 +1542,83 @@ def test_mixins(root):
     check(invoke("run-native", "-I", script), expected)
 
 
+def test_main(root):
+    """`Main` is true only in the unit that was run directly, a file that
+    assigns `Main` keeps ordinary lookup, and `export` in a file run directly
+    publishes nothing but pre-binds its scopes like a cup."""
+    module = root / "main_mod.pn"
+    module.write_text(
+        "export Where, Closure\n"
+        "Where = (): later().\n"
+        "Closure = (): Main.\n"
+        "Main say\n"
+        "Closure() say\n"
+        'seen = "Main" eval\n'
+        "seen say\n"
+        "ARGV length say\n"
+        'later = (): if Main: "direct". else: "loaded"..\n'
+        "if Main:\n"
+        "  Where() say\n"
+        ".\n"
+    )
+    bare = root / "main_bare.pn"
+    bare.write_text('load "main_mod"\nClosure() say\nMain say\n')
+    aliased = root / "main_as.pn"
+    aliased.write_text('load "main_mod" as m\nm Where() say\nm Closure() say\nMain say\n')
+    direct = lambda count: f"true\ntrue\nfalse\n{count}\ndirect"
+    loaded = lambda count: f"false\nfalse\nfalse\n{count}"
+    for mode in ("run", "run-native"):
+        check(invoke(mode, module), direct(0))
+        check(invoke(mode, module, "a", "b"), direct(2))
+        check(invoke(mode, bare), loaded(0) + "\nfalse\ntrue")
+        check(invoke(mode, bare, "a"), loaded(1) + "\nfalse\ntrue")
+        check(invoke(mode, aliased), loaded(0) + "\nloaded\nfalse\ntrue")
+        check(invoke(mode, aliased, "a"), loaded(1) + "\nloaded\nfalse\ntrue")
+        check(invoke(mode, "-e", 'Main say\nseen = "Main" eval\nseen say'), "true\nfalse")
+
+    # A file that assigns `Main` anywhere keeps ordinary lookup for it.
+    own = root / "main_own.pn"
+    own.write_text(
+        "Main = Class (n): /n = n.\n"
+        "made = Main(7)\n"
+        "made /n say\n"
+        "kin = made is(Main)\n"
+        "kin say\n"
+    )
+    param = root / "main_param.pn"
+    param.write_text(
+        "f = (Main): Main.\n"
+        "f(3) say\n"
+        "unset = Main == nil\n"
+        "unset say\n"
+    )
+    for mode in ("run", "run-native"):
+        check(invoke(mode, own), "7\ntrue")
+        check(invoke(mode, param), "3\ntrue")
+
+    binary = root / "main_mod_bin"
+    build = invoke("build", module, "-o", binary)
+    assert build.returncode == 0, build.stderr
+    check(subprocess.run([binary, "a"], text=True, capture_output=True, timeout=30), direct(1))
+
+    compiled = root / "main_compiled.cup"
+    build = invoke("build-cup", module, "-o", compiled)
+    assert build.returncode == 0, build.stderr
+    check(
+        invoke("-e", f'load "{compiled}" as m\nm Where() say\nm Closure() say\nMain say'),
+        loaded(0) + "\nloaded\nfalse\ntrue",
+    )
+
+    check(invoke("check", module), "")
+    for source, message in (
+        ("f = (): export A.", "export must be a top-level statement"),
+        ('"export A" eval', "export is only valid in a loaded file/cup"),
+    ):
+        for mode in ("run", "check"):
+            result = invoke(mode, "-e", source)
+            assert result.returncode != 0 and message in result.stderr, (source, result.stderr)
+
+
 def test_cups(root):
     """Source cups (plans/cups.md, plans/binding.md §7-8): load-as binding, the
     exports view (explicit list, default-all, live lowercase slots), privacy
@@ -1635,14 +1712,10 @@ def test_cups(root):
     check(invoke("-I", loader), expected)
     check(invoke("run-native", "-I", loader), expected)
 
-    # A cup file checked on its own is a program unit, so `export` fails by
-    # design; its importer checks clean (the acceptance script below).
-    result = invoke("check", stats)
-    assert result.returncode != 0
-    assert "export is only valid in a loaded file/cup" in result.stderr
-    result = invoke("check", "-e", "export A")
-    assert result.returncode != 0
-    assert result.stderr == "<command line>:1:1: export is only valid in a loaded file/cup\n"
+    # A cup file checked on its own is a program unit: `export` is accepted
+    # there and publishes nothing (test_main).
+    check(invoke("check", stats), "")
+    check(invoke("check", "-e", "export A"), "")
     nested = root / "cup_nested.pn"
     nested.write_text('load "cup_nested_self" as x\n')
     (root / "cup_nested_self.pn").write_text(
@@ -2973,7 +3046,7 @@ def check_tui_build(root):
 
 def test_examples(root):
     """Every example in `examples/` checks clean. A cup is checked through
-    an importer: `export` is only valid in a loaded file (NEXT_SESSION.md)."""
+    an importer, which binds it as a cup."""
     examples = Path(__file__).resolve().parent.parent / "examples"
     for source in sorted(examples.glob("*.pn")):
         result = invoke("check", source)
@@ -3028,6 +3101,7 @@ FIXTURES = (
     test_stabilization_regressions,
     test_load_globals,
     test_message_resolution,
+    test_main,
     test_cups,
     test_compiled_cups,
     test_static_extensions,

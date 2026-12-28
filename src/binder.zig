@@ -23,6 +23,7 @@ pub const UnitKind = enum {
     /// `"<src>" eval`: classic source-order binding, no caller locals.
     eval,
     /// `load "x" as y`: every scope pre-registers its assignment targets.
+    /// A program with a top-level `export` does the same (plans/binding.md §2).
     cup,
 
     pub fn prebinds(kind: UnitKind) bool {
@@ -64,11 +65,19 @@ pub const BoundUnit = struct {
     /// Names listed by the unit's top-level `export` statements, unioned in
     /// first-appearance order; null when the unit has no `export`.
     exports: ?[]const []const u8 = null,
+    /// Every scope pre-registers its assignment targets: a cup, or a program
+    /// with a top-level `export`.
+    prebinds: bool,
+    /// Bare reads of `Main`, turned into a constant once the whole unit is
+    /// bound, unless the unit assigns `Main` itself.
+    main_reads: std.ArrayList(*Node) = .empty,
+    assigns_main: bool = false,
 
     pub fn deinit(unit: *BoundUnit, a: Allocator) void {
         unit.locals.deinit(a);
         unit.functions.deinit(a);
         unit.top_locals.deinit(a);
+        unit.main_reads.deinit(a);
         if (unit.exports) |names| a.free(names);
     }
 };
@@ -106,14 +115,26 @@ pub fn bind(
     diagnostic: *front.Diagnostic,
     literal_checker: ?*LiteralChecker,
 ) front.Error!BoundUnit {
-    var unit: BoundUnit = .{ .path = path, .kind = kind, .root = undefined };
+    var unit: BoundUnit = .{ .path = path, .kind = kind, .root = undefined, .prebinds = kind.prebinds() };
     errdefer unit.deinit(a);
+    if (kind == .program) {
+        // A throwaway pre-binding walk of the top-level scope finds `export`.
+        var probe: Binder = .{ .a = a, .path = path, .kind = kind, .checker = null, .unit = &unit, .parent = null, .diagnostic = diagnostic };
+        defer probe.locals.deinit(a);
+        try probe.prebind(tree);
+        unit.prebinds = probe.exporting;
+    }
     unit.root = try bindScope(a, path, kind, literal_checker, &unit, null, tree, &.{}, false, diagnostic);
+    // `Main` is a constant of the unit kind: true only for the unit that was
+    // run directly. Rewriting the node leaves both backends unchanged.
+    if (!unit.assigns_main) for (unit.main_reads.items) |node| {
+        node.data = .{ .boolean = kind == .program };
+    };
     return unit;
 }
 
-/// Bind one scope: parameters first in signature order, then (for cup
-/// units) a pure pre-binding walk that registers every assignment target
+/// Bind one scope: parameters first in signature order, then (for
+/// pre-binding units) a pure pre-binding walk that registers every assignment target
 /// the scope would create, then the classic walk in source order. When the
 /// root scope finishes, its name table is copied into `unit.top_locals`
 /// for unit kinds that retain it.
@@ -139,8 +160,11 @@ fn bindScope(
         .diagnostic = diagnostic,
     };
     defer binder.locals.deinit(a);
-    for (params, 0..) |param, i| try binder.locals.put(a, param.name, i);
-    if (kind.prebinds()) try binder.prebind(body);
+    for (params, 0..) |param, i| {
+        if (Binder.isMain(param.name)) unit.assigns_main = true;
+        try binder.locals.put(a, param.name, i);
+    }
+    if (unit.prebinds) try binder.prebind(body);
     try binder.visit(body);
     if (parent == null) switch (kind) {
         .cup, .bare_load => {
@@ -162,6 +186,8 @@ const Binder = struct {
     diagnostic: *front.Diagnostic,
     locals: std.StringHashMapUnmanaged(usize) = .empty,
     loops: usize = 0,
+    /// Set by `prebind` when the scope holds an `export` statement.
+    exporting: bool = false,
     depth: usize = 0,
 
     fn fail(b: *Binder, node: *Node, message: []const u8) front.Error {
@@ -204,6 +230,7 @@ const Binder = struct {
                 const local = if (msg.receiver == null and !msg.path) b.resolve(msg.name) else null;
                 if (local) |binding| try b.unit.locals.put(b.a, node, binding);
                 if (msg.args) |args| try b.arguments(args);
+                if (syntax.bareName(node)) |name| if (isMain(name)) try b.unit.main_reads.append(b.a, node);
                 if (local == null) if (b.checker) |checker| try b.checkLiteral(checker, node, msg);
             },
             .command_send => |item| {
@@ -270,8 +297,9 @@ const Binder = struct {
             },
             .@"export" => |names| {
                 switch (b.kind) {
-                    .program, .eval => return b.fail(node, "export is only valid in a loaded file/cup"),
-                    .bare_load, .cup => {},
+                    .eval => return b.fail(node, "export is only valid in a loaded file/cup"),
+                    // A program publishes nothing, so its list is inert.
+                    .program, .bare_load, .cup => {},
                 }
                 if (b.parent != null) return b.fail(node, "export must be a top-level statement");
                 try recordExports(b.unit, b.a, names);
@@ -304,6 +332,10 @@ const Binder = struct {
                 try b.visit(assign.value);
             } else try b.visit(node);
         }
+    }
+
+    fn isMain(name: []const u8) bool {
+        return std.mem.eql(u8, name, "Main");
     }
 
     fn isGlobalName(name: []const u8) bool {
@@ -344,6 +376,7 @@ const Binder = struct {
     /// binding in the scope chain wins, uppercase-initial names are globals,
     /// and a lowercase name takes a new slot in the current scope.
     fn targetName(b: *Binder, node: *Node, name: []const u8, create: bool) front.Error!void {
+        if (isMain(name)) b.unit.assigns_main = true;
         if (b.resolve(name)) |local| {
             try b.unit.locals.put(b.a, node, local);
         } else if (!isGlobalName(name)) {
@@ -429,7 +462,8 @@ const Binder = struct {
         b.depth += 1;
         defer b.depth -= 1;
         switch (node.data) {
-            .nil, .boolean, .integer, .decimal, .string, .command_receiver, .@"export" => {},
+            .nil, .boolean, .integer, .decimal, .string, .command_receiver => {},
+            .@"export" => b.exporting = true,
             .sequence => |nodes| for (nodes) |item| try b.prebind(item),
             .tuple, .licks => |nodes| for (nodes) |item| {
                 if (tableEntry(item)) |entry| {
@@ -978,20 +1012,20 @@ test "export: placement diagnostics" {
     const a = arena.allocator();
     var diagnostic: front.Diagnostic = .{};
 
-    for ([_]UnitKind{ .program, .eval }) |kind| {
+    for ([_]UnitKind{.eval}) |kind| {
         diagnostic = .{};
         try testing.expectError(error.Syntax, bindText(a, "Mean = 1\nexport Mean", kind, &diagnostic));
         try testing.expectEqualStrings("export is only valid in a loaded file/cup", diagnostic.message);
         try testing.expectEqualStrings("test.pn", diagnostic.source.?);
         try testing.expectEqual(front.Location{ .line = 2, .column = 1 }, diagnostic.loc);
     }
-    // The unit kind is reported even inside a closure of a program unit.
+    // The unit kind is reported even inside a closure of an eval unit.
     diagnostic = .{};
-    try testing.expectError(error.Syntax, bindText(a, "f = (): export A.", .program, &diagnostic));
+    try testing.expectError(error.Syntax, bindText(a, "f = (): export A.", .eval, &diagnostic));
     try testing.expectEqualStrings("export is only valid in a loaded file/cup", diagnostic.message);
 
     // Inside a closure of a loaded unit it is not a top-level statement.
-    for ([_]UnitKind{ .bare_load, .cup }) |kind| {
+    for ([_]UnitKind{ .program, .bare_load, .cup }) |kind| {
         diagnostic = .{};
         try testing.expectError(error.Syntax, bindText(a, "f = (): export A.", kind, &diagnostic));
         try testing.expectEqualStrings("export must be a top-level statement", diagnostic.message);
@@ -1005,6 +1039,53 @@ test "export: placement diagnostics" {
         diagnostic = .{};
         const branch = try bindText(a, "if (1): export A. else: nil.", kind, &diagnostic);
         try testing.expectEqualStrings("A", branch.exports.?[0]);
+    }
+}
+
+test "export: a program unit accepts it and then pre-binds its scopes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diagnostic: front.Diagnostic = .{};
+
+    const source = "f = (): helper(1).\nhelper = (x): x.";
+    const classic = try bindText(a, source, .program, &diagnostic);
+    try testing.expect(!classic.prebinds);
+    try testing.expectEqual(@as(usize, 3), classic.locals.count());
+    const exporting = try bindText(a, "export f\n" ++ source, .program, &diagnostic);
+    try testing.expect(exporting.prebinds);
+    // The call to the later helper inside `f` is now lexical.
+    try testing.expectEqual(@as(usize, 4), exporting.locals.count());
+    try testing.expectEqual(@as(usize, 0), exporting.top_locals.count());
+}
+
+test "Main: a constant of the unit kind unless the unit assigns it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diagnostic: front.Diagnostic = .{};
+
+    for ([_]UnitKind{ .program, .bare_load, .cup, .eval }) |kind| {
+        const unit = try bindText(a, "Main\nf = (): Main.\nMain(1)\nx Main", kind, &diagnostic);
+        const statements = unit.root.body.data.sequence;
+        try testing.expectEqual(kind == .program, statements[0].data.boolean);
+        const inner = statements[1].data.assign.value.data.function.body;
+        const read = if (inner.data == .sequence) inner.data.sequence[0] else inner;
+        try testing.expectEqual(kind == .program, read.data.boolean);
+        try testing.expect(statements[2].data == .name);
+        try testing.expect(statements[3].data == .name);
+    }
+    for ([_][]const u8{
+        "Main\nMain = 1",
+        "Main\nMain := 1",
+        "Main\nf = (): Main = 1.",
+        "Main\nMain ++",
+        "Main\nf = (Main): 1.",
+        "Main\nC = class (Main): 1.",
+        "Main\nload \"x\" as Main",
+    }) |source| {
+        const unit = try bindText(a, source, .program, &diagnostic);
+        try testing.expect(unit.root.body.data.sequence[0].data == .name);
     }
 }
 

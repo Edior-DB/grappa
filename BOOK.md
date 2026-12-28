@@ -95,6 +95,23 @@ An optional `--` marks where script arguments start; use `-- --` to pass a
 literal `--` as the first argument. The tuple-call shorthand works too:
 `ARGV(0)` is `ARGV at 0`.
 
+`Main` is `true` in the file (or `-e` text) that was run directly, and `false`
+in a loaded file, a cup or an `eval` string. It lets one file be both a script
+and a cup:
+
+```grappa
+greet = (who): ("hello " + who) say.
+
+if Main:
+  greet("world")
+.
+```
+
+`Main` is a constant decided when the file is bound, not a global: each file
+sees its own value, inside functions too. A file that assigns `Main` itself
+(or takes a parameter of that name) keeps the ordinary meaning of `Main`
+everywhere in that file, and `Main(...)` or `x Main` are always ordinary sends.
+
 ## 2. Values and kinds
 
 Grappa has a small set of built-in kinds. `kind` tells you which one, and
@@ -936,8 +953,11 @@ generated executable instead of loading a `.cup`. Both routes are in
 [ZIG-CUPS.md](ZIG-CUPS.md), the authoring guide, and the normative
 contract in [plans/extension-api.md](plans/extension-api.md).
 
-`export` is only valid inside a loaded file, so `grappa check` on a cup
-file alone fails by design — check its importer.
+A cup file may also be run directly, or checked on its own: a top-level
+`export` there publishes nothing, but the file is pre-bound as a cup is, so
+its functions can call helpers defined later either way. Put the script part
+under `if Main:`. An `export` inside a function, or in an `eval` string, is
+still an error. A bare `load` does not pre-bind.
 
 ## 18. The terminal UI
 

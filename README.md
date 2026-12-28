@@ -156,7 +156,7 @@ sum = (values):
 
 Cup units are pre-bound, so an exported function may call a helper defined later in the file, and sends to exported closures run with the cup as their receiver. Exported lowercase bindings read their live top-level slot, so later writes stay visible. Two `load … as` aliases of one path share a single cup object, and the first load of a path decides its kind for the whole process: loading bare first and then `as` wraps the bare execution (its exported view is the program globals, filtered by the export list), while a cup first means a later bare load returns the cup's result and merges nothing. Cyclic loads and missing files use the bare-load diagnostics (`cyclic source load` / `cyclic literal load` in native mode, `could not load Grappa source`).
 
-`export` is only valid in a loaded file, so `grappa check` on a cup file alone fails by design — check its importer instead. `examples/cups/` is a worked example in both modes, and `tests/compatibility.py::test_cups` pins all of the above.
+A file with a top-level `export` may also be run directly or checked on its own: the list publishes nothing there, and the file is pre-bound as a cup is. `Main` is `true` only in the file that was run directly, so `if Main: ... .` guards its script part; it is a constant decided at bind time, not a global. `examples/cups/` is a worked example in both modes, and `tests/compatibility.py::test_cups` pins all of the above.
 
 ## Compiled cups
 

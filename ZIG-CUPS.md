@@ -138,6 +138,6 @@ duplicated module state is never read.
 ## Checking
 
 `grappa check driver.pn` binds a cup's importer, so a static extension
-driver is checked like any program. A cup source on its own is not a
-program unit (`export is only valid in a loaded file/cup`), which is why
-the fixtures check through an importer.
+driver is checked like any program. A cup source can also be checked on
+its own, where its `export` publishes nothing; checking through an importer
+binds it as the cup it will be.

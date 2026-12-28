@@ -416,8 +416,9 @@ Two lessons from the 26 Dec units:
 - `TUI show` coalesces: publish once per callback with the final view.
 - Verify probe results on **both** a file and `-e`, and never conclude
   from a single spelling — most false alarms are probe-method artifacts.
-- `grappa check` on a cup file standalone fails with `export is only
-  valid in a loaded file/cup` by design; check its importer.
+- `grappa check` on a cup file alone binds it as a program (`export` is
+  accepted, scopes pre-bind, `Main` is true); check its importer to bind it
+  as a cup. `export is only valid in a loaded file/cup` now means `eval`.
 - `async name` and `await name` are parser forms only at the head of an
   expression (the `extend` clause): two spaced words after a receiver go
   through the command probe, so `x await job` is a command send of
