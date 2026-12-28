@@ -33,8 +33,9 @@ folder. There is no default collection address: `default_address` in
 `core/install.zig` is null (TODO); `--address` or `GRAPPA_CUPS` gives one.
 
 **Done: the cups `regex`, `text` and `fs`**, the start of the collection, in
-`~/sources/grappa-cups`: a local Git repository without a remote; where to host it is open. The
-collection must not live under Edior-DB. Each has a README and a `test.pn`.
+`~/sources/grappa-cups`: a local Git repository without a remote or a licence
+file; where to host it is open, but not under Edior-DB. Each has a README and a
+`test.pn`.
 Positions in `regex` and `text` count characters, as `slice` does. `fs` adds
 its messages to `Path` and `Directory` and publishes no names:
 `Path "a" copy to "b"`, `Directory temporary (d): ... .`.
@@ -42,14 +43,14 @@ its messages to `Path` and `Directory` and publishes no names:
 **Decided: a named argument always counts**, also past the number of arguments
 given, where classic Potion drops it.
 
-**Next, not started: Grappa beside Python for our own scripts.** The Python
-suite stays as the independent check; Grappa equivalents grow beside it and
-become tutorial material. Proposed: a port of `tests/book.py`, then the cups
-`json`, `test` and `pty`.
-
 **Next, as the maintainer said on 28 December:** mixins that never collide
 silently (`plans/mixins.md`), and unknown messages: a warning from `check`, a
 hook like `method_missing`, then an error (`plans/message-resolution.md`).
+
+**After that, not started: Grappa beside Python for our own scripts.** The Python
+suite stays as the independent check; Grappa equivalents grow beside it and
+become tutorial material. Proposed: a port of `tests/book.py`, then the cups
+`json`, `test` and `pty`.
 
 **Ideas of the maintainer's in the plans, not started:** `grappa project`
 (`plans/project.md`), `grappa install --source` (`plans/install.md`).
