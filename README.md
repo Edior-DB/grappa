@@ -277,7 +277,7 @@ result = job wait
 
 `wait` closes stdin, reaps the child, and returns a `CommandResult`. Unread bytes from piped outputs remain available through their stream objects. The result has `Bytes` fields for streams configured with `"capture"`. `shell start(Command(program, argv, options))` starts a streaming invocation with per-command settings. Each stream defaults to a pipe, and explicit settings can capture, discard, inherit, or redirect streams to files.
 
-Reads, writes, and waits service both output pipes on the script thread. `captureLimit` bounds the unread queue for each piped output and the full buffer for each captured output. Consume both outputs as needed or redirect one of them. `job cancel` and `job close` close the pipes and terminate and reap an active child. Closing the TUI also cancels a pending invocation operation.
+Reads, writes, and waits service both output pipes on the script thread. `captureLimit` bounds the unread queue for each piped output and the full buffer for each captured output. Consume both outputs as needed or redirect one of them. `job cancel` and `job close` close the pipes and terminate and reap an active child. A controlled process that nobody references is stopped and reaped, as are any still running when the script ends. Closing the TUI also cancels a pending invocation operation.
 
 ### Git status records
 

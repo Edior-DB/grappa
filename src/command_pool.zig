@@ -17,8 +17,9 @@ pub const Slot = struct {
 };
 
 /// A pool of invocations, filled by `add` and drained by `next`. The pool
-/// owns the slots, not the children: closing a pool cancels whatever still
-/// runs, and a member that finished keeps its result readable.
+/// owns the slots, not the children: each member belongs to its own `Process`
+/// object, so a member the script still holds keeps running after its pool is
+/// swept, and one nothing else reaches is cancelled with that object.
 pub const Pool = struct {
     slots: std.ArrayList(Slot) = .empty,
     limit: usize,
@@ -27,8 +28,9 @@ pub const Pool = struct {
         return .{ .limit = if (limit == 0) 1 else limit };
     }
 
+    /// Release the slot list only. This runs during a sweep, which may
+    /// already have destroyed the members, so no slot value is read.
     pub fn deinit(pool: *Pool, ctx: *rt.Context) void {
-        pool.close(ctx);
         pool.slots.deinit(ctx.a);
     }
 
@@ -124,24 +126,15 @@ pub const Pool = struct {
     /// Drain every running member in completion order.
     pub fn drain(pool: *Pool, ctx: *rt.Context) Failure!rt.Value {
         const out = try rt.list(ctx);
+        // `waitFor` reaches checkpoints, and nothing else holds the list yet.
+        var roots: rt.Roots = .{ .values = &.{out} };
+        roots.push(ctx);
+        defer roots.pop(ctx);
         while (true) {
             const result = try pool.waitFor(ctx, 5000);
             if (result == .nil) break;
             try rt.push(ctx, out, result);
         }
         return out;
-    }
-
-    /// Cancel whatever still runs.
-    pub fn close(pool: *Pool, ctx: *rt.Context) void {
-        for (pool.slots.items) |*slot| {
-            if (slot.done) continue;
-            // The collector may already have destroyed a member's object, so
-            // the tag is checked before the payload is read.
-            if (slot.invocation == .object and rt.is(slot.invocation, .process)) {
-                if (slot.invocation.object.payload.process.controlled) |controlled| controlled.cancel(ctx.a);
-            }
-            slot.done = true;
-        }
     }
 };

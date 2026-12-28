@@ -799,7 +799,9 @@ result = job wait
 
 `wait` closes stdin, drains, and reaps, returning the same
 `CommandResult`. `job cancel` (or closing the TUI) closes pipes,
-terminates, and reaps the child. `job /stdout lines` borrows the pipe
+terminates, and reaps the child. A controlled process that nobody
+references is stopped and reaped, as are any still running when the
+script ends. `job /stdout lines` borrows the pipe
 ([§14](#14-byte-streams-lines-and-jsonlines)). `job /process` is the
 job itself — the job **is** the process
 ([§13](#13-the-filesystem-and-other-processes)) — so a live snapshot

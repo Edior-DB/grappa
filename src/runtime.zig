@@ -559,7 +559,10 @@ pub const Context = struct {
             .file => |*file| file.release(),
             .cursor => |*cursor| cursor.destroy(ctx.a),
             .command => |command| command.release(ctx.a),
-            .pool => |pool| pool.deinit(ctx),
+            .pool => |pool| {
+                pool.deinit(ctx);
+                ctx.a.destroy(pool);
+            },
             .cli => |client| {
                 client.settings.release(ctx.a);
                 client.bash.release(ctx.a);
@@ -594,7 +597,11 @@ pub const Context = struct {
                     ctx.a.free(table);
                 }
             },
-            .tui, .lick, .bound, .relational_mixin, .directory, .path, .process, .cli_mixin, .command_stream, .command_adapter => {},
+            .tui, .lick, .bound, .relational_mixin, .directory, .path, .cli_mixin, .command_stream, .command_adapter => {},
+            .process => |state| if (state.controlled) |controlled| {
+                controlled.cancel(ctx.a);
+                ctx.a.destroy(controlled);
+            },
         }
         ctx.a.destroy(item);
     }
@@ -3800,6 +3807,35 @@ test "pollMany batches by children, not by descriptors" {
         pointer.* = child;
     }
     try children.pollMany(&pointers, &ctx, 0);
+}
+
+test "a swept process releases its child and its pool never reads it" {
+    var ctx: Context = .{ .a = testing.allocator };
+    try ctx.init();
+    defer ctx.deinit();
+    var pipe: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.pipe2(&pipe, .{ .CLOEXEC = true }) == 0);
+    defer _ = std.c.close(pipe[1]);
+    // A controlled process without a launch: an already reaped child that
+    // still holds one open stream.
+    const invocation = try ctx.a.create(cli.Invocation);
+    invocation.* = .{ .child = .{
+        .id = 0,
+        .pid = -1,
+        .status = 0,
+        .fds = .{ -1, pipe[0], -1 },
+        .captured = .{ false, false },
+        .limit = 0,
+        .deadline = null,
+    } };
+    const process_ = try ctx.object(.{ .process = .{ .pid = 0, .start = null, .controlled = invocation } });
+    // Nothing roots either object, so one sweep drops the pool and its member.
+    const heap = try ctx.a.create(command_pool.Pool);
+    heap.* = command_pool.Pool.init(1);
+    const pool = try ctx.object(.{ .pool = heap });
+    try testing.expect(try pool.payload.pool.add(&ctx, .{ .object = process_ }));
+    ctx.collect();
+    try testing.expectEqual(@as(c_int, -1), std.c.fcntl(pipe[0], std.c.F.GETFD));
 }
 
 fn mergePubBody(ctx: *Context, parent: ?*Env, self: Value, args: []const Value) Failure!Value {

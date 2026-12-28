@@ -540,6 +540,11 @@ fn awaitStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
 }
 
 fn awaitValues(ctx: *rt.Context, items: []const rt.Value) rt.Failure!rt.Value {
+    // `waits` holds raw pointers across parks: rooting the items keeps their
+    // processes, and so their invocations, alive.
+    var held: rt.Roots = .{ .values = items };
+    held.push(ctx);
+    defer held.pop(ctx);
     const waits = try heap.alloc(Wait, items.len);
     defer heap.free(waits);
     for (items, 0..) |item, index| {

@@ -36,6 +36,7 @@ SERIAL_FIXTURES = frozenset({
     "test_bash_exit_read", "test_cli_streaming", "test_grandchild_reaping",
     "test_git_status", "test_cli_pipelines", "test_errors",
     "test_shell_objects", "test_async_cup", "test_process_pool",
+    "test_process_sweep",
 })
 
 CORE = """make = (n):
@@ -2127,6 +2128,67 @@ seen = cli bash("-c", "printf %s \\"${{greeting-unset}}\\"")
 ''', env), "(1, 1)")
 
 
+def test_process_sweep(root):
+    """A controlled process nobody references is stopped and reaped, by the
+    collector while the script runs or by the runtime when the script ends."""
+    start = 'job = shell start(Command("/bin/sh", ("-c", "exec /bin/sleep 60")))'
+    # Enough tuples for several collections.
+    churn = """i = 0
+while (i < 5000):
+  junk = (i, i)
+  i = i + 1
+.
+"""
+    gone = """gone = Process(pid) snapshot catch (err): err /message.
+(pid > 0, gone)
+"""
+    dropped = f"""spawn = ():
+  {start}
+  job /pid
+.
+pid = spawn()
+{churn}{gone}"""
+    pooled = f"""spawn = ():
+  pool = ProcessPool(1)
+  {start}
+  pool spawn(job)
+  job /pid
+.
+pid = spawn()
+{churn}{gone}"""
+    held = f"""spawn = ():
+  pool = ProcessPool(1)
+  job = shell start(Command("/bin/sh", ("-c", "/bin/sleep 1; exit 7")))
+  pool spawn(job)
+  job
+.
+job = spawn()
+{churn}result = job wait
+(result /exitCode, result /signal)
+"""
+    at_exit = f"""{start}
+pid = job /pid
+pid
+"""
+    programs = (
+        ("dropped", dropped, "(true, no such process)"),
+        ("pooled", pooled, "(true, no such process)"),
+        ("held", held, "(7, nil)"),
+        ("at_exit", at_exit, None),
+    )
+    for name, source, expected in programs:
+        script = root / f"sweep_{name}.pn"
+        script.write_text(source)
+        for mode in ((), ("run-native",)):
+            result = invoke(*mode, "-I", script)
+            if expected is not None:
+                check(result, expected)
+                continue
+            assert result.returncode == 0, result.stderr
+            pid = int(result.stdout.strip())
+            assert not Path(f"/proc/{pid}").exists(), "a child still running at script end survived it"
+
+
 def test_grandchild_reaping(root):
     assert shutil.which("bash") is not None and shutil.which("sleep") is not None
     sleep = Path(shutil.which("sleep")).resolve()
@@ -2438,6 +2500,18 @@ results = pool drain
     check(invoke("-I", "-e", drained), "(3, ((a), (b), (c)), 0)")
     check(invoke("run-native", "-I", "-e", drained), "(3, ((a), (b), (c)), 0)")
 
+    # A collection due when `drain` starts must not free its result list.
+    pairs = ", ".join(f"({i}, {i})" for i in range(1500))
+    collected = f"""pool = ProcessPool(2)
+a = shell start(Command("/bin/sh", ("-c", "/bin/sleep 0.2; exit 3")))
+b = shell start(Command("/bin/sh", ("-c", "/bin/sleep 0.6; exit 4")))
+(pool spawn(a), pool spawn(b))
+all = ({pairs}, pool drain)
+results = all at 1500
+(results length, results at(0) /exitCode, results at(1) /exitCode)"""
+    check(invoke("-I", "-e", collected), "(2, 3, 4)")
+    check(invoke("run-native", "-I", "-e", collected), "(2, 3, 4)")
+
     empty = """pool = ProcessPool(1)
 (pool next(10), pool drain, pool running)"""
     check(invoke("-I", "-e", empty), "(nil, (), 0)")
@@ -2741,6 +2815,7 @@ FIXTURES = (
     test_binding_regressions,
     test_process_pool,
     test_multi_poll,
+    test_process_sweep,
 )
 
 
