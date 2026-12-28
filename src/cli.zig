@@ -171,6 +171,12 @@ pub const Invocation = struct {
     pub fn cancel(invocation: *Invocation, a: std.mem.Allocator) void {
         invocation.child.cancel(a);
     }
+
+    /// Stop the child and free what the invocation owns, before it is freed.
+    pub fn release(invocation: *Invocation, a: std.mem.Allocator) void {
+        invocation.cancel(a);
+        if (invocation.child.fault) |message| a.free(message);
+    }
 };
 
 /// The controlled invocation behind a `Process` value, or null when the
@@ -180,14 +186,16 @@ pub fn controlled(value: rt.Value) ?*Invocation {
     return value.object.payload.process.controlled;
 }
 
-/// True once the child is reaped and every output stream is closed, so
-/// `wait` collects the result without blocking.
+/// True once the child is reaped and every output stream is closed, or it
+/// was stopped on a failure, so `wait` answers without blocking.
 pub fn finished(invocation: *const Invocation) bool {
     const child = &invocation.child;
+    if (child.fault != null) return true;
     return child.status != null and child.fds[1] < 0 and child.fds[2] < 0;
 }
 
-/// Service every child in one poll(2) (`os.pollMany`).
+/// Service every child in one poll(2) (`os.pollManyIsolated`): one child's
+/// failure belongs to that process, not to whoever happens to be waiting.
 pub fn pollMany(invocations: []const *Invocation, ctx: *Context, timeout_ms: i32) Failure!void {
     var start: usize = 0;
     var first = true;
@@ -198,7 +206,7 @@ pub fn pollMany(invocations: []const *Invocation, ctx: *Context, timeout_ms: i32
             children[count] = &invocations[start].child;
             count += 1;
         }
-        try os.pollMany(children[0..count], ctx, if (first) timeout_ms else 0);
+        try os.pollManyIsolated(children[0..count], ctx, if (first) timeout_ms else 0);
         first = false;
     }
 }

@@ -35,7 +35,7 @@ SERIAL_FIXTURES = frozenset({
     "test_cli", "test_command_dispatch", "test_bash_context",
     "test_bash_exit_read", "test_cli_streaming", "test_grandchild_reaping",
     "test_git_status", "test_cli_pipelines", "test_errors",
-    "test_shell_objects", "test_async_cup", "test_process_pool",
+    "test_shell_objects", "test_async_cup", "test_async_faults", "test_process_pool",
     "test_process_sweep",
 })
 
@@ -2059,23 +2059,27 @@ def test_bare_cup_load(root):
     check(result, bare_expected)
 
 
-def test_async_cup(root):
-    """The async cup (plans/fibers-async.md R.2, R.4): fibers on mmap'ed
-    stacks driven by await/cancel inside the script's own stack, producing
-    handles from async/pause and preserving failures and cancellation across
-    the task boundary in both modes and on the static route."""
+def build_async_cup(root):
+    """`root`/async.cup, built once for the async fixtures."""
+    if (root / "async.cup").exists():
+        return
     extsdk = root / "async-extsdk"
     extsdk.mkdir()
     for source in sorted(Path("src").glob("*.zig")):
         shutil.copy(source, extsdk / source.name)
     shutil.copy("examples/extensions/async.zig", extsdk / "async.zig")
+    args = ["zig", "build-lib", "async.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
+            "-O", "ReleaseSafe", f"-femit-bin={root / 'async.cup'}"]
+    result = subprocess.run(args, cwd=extsdk, env=None, text=True, capture_output=True, timeout=240)
+    assert result.returncode == 0, result.stderr
 
-    def zig_build(cwd, source, output, libraries):
-        args = ["zig", "build-lib", source, "-dynamic", *libraries, "-O", "ReleaseSafe", f"-femit-bin={output}"]
-        result = subprocess.run(args, cwd=cwd, env=None, text=True, capture_output=True, timeout=240)
-        assert result.returncode == 0, result.stderr
 
-    zig_build(extsdk, "async.zig", root / "async.cup", ["-lc", "-lncursesw", "-ltinfo"])
+def test_async_cup(root):
+    """The async cup (plans/fibers-async.md R.2, R.4): fibers on mmap'ed
+    stacks driven by await/cancel inside the script's own stack, producing
+    handles from async/pause and preserving failures and cancellation across
+    the task boundary in both modes and on the static route."""
+    build_async_cup(root)
 
     jobs = root / "jobs.pn"
     shutil.copy("examples/extensions/jobs.pn", jobs)
@@ -2164,6 +2168,11 @@ if first kind != CommandResult: raise "await answer was not CommandResult".
 if second kind != CommandResult: raise "await answer was not CommandResult".
 (a /stdout lines | collect, b /stdout lines | collect)
 """
+    own_names = """async = (g): "a:" + g().
+await = (g): "w:" + g().
+f = (): "x".
+(async f, async(f), await f, await(f))
+"""
     churn = """load "async"
 churn = (n):
   i = 0
@@ -2181,6 +2190,8 @@ await(a, b, c)
 """
     programs = (
         ("alias", alias, "true"),
+        # Without the cup both words are anybody's names.
+        ("own_names", own_names, "(a:x, a:x, w:x, w:x)"),
         ("early_cancel", early_cancel, "(true, nil, task cancelled)"),
         ("basic", basic, "((false, nil), 42, 42, true, 42, 7)"),
         ("processes", processes, "((<CommandResult>, 10), (<CommandResult>, 10), true, (lo))"),
@@ -2222,6 +2233,192 @@ await(a, b, c)
             result = invoke(*args)
             assert result.returncode != 0, (name, result.stdout, result.stderr)
             assert message in result.stderr, (name, result.stderr)
+
+
+def test_async_faults(root):
+    """What a task owns stays its own (plans/fibers-async.md R.7): the handle
+    whatever a script writes into it, a process failure, the nesting depth,
+    and a file being loaded; a wait that cannot end fails."""
+    build_async_cup(root)
+
+    tamper = """load "async"
+mk = (): ("alpha" + "beta", ("x" + "y", 2)).
+boom = (): raise("boom" + "!").
+a = async mk
+b = async boom
+await(a)
+x = (await(b)) catch (e): e /value string.
+a /result = nil
+a /done = false
+a /error = "forged"
+a /id = 1
+b /result = 1
+b /error = nil
+i = 0
+while (i < 20000): j = ("junk" + i string, i), i = i + 1.
+y = (await(b)) catch (e): e /value string.
+(await(a), x, y)
+"""
+    forged = """load "async"
+one = (): "one" + "!".
+a = async one
+await(a)
+r = (await(Async())) catch (e): e /message string.
+s = (cancel(Async())) catch (e): e /message string.
+(r, s)
+"""
+    noisy = """load "async"
+noisy = (p): await(p), "noisy done".
+calm = (): await(pause(1500)), "calm".
+p = shell start(Command("/bin/sh", ("-c", "/usr/bin/head -c 80000000 /dev/zero")))
+a = async(noisy, p)
+b = async calm
+r = (await(b)) catch (e): "calm's waiter got: " + (e /message string).
+s = (await(a)) catch (e): e /message string.
+t = (await(a)) catch (e): e /message string.
+u = (await(p)) catch (e): e /message string.
+v = (p wait) catch (e): e /message string.
+(r, s, t, u, v)
+"""
+    depth = """load "async"
+deep = (n): if (n == 0): await(pause(300)), 1. else: 0 + deep(n - 1)..
+jobs = ()
+i = 0
+while (i < 60): jobs push(async(deep, 40)), i = i + 1.
+(await(jobs) length)
+"""
+    cycle = """load "async"
+box = (nil, nil)
+fa = (): await(box at 1).
+fb = (): (await(box at 0)) catch (e): "inner: " + (e /message string)..
+box put(0, async(fa))
+box put(1, async(fb))
+caught = await(box at 0)
+fc = (): await(box at 1).
+fd = (): await(box at 0).
+box put(0, async(fc))
+box put(1, async(fd))
+main = (await(box at 0)) catch (e): e /message string.
+fe = (): (await(box at 0)) catch (e): "self: " + (e /message string)..
+box put(0, async(fe))
+own = await(box at 0)
+leaf = (): await(pause(30)), 1.
+d = async leaf
+two = (x): await(x) + 1.
+e = async(two, d)
+f = async(two, d)
+both = (x, y): await(x) + await(y).
+g = async(both, e, f)
+(caught, main, own, await(g))
+"""
+    parks = """load "async" as a
+"loading" say
+a await(a pause(100))
+Parked = 1
+"""
+    shared_bare = """load "async"
+f = (): load "parks".
+a = async f
+b = async f
+r = await(a, b)
+(r, Parked)
+"""
+    shared_as = """load "async"
+f = (): load "parks" as p, p Parked.
+a = async f
+b = async f
+await(a, b)
+"""
+    shared_script = """load "async"
+f = (): load "parks".
+a = async f
+await(pause(10))
+x = load "parks"
+(x, await(a))
+"""
+    slow = """load "async" as a
+"begin" say
+a await(a pause(200))
+Slow = 7
+"""
+    cancel_load = """load "async"
+f = (): load "slow", Slow.
+t = async f
+await(pause(20))
+cancel(t)
+r = (await(t)) catch (e): e /message string.
+u = async f
+(r, await(u))
+"""
+    batches = """load "async"
+work = (n): await(pause(0)), ("v" + n string, (n, n)).
+total = 0
+i = 0
+last = nil
+while (i < 50):
+  jobs = ()
+  k = 0
+  while (k < 100): jobs push(async(work, i * 100 + k)), k = k + 1.
+  results = await(jobs)
+  total = total + results length
+  last = results at(99)
+  i = i + 1
+.
+(total, last)
+"""
+    (root / "parks.pn").write_text(parks)
+    (root / "slow.pn").write_text(slow)
+    limit = "unread command stream limit exceeded"
+    stuck = "await would never finish"
+    programs = (
+        ("tamper", tamper, "((alphabeta, (xy, 2)), boom!, boom!)"),
+        ("forged", forged, "(await expects a task or a controlled process, cancel expects a task)"),
+        ("noisy", noisy, f"(calm, {limit}, {limit}, {limit}, {limit})"),
+        ("depth", depth, "(60)"),
+        ("cycle", cycle, f"(inner: {stuck}, {stuck}, self: {stuck}, 4)"),
+        ("shared_bare", shared_bare, "loading\n((1, 1), 1)"),
+        ("shared_as", shared_as, "loading\n(1, 1)"),
+        ("shared_script", shared_script, "loading\n(1, 1)"),
+        ("cancel_load", cancel_load, "begin\nbegin\n(task cancelled, 7)"),
+        ("batches", batches, "(5000, (v4999, (4999, 4999)))"),
+    )
+    for name, source, expected in programs:
+        script = root / f"faults_{name}.pn"
+        script.write_text(source)
+        check(invoke("-I", script), expected)
+        check(invoke("run-native", "-I", script), expected)
+
+    # Files that load each other: the compiler refuses a cycle of literal
+    # loads, so only the interpreter can get this far.
+    (root / "crossx.pn").write_text("""load "async" as a
+a await(a pause(50))
+load "crossy"
+""")
+    (root / "crossy.pn").write_text("""load "async" as a
+a await(a pause(50))
+load "crossx"
+""")
+    crossed = root / "faults_crossed.pn"
+    crossed.write_text("""load "async"
+fa = (): load "crossx".
+fb = (): load "crossy".
+a = async fa
+b = async fb
+ra = (await(a)) catch (e): e /message string.
+rb = (await(b)) catch (e): e /message string.
+(ra, rb)
+""")
+    check(invoke("-I", crossed), f"(cyclic source load, {stuck})")
+    # The script holds the file its task waits for.
+    (root / "own.pn").write_text("""load "async" as a
+again = (): load "own".
+t = a async(again)
+r = (a await(t)) catch (e): e /message string.
+r say
+""")
+    held = root / "faults_held.pn"
+    held.write_text('load "own"\n"end"\n')
+    check(invoke("-I", held), f"{stuck}\nend")
 
 
 # Shell objects (plans/shell-objects.md). Expected strings are normative
@@ -3176,6 +3373,7 @@ FIXTURES = (
     test_static_extensions,
     test_bare_cup_load,
     test_async_cup,
+    test_async_faults,
     test_shell_objects,
     test_csv_and_process,
     test_compat_delete_at,

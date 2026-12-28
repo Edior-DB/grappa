@@ -65,6 +65,30 @@ set by `ctx.fail` / `ctx.failFmt`. Arguments arrive already bound as
 `rt.Value`; `rt.argValue(args, index, default)` reads one positionally.
 The static route uses the plain `rt.Failure!Value` signature instead.
 
+## Native state of an instance
+
+An instance can own memory of the cup's, which is not a field: scripts
+neither read nor set it.
+
+```zig
+try rt.setNative(ctx, handle, .{ .ptr = state, .mark = markState, .destroy = destroyState });
+const native = rt.nativeOf(handle) orelse return ctx.fail("not a handle");
+```
+
+Both functions are `callconv(.c)` and take `(ctx, ptr)`. `mark` calls
+`ctx.mark` on every value the state holds; `destroy` runs once, when the
+collector sweeps the instance or the context is torn down. A failed
+`setNative` leaves the state with the caller. Compare
+`native.destroy` with your own function to know that `ptr` is yours.
+
+## Running more than one evaluation
+
+A cup that switches stacks saves and restores what belongs to one
+evaluation as a whole: `ctx.saveEvaluation()` and
+`ctx.restoreEvaluation(saved)`. A new stack starts from
+`ctx.saveEvaluation().fresh()`. It also installs `ctx.load_wait`, which
+a load calls while another evaluation is loading the same file.
+
 ## Registering names
 
 Registration runs with the cup's fresh map active, and what it defines is
@@ -100,13 +124,14 @@ Everything in the runtime outside this list is private and may change
 behind the ABI token.
 
 - **values**: `Context`, `Value`, `Env`, `Frame.prepare`, `Roots`,
-  `Parameter`, `Argument`, `Failure`
+  `Parameter`, `Argument`, `Failure`, `Native`, `Evaluation`
 - **construct**: `rt.class`, `rt.makeClosure`, `rt.makeEnv`, `rt.define`,
   `rt.object`, `rt.list`, `rt.push`, `rt.put`, `rt.installMethod`
 - **operate**: `rt.send`, `rt.call`, `rt.getPath`, `rt.setPath`,
   `rt.binary`, `rt.unary`, `rt.arity`, `rt.is`, `rt.truth`,
   `rt.equal`, `rt.text`, `rt.copyText`, `rt.copyBytes`, `rt.ownBytes`,
-  `rt.at`, `rt.hasMessage`, `rt.recover`, `rt.argValue`
+  `rt.at`, `rt.hasMessage`, `rt.recover`, `rt.argValue`,
+  `rt.setNative`, `rt.nativeOf`
 - **register**: `rt.abi_token`, `grappa_cup_abi`, `grappa_cup_init`,
   `grappa_ext_register`, `rt.cupSetLocals`, `rt.cupRestrictExports`,
   `rt.StaticCup`, `rt.entryStatic`, `rt.loadStaticCup`

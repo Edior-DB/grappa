@@ -98,16 +98,10 @@ pub const Code = union(enum) {
                 var rooted: Roots = .{ .values = &out };
                 rooted.push(ctx);
                 defer rooted.pop(ctx);
-                switch (body(ctx, parent, &self, args.ptr, args.len, &out[0])) {
-                    0 => return out[0],
-                    // A failing callback sets `ctx.message` through `ctx.fail`;
-                    // keep any diagnostic it supplied.
-                    1 => return error.Runtime,
-                    2 => return error.Cancelled,
-                    3 => return error.Io,
-                    4 => return error.OutOfMemory,
-                    else => |code_| return ctx.failFmt("compiled cup callback failed with status {d}", .{code_}),
-                }
+                // A failing callback sets `ctx.message` through `ctx.fail`;
+                // keep any diagnostic it supplied.
+                try ctx.fromStatus(body(ctx, parent, &self, args.ptr, args.len, &out[0]));
+                return out[0];
             },
         };
     }
@@ -149,7 +143,16 @@ const Klass = struct {
     /// Non-null marks this object as a mixin.
     requires: ?[]Value = null,
 };
-const Instance = struct { type: Value, fields: std.StringHashMapUnmanaged(Value) = .empty };
+/// An extension's own state carried by an instance (plans/fibers-async.md R.7).
+/// It is not a field, so a script can neither read nor set it. The collector
+/// calls `mark` when it traces the instance and `destroy` exactly once, when it
+/// sweeps it or at `Context` teardown. Both may live in a compiled cup.
+pub const Native = struct {
+    ptr: *anyopaque,
+    mark: *const fn (*Context, *anyopaque) callconv(.c) void,
+    destroy: *const fn (*Context, *anyopaque) callconv(.c) void,
+};
+const Instance = struct { type: Value, fields: std.StringHashMapUnmanaged(Value) = .empty, native: ?Native = null };
 const Closure = struct { code: Code, parent: *Env, params: []Parameter };
 const Lick = struct { name: Value, attributes: Value, inner: Value };
 const File = struct {
@@ -307,6 +310,37 @@ pub const Frame = struct {
 };
 
 const Map = std.StringHashMapUnmanaged(Value);
+/// What belongs to one evaluation and not to the whole program: a scheduler
+/// that switches stacks saves and restores it as one value
+/// (`Context.saveEvaluation`). Each field is the `Context` field of the same
+/// name, so new per-evaluation state only has to be listed here.
+pub const Evaluation = struct {
+    globals: *Map,
+    home: ?*Object,
+    depth: usize,
+    pull_depth: usize,
+    expression_depth: usize,
+    eval_depth: usize,
+    line: usize,
+    column: usize,
+    source: ?[]const u8,
+    recording: ?*Module,
+    loading: [32][]const u8,
+    load_depth: usize,
+
+    /// The start of an evaluation on a stack of its own: the same globals,
+    /// home and source site, nothing nested and no module loading.
+    pub fn fresh(from: Evaluation) Evaluation {
+        var result = from;
+        result.depth = 0;
+        result.pull_depth = 0;
+        result.expression_depth = 0;
+        result.eval_depth = 0;
+        result.recording = null;
+        result.load_depth = 0;
+        return result;
+    }
+};
 /// The active globals state: which cup is active and the map it makes active.
 const Home = struct { cup: ?*Object, map: *Map };
 
@@ -320,6 +354,9 @@ pub const Context = struct {
     threshold: usize = 512,
     depth: usize = 0,
     pull_depth: usize = 0,
+    /// The interpreter's nesting counters.
+    expression_depth: usize = 0,
+    eval_depth: usize = 0,
     /// The ACTIVE globals map (plans/binding.md §7): the program map, or a cup's
     /// map while that cup's code executes. `init` points it at `program_map`;
     /// only `enterHome`/`leaveHome` repoint it.
@@ -331,6 +368,12 @@ pub const Context = struct {
     recording: ?*Module = null,
     loading: [32][]const u8 = undefined,
     load_depth: usize = 0,
+    /// The paths any evaluation is loading right now; the keys are the
+    /// loaders' own. `loading` is the current evaluation's part of it.
+    in_flight: std.StringHashMapUnmanaged(void) = .empty,
+    /// Installed by a cup that runs several evaluations: return once the other
+    /// one may have finished loading the path. A C-ABI status, like a callback.
+    load_wait: ?*const fn (*Context, [*]const u8, usize) callconv(.c) c_int = null,
     /// Startup snapshot of the program map that seeds every fresh cup map.
     seed: ?*std.StringHashMapUnmanaged(Value) = null,
     modules: std.StringHashMapUnmanaged(Value) = .empty,
@@ -398,7 +441,38 @@ pub const Context = struct {
         ctx.seed = seed;
     }
 
-    fn isLoading(ctx: *Context, path: []const u8) bool {
+    pub fn saveEvaluation(ctx: *const Context) Evaluation {
+        var result: Evaluation = undefined;
+        inline for (comptime std.meta.fieldNames(Evaluation)) |name| @field(result, name) = @field(ctx, name);
+        return result;
+    }
+
+    pub fn restoreEvaluation(ctx: *Context, saved: Evaluation) void {
+        inline for (comptime std.meta.fieldNames(Evaluation)) |name| @field(ctx, name) = @field(saved, name);
+    }
+
+    /// Wait while another evaluation is loading `path`; the caller then looks
+    /// in the cache again, and loads the path itself if that load failed. A
+    /// path on this evaluation's own stack is left for the cycle check.
+    pub fn awaitLoad(ctx: *Context, path: []const u8) Failure!void {
+        const wait = ctx.load_wait orelse return;
+        while (ctx.in_flight.contains(path) and !ctx.isLoading(path)) try ctx.fromStatus(wait(ctx, path.ptr, path.len));
+    }
+
+    /// The error behind a callback's C-ABI status; the diagnostic it supplied
+    /// stays in `message`.
+    fn fromStatus(ctx: *Context, code: c_int) Failure!void {
+        return switch (code) {
+            0 => {},
+            1 => error.Runtime,
+            2 => error.Cancelled,
+            3 => error.Io,
+            4 => error.OutOfMemory,
+            else => ctx.failFmt("compiled cup callback failed with status {d}", .{code}),
+        };
+    }
+
+    pub fn isLoading(ctx: *Context, path: []const u8) bool {
         for (ctx.loading[0..ctx.load_depth]) |active| if (eql(u8, path, active)) return true;
         return false;
     }
@@ -519,6 +593,7 @@ pub const Context = struct {
                     if (k.requires) |names| for (names) |name| ctx.mark(name);
                 },
                 .instance => |*instance| {
+                    if (instance.native) |native| native.mark(ctx, native.ptr);
                     ctx.mark(instance.type);
                     ctx.markMap(&instance.fields);
                 },
@@ -588,7 +663,10 @@ pub const Context = struct {
                 k.mixins.deinit(ctx.a);
                 if (k.requires) |names| ctx.a.free(names);
             },
-            .instance => |*inst| inst.fields.deinit(ctx.a),
+            .instance => |*inst| {
+                if (inst.native) |native| native.destroy(ctx, native.ptr);
+                inst.fields.deinit(ctx.a);
+            },
             // A cup owns its globals map unless it wraps a bare load, in which
             // case the map is the program map. Export names and the local table
             // are owned by the module record and released with it; an export
@@ -609,7 +687,7 @@ pub const Context = struct {
             },
             .tui, .lick, .bound, .relational_mixin, .directory, .path, .cli_mixin, .command_stream, .command_adapter => {},
             .process => |state| if (state.controlled) |controlled| {
-                controlled.cancel(ctx.a);
+                controlled.release(ctx.a);
                 ctx.a.destroy(controlled);
             },
         }
@@ -618,6 +696,7 @@ pub const Context = struct {
 
     fn deinit(ctx: *Context) void {
         ctx.program_map.deinit(ctx.a);
+        ctx.in_flight.deinit(ctx.a);
         ctx.modules.deinit(ctx.a);
         ctx.cups.deinit(ctx.a);
         // Objects go before the records: a cup releases its own map and only
@@ -810,7 +889,7 @@ fn loadedRecord(ctx: *Context, path: []const u8) Failure!*Module {
 fn runUnit(ctx: *Context, body: Code, path: []const u8, meta: UnitMeta, as_cup: bool) Failure!Value {
     // Same checks, wording and order as the interpreter's loader.
     if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
-    if (ctx.isLoading(path)) return ctx.fail("cyclic source load");
+    if (ctx.isLoading(path) or ctx.in_flight.contains(path)) return ctx.fail("cyclic source load");
 
     const record = try ctx.a.create(Module);
     errdefer record.release(ctx.a);
@@ -839,6 +918,8 @@ fn runUnit(ctx: *Context, body: Code, path: []const u8, meta: UnitMeta, as_cup: 
     roots.push(ctx);
     defer roots.pop(ctx);
 
+    try ctx.in_flight.put(ctx.a, record.path, {});
+    defer _ = ctx.in_flight.remove(record.path);
     ctx.loading[ctx.load_depth] = record.path;
     ctx.load_depth += 1;
     defer ctx.load_depth -= 1;
@@ -866,12 +947,14 @@ fn runUnit(ctx: *Context, body: Code, path: []const u8, meta: UnitMeta, as_cup: 
 }
 
 pub fn runBare(ctx: *Context, body: Code, path: []const u8, meta: UnitMeta) Failure!Value {
+    try ctx.awaitLoad(path);
     if (ctx.records.get(path)) |record| return record.result;
     if (ctx.modules.get(path)) |result| return result;
     return runUnit(ctx, body, path, meta, false);
 }
 
 pub fn runCup(ctx: *Context, body: Code, path: []const u8, meta: UnitMeta) Failure!Value {
+    try ctx.awaitLoad(path);
     if (ctx.records.get(path)) |record| if (record.cup) |owner| return .{ .object = owner };
     if (ctx.cups.get(path)) |cup| return cup;
     // First-load rule: a path that already ran bare is wrapped, never re-run.
@@ -971,10 +1054,11 @@ pub fn cupRestrictExports(ctx: *Context, names: []const []const u8) Failure!void
 /// `init` with the fresh cup as the active home, and never `dlclose`s: native
 /// function pointers stored in live closures must stay valid for the process.
 pub fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
+    try ctx.awaitLoad(path);
     if (ctx.cups.get(path)) |cup| return cup;
     if (ctx.records.get(path)) |record| if (record.cup) |owner| return .{ .object = owner };
     if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
-    if (ctx.isLoading(path)) return ctx.fail("cyclic source load");
+    if (ctx.isLoading(path) or ctx.in_flight.contains(path)) return ctx.fail("cyclic source load");
 
     const terminated = try ctx.a.dupeSentinel(u8, path, 0);
     defer ctx.a.free(terminated);
@@ -1020,6 +1104,8 @@ pub fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
     roots.push(ctx);
     defer roots.pop(ctx);
 
+    try ctx.in_flight.put(ctx.a, record.path, {});
+    defer _ = ctx.in_flight.remove(record.path);
     ctx.loading[ctx.load_depth] = record.path;
     ctx.load_depth += 1;
     defer ctx.load_depth -= 1;
@@ -1054,6 +1140,7 @@ pub fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
 /// compiled-cup loader's cup setup: fresh seeded map, cup as active home,
 /// `register` runs under a fresh cup scope, nothing is cached on failure.
 pub fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
+    try ctx.awaitLoad(name);
     if (ctx.cups.get(name)) |cup| return cup;
     if (ctx.records.get(name)) |record| if (record.cup) |owner| return .{ .object = owner };
     const registry = ctx.static_cups orelse return ctx.failFmt("static cup '{s}' is not registered", .{name});
@@ -1066,7 +1153,7 @@ pub fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
     }
     const register = register_fn orelse return ctx.failFmt("static cup '{s}' is not registered", .{name});
     if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
-    if (ctx.isLoading(name)) return ctx.fail("cyclic source load");
+    if (ctx.isLoading(name) or ctx.in_flight.contains(name)) return ctx.fail("cyclic source load");
 
     const record = try ctx.a.create(Module);
     errdefer record.release(ctx.a);
@@ -1087,6 +1174,8 @@ pub fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
     roots.push(ctx);
     defer roots.pop(ctx);
 
+    try ctx.in_flight.put(ctx.a, record.path, {});
+    defer _ = ctx.in_flight.remove(record.path);
     ctx.loading[ctx.load_depth] = record.path;
     ctx.load_depth += 1;
     defer ctx.load_depth -= 1;
@@ -1300,6 +1389,19 @@ pub fn getPath(value: Value, name: []const u8) Value {
     }
     if (!is(value, .instance)) return .nil;
     return value.object.payload.instance.fields.get(name) orelse .nil;
+}
+
+/// The native part of an instance, or null.
+pub fn nativeOf(value: Value) ?Native {
+    return if (is(value, .instance)) value.object.payload.instance.native else null;
+}
+
+/// Hand `native` to an instance, which owns it from here on. When this fails
+/// nothing was taken over and the state is still the caller's.
+pub fn setNative(ctx: *Context, value: Value, native: Native) Failure!void {
+    if (!is(value, .instance)) return ctx.fail("native state requires an object");
+    if (value.object.payload.instance.native != null) return ctx.fail("object already has native state");
+    value.object.payload.instance.native = native;
 }
 
 pub fn setPath(ctx: *Context, value: Value, name: []const u8, field: Value) Failure!void {
@@ -3811,6 +3913,56 @@ test "frames and roots unlink anywhere on the chain" {
     try testing.expect(parked.env.values[0].object.payload == .instance);
     parked.pop(&ctx);
     try testing.expect(ctx.frames == null);
+}
+
+const NativeProbe = struct {
+    held: Value = .nil,
+    destroyed: usize = 0,
+
+    fn mark(ctx: *Context, ptr: *anyopaque) callconv(.c) void {
+        const probe: *NativeProbe = @ptrCast(@alignCast(ptr));
+        ctx.mark(probe.held);
+    }
+
+    fn destroy(_: *Context, ptr: *anyopaque) callconv(.c) void {
+        const probe: *NativeProbe = @ptrCast(@alignCast(ptr));
+        probe.destroyed += 1;
+    }
+};
+
+test "an instance's native part marks while it lives and is destroyed once" {
+    var ctx = Context{ .a = testing.allocator };
+    try ctx.init();
+    var swept: NativeProbe = .{};
+    var kept: NativeProbe = .{};
+    {
+        defer ctx.deinit();
+        var roots_values = [_]Value{ .nil, .nil };
+        var roots: Roots = .{ .values = &roots_values };
+        roots.push(&ctx);
+        defer roots.pop(&ctx);
+        const object_class = ctx.kinds[@backingInt(Kind.Object)];
+        for ([_]*NativeProbe{ &swept, &kept }, &roots_values) |probe, *slot| {
+            slot.* = .{ .object = try ctx.object(.{ .instance = .{ .type = object_class } }) };
+            probe.held = try copyText(&ctx, "held");
+            try setNative(&ctx, slot.*, .{ .ptr = probe, .mark = NativeProbe.mark, .destroy = NativeProbe.destroy });
+        }
+        try testing.expectError(error.Runtime, setNative(&ctx, roots_values[0], nativeOf(roots_values[0]).?));
+        ctx.collect();
+        try testing.expectEqualStrings("held", text(swept.held).?);
+        try testing.expectEqual(@as(usize, 0), swept.destroyed);
+        roots_values[0] = .nil;
+        const before = ctx.count;
+        ctx.collect();
+        // The instance and the text only its native part reached.
+        try testing.expectEqual(before - 2, ctx.count);
+        try testing.expectEqual(@as(usize, 1), swept.destroyed);
+        ctx.collect();
+        try testing.expectEqual(@as(usize, 1), swept.destroyed);
+        try testing.expectEqual(@as(usize, 0), kept.destroyed);
+    }
+    try testing.expectEqual(@as(usize, 1), swept.destroyed);
+    try testing.expectEqual(@as(usize, 1), kept.destroyed);
 }
 
 test "pollMany batches by children, not by descriptors" {

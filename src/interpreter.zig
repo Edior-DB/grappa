@@ -17,10 +17,6 @@ pub const State = struct {
     check_literals: bool = false,
     /// What check mode has to say about a source that binds.
     warnings: []const binder.Warning = &.{},
-    eval_depth: usize = 0,
-    expression_depth: usize = 0,
-    active_modules: [32][]const u8 = undefined,
-    module_depth: usize = 0,
     eval_cache: std.StringHashMapUnmanaged(rt.Code) = .empty,
     module_aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
 
@@ -66,9 +62,9 @@ pub const State = struct {
 
     fn evalSource(opaque_state: *anyopaque, ctx: *rt.Context, source: []const u8) rt.Failure!Value {
         const s: *State = @ptrCast(@alignCast(opaque_state));
-        if (s.eval_depth == 32) return ctx.fail("eval nesting is too deep");
-        s.eval_depth += 1;
-        defer s.eval_depth -= 1;
+        if (ctx.eval_depth == 32) return ctx.fail("eval nesting is too deep");
+        ctx.eval_depth += 1;
+        defer ctx.eval_depth -= 1;
         const origin = ctx.source orelse "<eval>";
         // The origin also determines where relative loads inside eval resolve.
         const key = try std.mem.concat(ctx.a, u8, &.{ origin, "\x00", source });
@@ -102,19 +98,17 @@ pub const State = struct {
         }
         const source = (s.read(temporary, origin, name) catch |err|
             return sourceError(ctx, .{}, err)) orelse return ctx.fail("could not load Grappa source");
+        try ctx.awaitLoad(source.path);
         if (rt.isLoaded(ctx, source.path)) {
             const cached = ctx.modules.get(source.path) orelse return ctx.fail("source is not loaded");
             try s.module_aliases.put(s.a, try s.a.dupe(u8, alias), try s.a.dupe(u8, source.path));
             return cached;
         }
-        if (s.module_depth == s.active_modules.len) return ctx.fail("source load nesting is too deep");
-        if (s.isLoading(source.path)) return ctx.fail("cyclic source load");
+        if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
+        if (ctx.isLoading(source.path)) return ctx.fail("cyclic source load");
 
         const path = try s.a.dupe(u8, source.path);
         const contents = try s.a.dupe(u8, source.text);
-        s.active_modules[s.module_depth] = path;
-        s.module_depth += 1;
-        defer s.module_depth -= 1;
         var diagnostic: front.Diagnostic = .{};
         const code = s.prepareSource(.{ .path = path, .text = contents }, .bare_load, &diagnostic) catch |err|
             return sourceError(ctx, diagnostic, err);
@@ -139,18 +133,16 @@ pub const State = struct {
         if (try s.compiledCup(temporary, ctx, origin, name, alias)) |loaded| return loaded;
         const source = (s.read(temporary, origin, name) catch |err|
             return sourceError(ctx, .{}, err)) orelse return ctx.fail("could not load Grappa source");
+        try ctx.awaitLoad(source.path);
         if (rt.isLoaded(ctx, source.path)) {
             try s.module_aliases.put(s.a, try s.a.dupe(u8, alias), try s.a.dupe(u8, source.path));
             return rt.wrapCup(ctx, source.path, .{});
         }
-        if (s.module_depth == s.active_modules.len) return ctx.fail("source load nesting is too deep");
-        if (s.isLoading(source.path)) return ctx.fail("cyclic source load");
+        if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
+        if (ctx.isLoading(source.path)) return ctx.fail("cyclic source load");
 
         const path = try s.a.dupe(u8, source.path);
         const contents = try s.a.dupe(u8, source.text);
-        s.active_modules[s.module_depth] = path;
-        s.module_depth += 1;
-        defer s.module_depth -= 1;
         var diagnostic: front.Diagnostic = .{};
         const code = s.prepareSource(.{ .path = path, .text = contents }, .cup, &diagnostic) catch |err|
             return sourceError(ctx, diagnostic, err);
@@ -168,13 +160,6 @@ pub const State = struct {
         const path = try s.a.dupe(u8, resolved);
         try s.module_aliases.put(s.a, try s.a.dupe(u8, alias), path);
         return try rt.loadCompiledCup(ctx, path);
-    }
-
-    fn isLoading(s: *State, path: []const u8) bool {
-        for (s.active_modules[0..s.module_depth]) |active| {
-            if (std.mem.eql(u8, path, active)) return true;
-        }
-        return false;
     }
 };
 
@@ -265,13 +250,12 @@ const Evaluator = struct {
 
     fn expression(e: *Evaluator, node: *Node) Flow!Value {
         const ctx = e.ctx;
-        const state = e.unit.state;
-        if (state.expression_depth == 2048) {
+        if (ctx.expression_depth == 2048) {
             e.site(node);
             return ctx.fail("expression evaluation depth exceeded");
         }
-        state.expression_depth += 1;
-        defer state.expression_depth -= 1;
+        ctx.expression_depth += 1;
+        defer ctx.expression_depth -= 1;
         // A subexpression can run a closure and reach a GC checkpoint.
         var temp: [3]Value = @splat(.nil);
         var roots: rt.Roots = .{ .values = &temp };

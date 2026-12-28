@@ -89,6 +89,8 @@ pub const Pool = struct {
                 // A member whose child has reaped and closed every stream is
                 // finished; `wait` then collects its result without blocking.
                 if (cli.finished(invocation)) {
+                    // A recorded failure is raised once; the member is done.
+                    if (invocation.child.fault != null) slot.done = true;
                     const result = try invocation.wait(ctx);
                     slot.done = true;
                     return result;

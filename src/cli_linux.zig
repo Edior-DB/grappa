@@ -272,11 +272,20 @@ pub const Child = struct {
     captured: [2]bool,
     limit: usize,
     deadline: ?i64,
+    /// Why `pollManyIsolated` stopped this child: an owned copy of the
+    /// diagnostic, which every later wait raises.
+    fault: ?[]u8 = null,
 
     pub fn closeStream(child: *Child, a: std.mem.Allocator, channel: Channel) void {
         const index = @backingInt(channel);
         closeFd(&child.fds[index]);
         if (channel != .stdin) child.buffers[index - 1].clear(a);
+    }
+
+    /// Stop the child and keep `message` as the reason.
+    fn abandon(child: *Child, ctx: *Context, message: []const u8) Failure!void {
+        child.cancel(ctx.a);
+        child.fault = try ctx.a.dupe(u8, message);
     }
 
     pub fn cancel(child: *Child, a: std.mem.Allocator) void {
@@ -416,6 +425,8 @@ pub const Child = struct {
     }
 
     pub fn wait(child: *Child, ctx: *Context, format: ?cli.Format) Failure!Value {
+        // Copied: the process may be swept while the diagnostic is in flight.
+        if (child.fault) |message| return ctx.failFmt("{s}", .{message});
         closeFd(&child.fds[0]);
         errdefer child.cancel(ctx.a);
         if (child.status == null and child.pid < 0) return ctx.fail("command exit status is unavailable");
@@ -437,8 +448,25 @@ const batch_children = 128;
 /// status, waiting up to `timeout_ms` (0 or less: do not wait). Several
 /// children advance together, where one poll per child would wait 25 ms
 /// for each (plans/fibers-async.md R.2, change 3). Stdin is not written
-/// here; a child's own `step` does that.
+/// here; a child's own `step` does that. A failure servicing any child is
+/// the caller's.
 pub fn pollMany(children: []const *Child, ctx: *Context, timeout_ms: i32) Failure!void {
+    return pollChildren(children, ctx, timeout_ms, false);
+}
+
+/// `pollMany` for children that belong to different waiters: a failure
+/// servicing one stops that child and is recorded on it (`Child.fault`).
+/// Cancellation and a failure of `poll` itself still reach the caller.
+pub fn pollManyIsolated(children: []const *Child, ctx: *Context, timeout_ms: i32) Failure!void {
+    return pollChildren(children, ctx, timeout_ms, true);
+}
+
+fn serviceFailed(child: *Child, ctx: *Context, err: Failure, isolate: bool) Failure!void {
+    if (!isolate or err == error.Cancelled) return err;
+    try child.abandon(ctx, if (err == error.OutOfMemory) "out of memory" else ctx.message);
+}
+
+fn pollChildren(children: []const *Child, ctx: *Context, timeout_ms: i32, isolate: bool) Failure!void {
     var cursor: usize = 0;
     var first = true;
     while (cursor < children.len) {
@@ -449,8 +477,15 @@ pub fn pollMany(children: []const *Child, ctx: *Context, timeout_ms: i32) Failur
         while (cursor < children.len and batched < batch_children) : (cursor += 1) {
             batched += 1;
             const child = children[cursor];
-            try checkProgress(ctx, child.deadline);
-            if (child.status == null) child.status = try tryWait(ctx, &child.pid);
+            if (child.fault != null) continue;
+            checkProgress(ctx, child.deadline) catch |err| {
+                try serviceFailed(child, ctx, err, isolate);
+                continue;
+            };
+            if (child.status == null) child.status = tryWait(ctx, &child.pid) catch |err| {
+                try serviceFailed(child, ctx, err, isolate);
+                continue;
+            };
             for (1..3) |index| {
                 if (child.fds[index] < 0) continue;
                 watched[count] = .{ .fd = child.fds[index], .events = posix.POLL.IN, .revents = 0 };
@@ -464,8 +499,9 @@ pub fn pollMany(children: []const *Child, ctx: *Context, timeout_ms: i32) Failur
         } else {
             _ = posix.poll(watched[0..count], wait) catch return ctx.fail("could not poll command streams");
             for (watched[0..count], owners[0..count]) |fd, owner| {
-                if (fd.revents == 0) continue;
-                _ = try owner.child.drain(ctx, owner.index, fd.revents, null);
+                if (fd.revents == 0 or owner.child.fault != null) continue;
+                _ = owner.child.drain(ctx, owner.index, fd.revents, null) catch |err|
+                    try serviceFailed(owner.child, ctx, err, isolate);
             }
         }
         first = false;

@@ -59,22 +59,12 @@ pub fn grappa_ext_register(ctx: *rt.Context) rt.Failure!void {
     return register(ctx);
 }
 
-/// The evaluation-bound state: everything a running task must not see from the
-/// script's stack (or another task), saved and restored around every switch.
-const Eval = struct {
-    globals: @TypeOf(@as(rt.Context, undefined).globals),
-    home: @TypeOf(@as(rt.Context, undefined).home),
-    depth: usize,
-    line: usize,
-    column: usize,
-    source: ?[]const u8,
-    recording: @TypeOf(@as(rt.Context, undefined).recording),
-    load_depth: usize,
-    loading: @TypeOf(@as(rt.Context, undefined).loading),
-};
-
 const State = enum { ready, running, parked, done, failed, cancelled };
-const Wait = union(enum) { task: *Task, process: *cli.Invocation };
+const Wait = union(enum) {
+    task: *Task,
+    process: *cli.Invocation,
+    load: []const u8, // a path another evaluation is loading
+};
 const Wake = enum { event, cancelled };
 
 const Task = struct {
@@ -87,9 +77,12 @@ const Task = struct {
     values: []rt.Value = &.{}, // heap: [callable, handle, result, raise, args...]
     args_len: usize = 0,
     roots: rt.Roots = .{}, // .values = the slice above; pushed at spawn, popped at publish
+    rooted: bool = false, // whether `roots` is on the chain
     waiting: std.ArrayListUnmanaged(Wait) = .empty, // what a parked task awaits; reset at each park
-    saved: Eval = undefined,
-    message: []const u8 = "", // heap copy of the diagnostic
+    saved: rt.Evaluation = undefined,
+    message: []const u8 = "", // the diagnostic
+    owns_message: bool = false, // a heap copy, not a literal
+    visited: u64 = 0, // the last `leadsBack` walk that saw this task
     cancelled: bool = false, // this task's own await park answered .cancelled
     raising: bool = false,
     line: usize = 0,
@@ -100,45 +93,19 @@ const Task = struct {
 
 const Scheduler = struct {
     home: fiber.Context = undefined,
-    home_eval: Eval = undefined,
+    home_eval: rt.Evaluation = undefined,
     current: ?*Task = null, // the fiber that is running, null on the script's stack
     ready_head: ?*Task = null,
     ready_tail: ?*Task = null,
     parked: std.ArrayListUnmanaged(*Task) = .empty,
-    tasks: std.ArrayListUnmanaged(*Task) = .empty, // every task; the handle's `id` indexes it
     free_stacks: std.ArrayListUnmanaged([]align(page) u8) = .empty,
     kept: [2]rt.Value = .{ .nil, .nil }, // the Async class, then the sentinel
     roots: rt.Roots = .{}, // .values = &kept; linked for the process lifetime
     ctx: ?*rt.Context = null,
+    walk: u64 = 0,
 };
 
 var sched: Scheduler = .{};
-
-fn saveEval(ctx: *rt.Context) Eval {
-    return .{
-        .globals = ctx.globals,
-        .home = ctx.home,
-        .depth = ctx.depth,
-        .line = ctx.line,
-        .column = ctx.column,
-        .source = ctx.source,
-        .recording = ctx.recording,
-        .load_depth = ctx.load_depth,
-        .loading = ctx.loading,
-    };
-}
-
-fn restoreEval(ctx: *rt.Context, eval: Eval) void {
-    ctx.globals = eval.globals;
-    ctx.home = eval.home;
-    ctx.depth = eval.depth;
-    ctx.line = eval.line;
-    ctx.column = eval.column;
-    ctx.source = eval.source;
-    ctx.recording = eval.recording;
-    ctx.load_depth = eval.load_depth;
-    ctx.loading = eval.loading;
-}
 
 fn register(ctx: *rt.Context) rt.Failure!void {
     if (sched.ctx != null) return;
@@ -176,6 +143,7 @@ fn register(ctx: *rt.Context) rt.Failure!void {
     try rt.define(ctx, ctx.lobby, "await", try rt.makeClosure(ctx, .{ .external = awaitBody }, env, &await_params));
     try rt.define(ctx, ctx.lobby, "cancel", try rt.makeClosure(ctx, .{ .external = cancelBody }, env, &cancel_params));
     try rt.define(ctx, ctx.lobby, "pause", try rt.makeClosure(ctx, .{ .external = pauseBody }, env, &pause_params));
+    ctx.load_wait = loadWait;
     sched.ctx = ctx;
 }
 
@@ -191,8 +159,6 @@ fn setHandleFields(ctx: *rt.Context, handle: rt.Value) rt.Failure!void {
     try rt.setPath(ctx, handle, "done", .{ .boolean = false });
     try rt.setPath(ctx, handle, "result", .nil);
     try rt.setPath(ctx, handle, "error", .nil);
-    try rt.setPath(ctx, handle, "id", .{ .integer = 0 });
-    try rt.setPath(ctx, handle, "raise", .nil);
 }
 
 fn asyncBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]const rt.Value, args_len: usize, out: *rt.Value) callconv(.c) c_int {
@@ -213,6 +179,39 @@ fn cancelBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]co
 fn pauseBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]const rt.Value, args_len: usize, out: *rt.Value) callconv(.c) c_int {
     out.* = pauseStart(ctx, args_ptr[0..args_len]) catch |err| return rt.status(err);
     return 0;
+}
+
+/// `Context.load_wait`: let the other evaluations run until the one loading
+/// this path may be done with it.
+fn loadWait(ctx: *rt.Context, path: [*]const u8, len: usize) callconv(.c) c_int {
+    waitOn(ctx, &.{.{ .load = path[0..len] }}) catch |err| return rt.status(err);
+    return 0;
+}
+
+// ---- The handle's native part ----
+
+/// The collector reached a handle: its task's values live as long as it does,
+/// whatever a script writes into the fields.
+fn markTask(ctx: *rt.Context, ptr: *anyopaque) callconv(.c) void {
+    const task: *Task = @ptrCast(@alignCast(ptr));
+    for (task.values) |value| ctx.mark(value);
+    // A task not finished yet goes back into its home.
+    if (task.saved.home) |home| ctx.mark(.{ .object = home });
+}
+
+/// The handle is gone. Only teardown reaches a task that has not finished (its
+/// roots keep the handle alive until then); nothing runs it afterwards.
+fn destroyTask(ctx: *rt.Context, ptr: *anyopaque) callconv(.c) void {
+    const task: *Task = @ptrCast(@alignCast(ptr));
+    if (task.rooted) task.roots.pop(ctx);
+    if (task.owns_message) {
+        // `await` lends the context this text; do not leave it dangling.
+        if (ctx.message.ptr == task.message.ptr) ctx.message = "";
+        heap.free(task.message);
+    }
+    task.waiting.deinit(heap);
+    heap.free(task.values);
+    heap.destroy(task);
 }
 
 // ---- Argument helpers ----
@@ -266,8 +265,11 @@ fn dequeue() ?*Task {
     return task;
 }
 
+/// `values` are the task's from here, or freed on failure.
 fn spawnTask(ctx: *rt.Context, timer: bool, values: []rt.Value, args_len: usize, deadline: i128) rt.Failure!rt.Value {
+    errdefer heap.free(values);
     const task = try heap.create(Task);
+    errdefer heap.destroy(task);
     task.* = .{
         .kind = if (timer) .timer else .call,
         .deadline = deadline,
@@ -277,23 +279,18 @@ fn spawnTask(ctx: *rt.Context, timer: bool, values: []rt.Value, args_len: usize,
 
     task.roots = .{ .values = task.values };
     task.roots.push(ctx);
-    task.saved = saveEval(ctx);
+    task.rooted = true;
+    errdefer task.roots.pop(ctx);
+    task.saved = ctx.saveEvaluation().fresh();
 
-    const mapping = takeStack(ctx) catch |err| {
-        task.roots.pop(ctx);
-        return err;
-    };
+    const mapping = try takeStack(ctx);
     task.map = mapping;
-    errdefer {
-        task.roots.pop(ctx);
-        sched.free_stacks.append(heap, mapping) catch {};
-    }
+    errdefer sched.free_stacks.append(heap, mapping) catch {};
 
     const handle = try rt.call(ctx, sched.kept[0], .nil, &.{});
     values[1] = handle;
-    const id: i64 = @intCast(sched.tasks.items.len);
-    try rt.setPath(ctx, handle, "id", .{ .integer = id });
-    try sched.tasks.append(heap, task);
+    // The last step that can fail: from here the handle owns the task.
+    try rt.setNative(ctx, handle, .{ .ptr = task, .mark = markTask, .destroy = destroyTask });
 
     const top = @intFromPtr(mapping.ptr) + mapping.len;
     task.ctx = .{ .rsp = top - 8, .rbp = @intFromPtr(task), .rip = @intFromPtr(&entryStub) };
@@ -309,7 +306,6 @@ fn asyncStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
     if (!rt.is(work, .closure) and !rt.is(work, .bound)) return ctx.fail("async expects a callable");
     const args_len = count - 1;
     const values = try heap.alloc(rt.Value, 4 + args_len);
-    errdefer heap.free(values);
     values[0] = work;
     values[1] = .nil;
     values[2] = .nil;
@@ -339,7 +335,6 @@ fn pauseStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
     const now = nowNs();
     const deadline = if (delay_ns > never - now) never - 1 else now + delay_ns;
     const values = try heap.alloc(rt.Value, 4);
-    errdefer heap.free(values);
     values[0] = .nil;
     values[1] = .nil;
     values[2] = .nil;
@@ -402,7 +397,12 @@ fn fail(task: *Task) void {
         task.state = .cancelled;
         return;
     }
-    task.message = if (ctx.message.len != 0) heap.dupe(u8, ctx.message) catch "out of memory" else "task failed";
+    if (ctx.message.len == 0) {
+        task.message = "task failed";
+    } else if (heap.dupe(u8, ctx.message)) |copy| {
+        task.message = copy;
+        task.owns_message = true;
+    } else |_| task.message = "out of memory";
     task.values[3] = ctx.raise_value;
     task.raising = ctx.raising;
     task.line = ctx.line;
@@ -414,25 +414,25 @@ fn fail(task: *Task) void {
 fn park(task: *Task, deadline: i128) Wake {
     const ctx = sched.ctx.?;
     task.deadline = deadline;
-    task.saved = saveEval(ctx);
+    task.saved = ctx.saveEvaluation();
     task.state = .parked;
     _ = fiber.contextSwitch(&.{ .old = &task.ctx, .new = &sched.home });
-    restoreEval(ctx, task.saved);
+    ctx.restoreEvaluation(task.saved);
     return if (task.cancel_requested) .cancelled else .event;
 }
 
 fn enter(ctx: *rt.Context, task: *Task) rt.Failure!void {
     task.state = .running;
     sched.current = task;
-    sched.home_eval = saveEval(ctx);
-    restoreEval(ctx, task.saved);
+    sched.home_eval = ctx.saveEvaluation();
+    ctx.restoreEvaluation(task.saved);
     _ = fiber.contextSwitch(&.{ .old = &sched.home, .new = &task.ctx });
     sched.current = null;
-    restoreEval(ctx, sched.home_eval);
+    ctx.restoreEvaluation(sched.home_eval);
     switch (task.state) {
         .parked => {
             sched.parked.append(heap, task) catch {
-                task.message = "out of memory";
+                task.message = "out of memory"; // the task parked, so it owns none yet
                 task.state = .failed;
                 publish(ctx, task) catch {};
             };
@@ -444,31 +444,27 @@ fn enter(ctx: *rt.Context, task: *Task) rt.Failure!void {
 
 fn publish(ctx: *rt.Context, task: *Task) rt.Failure!void {
     const handle = task.values[1];
+    // The callable and its arguments are done with; the result stays.
+    task.values[0] = .nil;
+    @memset(task.values[4..], .nil);
     try rt.setPath(ctx, handle, "done", .{ .boolean = true });
     switch (task.state) {
         .done => try rt.setPath(ctx, handle, "result", task.values[2]),
-        .failed => {
-            try rt.setPath(ctx, handle, "error", try rt.copyText(ctx, task.message));
-            try rt.setPath(ctx, handle, "raise", task.values[3]);
-        },
+        .failed => try rt.setPath(ctx, handle, "error", try rt.copyText(ctx, task.message)),
         .cancelled => try rt.setPath(ctx, handle, "error", try rt.copyText(ctx, "task cancelled")),
         else => unreachable,
     }
     task.roots.pop(ctx);
+    task.rooted = false;
     try sched.free_stacks.append(heap, task.map);
 }
 
 // ---- Awaiting ----
 
 fn taskOf(value: rt.Value) ?*Task {
-    if (!rt.is(value, .instance)) return null;
-    if (value.object.payload.instance.type != .object) return null;
-    if (sched.kept[0] != .object) return null;
-    if (value.object.payload.instance.type.object != sched.kept[0].object) return null;
-    const id = rt.getPath(value, "id");
-    if (id != .integer) return null;
-    if (id.integer < 0 or id.integer >= @as(i64, @intCast(sched.tasks.items.len))) return null;
-    return sched.tasks.items[@intCast(id.integer)];
+    const native = rt.nativeOf(value) orelse return null;
+    if (native.destroy != &destroyTask) return null;
+    return @ptrCast(@alignCast(native.ptr));
 }
 
 fn waitOf(value: rt.Value) ?Wait {
@@ -492,6 +488,7 @@ fn waitSettled(wait: Wait) bool {
     return switch (wait) {
         .task => |task| taskSettled(task),
         .process => |invocation| processSettled(invocation),
+        .load => |path| !sched.ctx.?.in_flight.contains(path),
     };
 }
 
@@ -500,15 +497,55 @@ fn allWaitsSettled(waits: []const Wait) bool {
     return true;
 }
 
-fn itemSettled(item: rt.Value) bool {
-    if (taskOf(item)) |task| return taskSettled(task);
-    if (cli.controlled(item)) |invocation| return processSettled(invocation);
+/// The parked task that is loading `path`, or null: the script or nobody.
+fn loaderOf(path: []const u8) ?*Task {
+    for (sched.parked.items) |task| {
+        for (task.saved.loading[0..task.saved.load_depth]) |active| {
+            if (std.mem.eql(u8, active, path)) return task;
+        }
+    }
+    return null;
+}
+
+/// Whether waiting for `waits` is waiting for `current` itself: follow what
+/// each awaited task awaits, looking at every task once.
+fn leadsBack(waits: []const Wait, current: *Task) rt.Failure!bool {
+    var pending: std.ArrayListUnmanaged(Wait) = .empty;
+    defer pending.deinit(heap);
+    try pending.appendSlice(heap, waits);
+    sched.walk += 1;
+    while (pending.pop()) |wait| {
+        const task = switch (wait) {
+            .task => |task| task,
+            // The running task's own stack is the live context's, not a saved one.
+            .load => |path| if (sched.ctx.?.isLoading(path)) current else loaderOf(path) orelse continue,
+            .process => continue,
+        };
+        if (task == current) return true;
+        // A settled, woken or cancelled task is going to run again.
+        if (task.visited == sched.walk or task.state != .parked or task.cancel_requested) continue;
+        task.visited = sched.walk;
+        try pending.appendSlice(heap, task.waiting.items);
+    }
     return false;
 }
 
-fn itemsSettled(items: []const rt.Value) bool {
-    for (items) |item| if (!itemSettled(item)) return false;
-    return true;
+const never_finishes = "await would never finish";
+
+/// Run the scheduler (on the script's stack) or park the running task until
+/// `waits` may have settled.
+fn waitOn(ctx: *rt.Context, waits: []const Wait) rt.Failure!void {
+    const current = sched.current orelse return tick(ctx, waits);
+    if (!current.cancel_requested and try leadsBack(waits, current)) return ctx.fail(never_finishes);
+    current.waiting.clearRetainingCapacity();
+    try current.waiting.appendSlice(heap, waits);
+    const wake = park(current, never);
+    // The pointers are only good while the awaiting frame holds them.
+    current.waiting.clearRetainingCapacity();
+    if (wake == .cancelled) {
+        current.cancelled = true;
+        return error.Cancelled;
+    }
 }
 
 fn isTuple(value: rt.Value) bool {
@@ -550,20 +587,7 @@ fn awaitValues(ctx: *rt.Context, items: []const rt.Value) rt.Failure!rt.Value {
     for (items, 0..) |item, index| {
         waits[index] = waitOf(item) orelse return ctx.fail("await expects a task or a controlled process");
     }
-    while (true) {
-        if (allWaitsSettled(waits)) break;
-        if (sched.current == null) {
-            try tick(ctx, items);
-        } else {
-            const current = sched.current.?;
-            current.waiting.clearRetainingCapacity();
-            try current.waiting.appendSlice(heap, waits);
-            if (park(current, never) == .cancelled) {
-                current.cancelled = true;
-                return error.Cancelled;
-            }
-        }
-    }
+    while (!allWaitsSettled(waits)) try waitOn(ctx, waits);
     if (items.len == 1) return resolveWait(ctx, waits[0]);
     const out = try rt.list(ctx);
     var kept = [_]rt.Value{out};
@@ -586,6 +610,7 @@ fn resolveWait(ctx: *rt.Context, wait: Wait) rt.Failure!rt.Value {
             else => unreachable,
         },
         .process => |invocation| try invocation.wait(ctx),
+        .load => unreachable, // only `loadWait` waits for one
     };
 }
 
@@ -615,11 +640,12 @@ fn addUnique(batch: *[128]*cli.Invocation, count: *usize, overflow: *std.ArrayLi
     try overflow.append(heap, invocation);
 }
 
-fn tick(ctx: *rt.Context, items: []const rt.Value) rt.Failure!void {
+/// Run tasks until `goal` is settled, on the script's stack.
+fn tick(ctx: *rt.Context, goal: []const Wait) rt.Failure!void {
     while (true) {
         try ctx.checkpoint();
         while (dequeue()) |task| try enter(ctx, task);
-        if (itemsSettled(items)) return;
+        if (allWaitsSettled(goal)) return;
         const now = nowNs();
         var nearest: i128 = never;
         var index: usize = 0;
@@ -642,16 +668,21 @@ fn tick(ctx: *rt.Context, items: []const rt.Value) rt.Failure!void {
         var process_count: usize = 0;
         var overflow: std.ArrayListUnmanaged(*cli.Invocation) = .empty;
         defer overflow.deinit(heap);
-        for (items) |item| {
-            if (cli.controlled(item)) |invocation| try addUnique(&batch, &process_count, &overflow, invocation);
-        }
+        for (goal) |wait| switch (wait) {
+            .process => |invocation| if (!processSettled(invocation))
+                try addUnique(&batch, &process_count, &overflow, invocation),
+            .task, .load => {},
+        };
         for (sched.parked.items) |task| {
             for (task.waiting.items) |wait| switch (wait) {
-                .process => |invocation| try addUnique(&batch, &process_count, &overflow, invocation),
-                .task => {},
+                .process => |invocation| if (!processSettled(invocation))
+                    try addUnique(&batch, &process_count, &overflow, invocation),
+                .task, .load => {},
             };
         }
         const processes: []const *cli.Invocation = if (overflow.items.len != 0) overflow.items else batch[0..process_count];
+        // No task can run, no timer or child can wake one: sleeping would be forever.
+        if (processes.len == 0 and nearest == never) return ctx.fail(never_finishes);
         const wait_ms: i32 = if (nearest == never) 25 else @intCast(@max(@min(@divTrunc(nearest - now, ms), 25), 1));
         if (processes.len != 0) {
             try cli.pollMany(processes, ctx, wait_ms);
@@ -670,10 +701,7 @@ fn cancelTask(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
     const task = taskOf(handle) orelse return ctx.fail("cancel expects a task");
     task.cancel_requested = true;
     if (sched.current == null) {
-        if (!taskSettled(task)) {
-            const items = [_]rt.Value{handle};
-            try tick(ctx, &items);
-        }
+        if (!taskSettled(task)) try tick(ctx, &.{.{ .task = task }});
     }
     return handle;
 }
