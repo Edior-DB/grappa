@@ -261,7 +261,8 @@ next = make(10)
 - Statements inside a block are separated by newlines or commas; the
   block's value is its last statement.
 - `(by:=1)` declares an optional parameter with a literal default.
-  Omitted arguments take it; `bump(by=3)` overrides by name.
+  Omitted arguments take it; `bump(by=3)` overrides by name, whatever its
+  place: `f(1, c=5)` sets the third parameter and leaves the second alone.
 - Arguments can be positional or named: `sub(y=12, x=89)` calls
   `sub = (x, y): y - x.` and yields `-77`.
 - Blocks close over their defining scope and keep it alive: `bump` writes

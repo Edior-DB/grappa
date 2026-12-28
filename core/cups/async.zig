@@ -351,12 +351,18 @@ fn destroyTask(ctx: *rt.Context, ptr: *anyopaque) callconv(.c) void {
 
 // ---- Argument helpers ----
 
-fn countArgs(args: []const rt.Value) usize {
+/// How many leading arguments were given. One given by name after a gap is an
+/// error: it has no place.
+fn countArgs(ctx: *rt.Context, args: []const rt.Value) rt.Failure!usize {
     const sentinel = sched.kept[1];
     var count: usize = 0;
-    while (count < args.len) : (count += 1) {
-        const value = args[count];
-        if (sentinel == .object and value == .object and value.object == sentinel.object) break;
+    var gap = false;
+    for (args) |value| {
+        if (sentinel == .object and value == .object and value.object == sentinel.object) {
+            gap = true;
+        } else if (gap) {
+            return ctx.fail("an argument is missing before a named one");
+        } else count += 1;
     }
     return count;
 }
@@ -447,7 +453,7 @@ fn spawnTask(ctx: *rt.Context, kind: Kind, values: []rt.Value, args_len: usize, 
 }
 
 fn asyncStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
-    const count = countArgs(args);
+    const count = try countArgs(ctx, args);
     if (count == 0) return ctx.fail("async expects a callable");
     const work = args[0];
     if (!rt.is(work, .closure) and !rt.is(work, .bound)) return ctx.fail("async expects a callable");
@@ -487,7 +493,7 @@ fn idleValues(watched: []const rt.Value) rt.Failure![]rt.Value {
 
 fn pauseStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
     const bad = "pause expects a number of milliseconds";
-    if (countArgs(args) == 0) return ctx.fail(bad);
+    if (try countArgs(ctx, args) == 0) return ctx.fail(bad);
     const deadline = deadlineAfter(args[0]) orelse return ctx.fail(bad);
     return spawnTask(ctx, .timer, try idleValues(&.{}), 0, deadline, &.{}, &.{});
 }
@@ -505,7 +511,7 @@ fn firstStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
 }
 
 fn timeoutStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
-    const count = countArgs(args);
+    const count = try countArgs(ctx, args);
     const bad_time = "timeout expects a number of milliseconds";
     const bad_job = "timeout expects a task or a controlled process";
     if (count == 0) return ctx.fail(bad_time);
@@ -923,7 +929,7 @@ fn isTuple(value: rt.Value) bool {
 }
 
 fn awaitStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
-    const given = args[0..countArgs(args)];
+    const given = args[0..try countArgs(ctx, args)];
     var owned: ?[]rt.Value = null;
     defer if (owned) |slice| heap.free(slice);
     const items = try itemsOf(ctx, given, &owned);
@@ -934,7 +940,7 @@ fn awaitStart(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
 /// What `await` and `first` were given: their arguments, or the members of the
 /// one tuple, in a slice that is then `owned` by the caller.
 fn itemsOf(ctx: *rt.Context, args: []const rt.Value, owned: *?[]rt.Value) rt.Failure![]const rt.Value {
-    const given = args[0..countArgs(args)];
+    const given = args[0..try countArgs(ctx, args)];
     if (given.len == 1 and isTuple(given[0])) {
         const tuple = given[0];
         const length_value = try rt.send(ctx, tuple, "length", null);
@@ -1133,7 +1139,7 @@ fn cancelJob(ctx: *rt.Context, task: *Task, now: bool) void {
 }
 
 fn cancelTask(ctx: *rt.Context, args: []const rt.Value) rt.Failure!rt.Value {
-    const count = countArgs(args);
+    const count = try countArgs(ctx, args);
     if (count == 0) return ctx.fail("cancel expects a task");
     const handle = args[0];
     const task = taskOf(handle) orelse return ctx.fail("cancel expects a task");

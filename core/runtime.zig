@@ -2175,8 +2175,6 @@ pub fn call(ctx: *Context, callable: Value, receiver: Value, arguments: []const 
                 index = for (cl.params, 0..) |param, i| {
                     if (eql(u8, name, param.name)) break i;
                 } else return ctx.fail("unknown named argument");
-                // Classic CALL fills defaults beyond the supplied argument range.
-                if (index >= arguments.len) continue;
             } else {
                 while (index < filled.len and filled[index]) : (index += 1) {}
                 slot = index + 1;

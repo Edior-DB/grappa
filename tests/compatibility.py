@@ -2974,6 +2974,11 @@ def test_async_first(root):
 broken = (): raise "lib broke".
 Broken = (): async(broken).
 """)
+    # A task's arguments have no names: one given by name after a gap has no place.
+    gap = root / "gap.pn"
+    gap.write_text('load "async"\nadd = (x, y): x + y.\n'
+                   '(await(async(add, b=2, a=1)), (async(add, b=2)) catch (e): e /message.) say\n')
+    check(invoke(gap), "(3, an argument is missing before a named one)")
     marker = root / "held.marker"
     text = ASYNC_FIRST.replace("MARKER", str(marker))
     script = root / "first.pn"
@@ -4092,6 +4097,15 @@ def test_original_parity(root):
 (1 cmp 2, "abcd" at 1, t delete("a"), t)"""
     check(invoke("-I", "-e", fixed), "(-1, nil, nil, (b=2))")
     check(invoke("run-native", "-I", "-e", fixed), "(-1, nil, nil, (b=2))")
+
+    # A named argument counts whatever its place, also past the number of
+    # arguments given, where classic drops it.
+    named = """f = (a, b:=0, c:=0): (a, b, c).
+P = Class (a, b:=0, c:=0): /all = (a, b, c).
+(f(1, c=5), f(c=5, a=1), f(c=5, 1, 2), P(1, c=5) /all, (f(c=5)) catch (e): e /message., (f(1, a=2)) catch (e): e /message.)"""
+    said = "((1, 0, 5), (1, 0, 5), (1, 2, 5), (1, 0, 5), missing required argument, duplicate argument)"
+    check(invoke("-I", "-e", named), said)
+    check(invoke("run-native", "-I", "-e", named), said)
 
 
 def test_site(root):
@@ -6178,12 +6192,15 @@ def _worker_init(counter):
 
 
 def _run_fixture(fixture, root=None):
-    """Run one fixture: a raise must not end the run, so the traceback comes
-    back with the name, the wall time and the compile times."""
+    """Run one fixture in a folder of its own: a raise must not end the run, so
+    the traceback comes back with the name, the wall time and the compile
+    times."""
     COMPILES.clear()
     started = time.monotonic()
     try:
-        proven(fixture.__name__, fixture, _worker_root if root is None else root)
+        folder = (_worker_root if root is None else root) / fixture.__name__
+        folder.mkdir()
+        proven(fixture.__name__, fixture, folder)
         error = None
     except Exception:
         error = traceback.format_exc()
