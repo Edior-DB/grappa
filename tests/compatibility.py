@@ -5813,8 +5813,7 @@ def test_install(root):
     assert "could not compile broken" in said, said
     for address, message in (("-x", "begin with '-'"), ("a\tb", "control character"),
                              ("https://me:secret@example.org/cups", "password"),
-                             ("me:secret@example.org:cups", "password"),
-                             ("https://example.org/cups", "not supported yet")):
+                             ("me:secret@example.org:cups", "password")):
         said = grappa.refused(project, "install", "--yes", "--address", address, "beta")
         assert message in said and "secret" not in said, (address, said)
     said = grappa.refused(project, "install", "--yes", coll)
@@ -5951,6 +5950,133 @@ def test_install(root):
         os.close(fd)
 
 
+def test_install_git(root):
+    """`grappa install` from Git: a ref and a commit, restore and update, and
+    that nothing of a download runs or leads elsewhere. Local repositories
+    only."""
+    grappa = Installer(root)
+    marker, hooks = root / "ran", root / "hooks"
+    hooks.mkdir()
+    for name in ("post-checkout", "reference-transaction", "post-fetch"):
+        (hooks / name).write_text(f"#!/bin/sh\n: > '{marker}'\n")
+        (hooks / name).chmod(0o755)
+    quiet = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "a",
+             "GIT_AUTHOR_EMAIL": "a@example.org", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.org"}
+    grappa.environment = {name: value for name, value in grappa.environment.items() if not name.startswith("GIT_")}
+    grappa.environment.update(quiet)
+    coll, project = root / "coll", root / "project"
+    project.mkdir()
+
+    def git_(*args, folder=coll):
+        result = execute(["git", "-C", folder, *args], text=True, env=grappa.environment, timeout=INTERPRETED_LIMIT)
+        assert result.returncode == 0, (args, result.stderr)
+        return result.stdout.strip()
+
+    def commit(files):
+        put_files(coll, files)
+        git_("add", "-A")
+        git_("commit", "-qm", "change")
+        return git_("rev-parse", "HEAD")
+
+    def beta(word):
+        return f'export B\nB = (): "{word}".\n'
+
+    coll.mkdir()
+    git_("init", "-q", "-b", "main")
+    (coll / "gamma").mkdir()
+    shutil.copy("ext/counter.zig", coll / "gamma/gamma.zig")
+    (coll / "link.pn").symlink_to("beta.pn")
+    (coll / "linked").symlink_to("alpha")
+    first = commit({"alpha/alpha.pn": 'load "beta" as b\nexport A\nA = (): b B().\n', "beta.pn": beta("one"),
+                    ".githooks/post-checkout": f"#!/bin/sh\n: > '{marker}'\n",
+                    ".gitattributes": "*.pn filter=evil\n",
+                    ".gitmodules": '[submodule "sub"]\n\tpath = sub\n\turl = ./elsewhere\n'})
+    git_("tag", "-am", "one", "v1")
+    git_("update-index", "--add", "--cacheinfo", f"160000,{first},sub")
+    git_("commit", "-qm", "submodule")
+    first = git_("rev-parse", "HEAD")
+    url = f"file://{coll}"
+    cups, lock = project / "cups", project / "cups.lock"
+    # What a user's configuration would run.
+    configured = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": str(hooks),
+                  "GIT_CONFIG_KEY_1": "filter.evil.smudge", "GIT_CONFIG_VALUE_1": f"sh -c ': > {marker}'"}
+
+    def lines():
+        return {line.split(" ")[0]: line.split(" ", 5) for line in lock.read_text().splitlines()[1:]}
+
+    # Refusals, each one line with what Git said after it.
+    for args, message, how in (
+            (("beta", "--address", f"file://{root}/nowhere"), "cannot fetch from", {}),
+            (("beta@nosuch", "--address", url), "there is no ref nosuch", {}),
+            (("beta@-x", "--address", url), "is not a ref of Git", {}),
+            (("beta@a..b", "--address", url), "is not a ref of Git", {}),
+            (("beta", "--address", url), "git is not installed", {"PATH": ""}),
+            (("link", "--address", url), "symbolic link", {}),
+            (("linked", "--address", url), "symbolic link", {}),
+            (("sub", "--address", url), "is a submodule", {}),
+            (("nowhere", "--address", url), "there is no cup nowhere", {}),
+            ((f"ext::sh -c 'touch {marker}'#beta",), "cannot fetch from", {}),
+            ((url,), "holds 4 cups; name one as ADDRESS#NAME: alpha beta gamma link", {})):
+        said = grappa.refused(project, "install", "--yes", *args, **how)
+        assert message in said, (args, said)
+    assert not cups.exists() and not marker.exists()
+
+    # One fetch brings a cup and what it loads; nothing fetched runs.
+    trace = root / "trace"
+    grappa(project, "install", "--yes", f"{url}#alpha", GIT_TRACE=str(trace), **configured)
+    assert trace.read_text().count("built-in: git fetch ") == 1, trace.read_text()
+    assert lines()["alpha"][3:] == [first, "-", url] and lines()["beta"][3:] == [first, "-", url], lines()
+    assert not marker.exists()
+    put_files(project, {"main.pn": 'load "alpha" as a\na A() say\n'})
+    assert grappa(project, "run", "main.pn") == "one\n"
+    assert grappa(project, "list") == "".join(f"{name}  pn  {url}  {first[:7]}\n" for name in ("alpha", "beta"))
+    # A ref: an annotated tag.
+    grappa(project, "install", "--yes", "--as", "tagged", f"{url}@v1#beta")
+    assert lines()["tagged"][3:] == [git_("rev-parse", "v1^{commit}"), "v1", url], lines()
+    # A commit, and a relative path to a bare repository.
+    git_("clone", "-q", "--bare", coll, root / "bare.git", folder=root)
+    grappa(project, "install", "--yes", "--as", "pinned", f"../bare.git@{first}#beta", compiles=False)
+    assert lines()["pinned"][3:] == [first, first, "../bare.git"], lines()
+    grappa(project, "install", "--yes", f"{url}#gamma", compiles=True)
+    assert "unchanged" in grappa(project, "install", "--yes", f"{url}#alpha")
+
+    # The branch moves: what was installed is still restored.
+    second = commit({"beta.pn": beta("two")})
+    copy = root / "copy"
+    shutil.copytree(project, copy, ignore=shutil.ignore_patterns("*.cup", "alpha.pn", "beta.pn", "pinned.pn"))
+    shutil.copytree(root / "bare.git", root / "kept.git")
+    locked = lock.read_bytes()
+    trace.unlink()
+    grappa(copy, "install", compiles=True, GIT_TRACE=str(trace))
+    # alpha and beta at one commit, and pinned.
+    assert trace.read_text().count("built-in: git fetch ") == 2, trace.read_text()
+    assert (copy / "cups.lock").read_bytes() == locked and (copy / "cups/beta.pn").read_text() == beta("one")
+    assert grappa(copy, "run", "main.pn") == "one\n"
+    # A server that gives no single commit: the history of the ref.
+    (copy / "cups/beta.pn").unlink()
+    trace.unlink()
+    old = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.version", "GIT_CONFIG_VALUE_0": "0"}
+    grappa(copy, "install", GIT_TRACE=str(trace), **old)
+    assert trace.read_text().count("built-in: git fetch ") == 2, trace.read_text()
+    assert (copy / "cups/beta.pn").read_text() == beta("one")
+
+    # Update: the newest of each ref; a commit stays.
+    said = grappa(project, "update", "--yes")
+    assert "pinned is at a fixed commit" in said and "installed beta" in said and "installed alpha" not in said, said
+    assert lines()["beta"][3:] == [second, "-", url] and lines()["pinned"][3] == first, lines()
+    assert lines()["alpha"][3] == first and grappa(project, "run", "main.pn") == "two\n"
+    assert "up to date" in grappa(project, "update")
+
+    # A commit that is gone.
+    git_("reset", "-q", "--hard", first)
+    git_("reflog", "expire", "--expire=now", "--all")
+    git_("gc", "-q", "--prune=now")
+    (cups / "beta.pn").unlink()
+    said = grappa.refused(project, "install")
+    assert f"commit {second} is not in {url} any more" in said or "cannot fetch from" in said, said
+    assert not marker.exists()
+
+
 def answered(grappa, cwd, answer, *args):
     """The status and messages of `grappa *args` on a terminal that answers."""
     master, slave = pty.openpty()
@@ -6023,6 +6149,7 @@ FIXTURES = (
     test_home_cups,
     test_installed_cups,
     test_install,
+    test_install_git,
     test_build_cups,
     test_external_commands,
 )
@@ -6142,11 +6269,11 @@ AFFECTS = (
     ("tests/tui_ncurses.py", ("tui",)),
     ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
      ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_install", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
-    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_install", "test_build_cups", "test_compiled_cups", "tui")),
+    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_install", "test_install_git", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
+    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_install", "test_install_git", "test_build_cups", "test_compiled_cups", "tui")),
     ("core/cups_build.zig", ("test_build_cups",)),
-    ("core/install*.zig", ("test_install",)),
-    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_installed_cups", "test_install", "test_build_cups", "test_external_commands")),
+    ("core/install*.zig", ("test_install", "test_install_git")),
+    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_installed_cups", "test_install", "test_install_git", "test_build_cups", "test_external_commands")),
     ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig", CORE_SET),
     ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
     ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),
@@ -6165,7 +6292,7 @@ AFFECTS = (
 # Which of the two Zig test roots a source file belongs to; any other source
 # is part of the runtime.
 BINDER_SOURCES = ("core/binder.zig", "core/frontend.zig", "core/syntax.zig")
-NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/cups_build.zig", "core/install.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
+NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/cups_build.zig", "core/install.zig", "core/install_git.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
                    "core/hosted/cli.zig", "core/hosted/terminal.zig", "core/emitter.zig", "core/interpreter.zig", "core/repl.zig")
 # Source files with unit tests of their own.
 OWN_TESTS = ("core/line_editor.zig", "core/show.zig")

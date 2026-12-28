@@ -1016,12 +1016,13 @@ beside it (`build-cup --shared` makes it). Any other `cups/` holds your own
 `stats.cup` or `stats.pn`, and a `.zig` there is not used.
 
 `grappa install` puts a cup into the `cups/` of a project, or with `--user`
-into the user's, from a folder that holds a collection or from a single
-file, with what the cup loads:
+into the user's, from a collection in a folder or a Git repository, or from a
+single file, with what the cup loads:
 
 ```sh
 grappa install --address ~/cups regex
 grappa install tools/stats.pn
+grappa install https://example.org/cups@v1#regex
 ```
 
 It shows what it is going to do and asks. `cups.lock` records where each cup

@@ -303,6 +303,7 @@ prints the same `true`, `10`, `11`, `11`, `12`, `12` sequence. `--ext` is repeat
 ```sh
 grappa install --address ~/cups regex        # cup regex of the collection in ~/cups
 grappa install ~/cups#regex                  # the same
+grappa install https://example.org/cups@v1#regex   # from Git, at the tag v1
 grappa install tools/stats.pn                # one file
 grappa install                               # restore what cups.lock lists
 grappa list                                  # what is installed
@@ -314,9 +315,10 @@ What to install is one of:
 
 - `NAME`, a cup of the collection at `--address ADDRESS`, else at `GRAPPA_CUPS`. There is no default collection. A NAME that Grappa brings along needs no install, unless an address is given.
 - `ADDRESS#NAME`, a cup of that collection. `ADDRESS` alone will do when it holds one cup.
+- `NAME@REF` or `ADDRESS@REF#NAME`, a cup of a Git collection at a branch, a tag or a full commit id.
 - A path to a `.pn` or `.zig` file.
 
-An address is a local folder, whose files are taken as they are. Git addresses are not supported yet.
+An address with `://`, of the form `[user@]host:path`, or ending in `.git` is a Git address; any other is a local folder, whose files are taken as they are, without Git. The `@` of a REF is one after the last `/` or `:`. The system `git` reads a Git address over `https`, `http`, `ssh`, `git` or `file`. It fetches into a temporary bare repository and nothing is checked out, so no hook, filter or symbolic link of what was fetched acts; submodules are not fetched. Git may ask for credentials on a terminal, but not with `--yes` or without one. An address with a password in it is refused, since `cups.lock` is committed.
 
 A collection holds the cup NAME as `NAME/NAME.pn`, `NAME/NAME.zig`, `NAME.pn` or `NAME.zig`, only one of them. What a cup loads by a literal name, and Grappa does not bring along, is installed from the same collection; for a single file the collection is its folder. A collection may not have symbolic links, and a source may be 16 MB at most.
 
@@ -334,7 +336,7 @@ Commit `cups.lock`. It has a comment line, then one line for each cup, sorted by
 NAME FILE SHA256 COMMIT REF ADDRESS
 ```
 
-`FILE` is the path in the collection, and `COMMIT` and `REF` are `-` for a local folder. A relative local address is relative to the folder of `cups.lock`. After a clone, or with a new Grappa, `grappa install` fetches what is missing, checks it against the `SHA256`, and compiles what is not current, without asking. `grappa list` marks a cup that is `missing`, `edited`, `not compiled` or `old`.
+`FILE` is the path in the collection. `COMMIT` is the full commit id and `REF` what was asked for; either is `-` when there is none. `grappa install` restores exactly the recorded commit, and `grappa update` reads each REF, or the default branch, as it is now; a cup at a full commit id stays. A relative local address is relative to the folder of `cups.lock`. After a clone, or with a new Grappa, `grappa install` fetches what is missing, checks it against the `SHA256`, and compiles what is not current, without asking. `grappa list` marks a cup that is `missing`, `edited`, `not compiled` or `old`.
 
 ## Error handling
 

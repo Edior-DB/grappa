@@ -5,6 +5,8 @@
 const std = @import("std");
 const front = @import("frontend.zig");
 const home = @import("home.zig");
+const git = @import("install_git.zig");
+const isCommit = git.isCommit;
 const cup_library = @import("runtime.zig").cup_library;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -66,6 +68,8 @@ const Collection = struct {
     where: []const u8,
     ref: []const u8 = "-",
     commit: []const u8 = "-",
+    /// What was fetched, for a Git address.
+    repository: ?*const git.Repository = null,
 };
 
 /// What an install, an update or a restore changes about one cup.
@@ -128,19 +132,8 @@ fn isHex(word: []const u8) bool {
     return word.len != 0;
 }
 
-fn isCommit(word: []const u8) bool {
-    return (word.len == 40 or word.len == 64) and isHex(word);
-}
-
-/// `[user@]host:path`: a `:` before any `/`.
-fn isRemote(address: []const u8) bool {
-    const colon = std.mem.indexOfScalar(u8, address, ':') orelse return false;
-    const slash = std.mem.indexOfScalar(u8, address, '/') orelse address.len;
-    return colon != 0 and colon < slash;
-}
-
 fn isGit(address: []const u8) bool {
-    return std.mem.indexOf(u8, address, "://") != null or isRemote(address) or std.mem.endsWith(u8, address, ".git");
+    return std.mem.indexOf(u8, address, "://") != null or git.isRemote(address) or std.mem.endsWith(u8, address, ".git");
 }
 
 /// Why `address` may not be used, if it may not. The text never holds the
@@ -219,6 +212,7 @@ const Session = struct {
     /// The folders this run made, to remove if it installs nothing.
     made: std.ArrayList([]const u8) = .empty,
     keep: bool = false,
+    git: git.Git,
 
     fn join(s: *Session, parts: []const []const u8) ![]const u8 {
         return std.fs.path.join(s.a, parts);
@@ -380,7 +374,7 @@ const Session = struct {
 
     /// The folder a recorded address names.
     fn whereOf(s: *Session, address: []const u8) ![]const u8 {
-        if (isGit(address)) return address;
+        if (git.isUrl(address)) return address;
         return s.real(try std.fs.path.resolve(s.a, &.{ s.root, address }));
     }
 
@@ -389,30 +383,53 @@ const Session = struct {
     /// The collection at an address as given on the command line.
     fn open(s: *Session, given: []const u8, ref: ?[]const u8) !Collection {
         if (badAddress(given)) |why| return refuse("{s}", .{why});
-        if (isGit(given)) return refuse("{s}: Git addresses are not supported yet", .{given});
-        if (ref != null) return refuse("{s} is a local folder, whose files are taken as they are: @{s} is for Git addresses", .{ given, ref.? });
-        const current = try std.process.currentPathAlloc(s.io, s.a);
-        const where = s.real(try std.fs.path.resolve(s.a, &.{ current, given }));
-        if (try s.kindOf(where) != .directory) return refuse("{s} is not a folder", .{given});
-        var address = where;
-        if (!std.fs.path.isAbsolute(given)) {
-            address = try std.fs.path.relativePosix(s.a, "/", s.root, where);
-            if (address.len == 0) address = ".";
-            // It must read as a local folder, not as an option or a Git address.
-            if (address[0] == '-' or isRemote(address)) address = try s.print("./{s}", .{address});
+        const fetched = isGit(given);
+        if (!fetched and ref != null) return refuse("{s} is a local folder, whose files are taken as they are: @{s} is for Git addresses", .{ given, ref.? });
+        var address = given;
+        var where = given;
+        if (!git.isUrl(given)) {
+            const current = try std.process.currentPathAlloc(s.io, s.a);
+            const full = try std.fs.path.resolve(s.a, &.{ current, given });
+            where = s.real(full);
+            if (try s.kindOf(where) != .directory) return refuse("{s} is not a folder", .{given});
+            // A Git address is recorded by the name that says it is one.
+            address = if (fetched) full else where;
+            if (!std.fs.path.isAbsolute(given)) {
+                address = try std.fs.path.relativePosix(s.a, "/", s.root, address);
+                if (address.len == 0) address = ".";
+                // It must read as a local folder, not as an option or a host.
+                if (address[0] == '-' or git.isRemote(address)) address = try s.print("./{s}", .{address});
+            }
+            if (badAddress(address)) |why| return refuse("{s}", .{why});
         }
-        if (badAddress(address)) |why| return refuse("{s}", .{why});
-        return .{ .address = address, .where = where };
+        if (!fetched) return .{ .address = address, .where = where };
+        const repository = try s.fetchGit(where, ref, null);
+        return .{ .address = address, .where = where, .ref = ref orelse "-", .commit = repository.commit, .repository = repository };
     }
 
-    /// The collection a lock line names.
-    fn reopen(s: *Session, entry: Entry) !Collection {
-        if (isGit(entry.address)) return refuse("{s}: Git addresses are not supported yet", .{entry.address});
-        return .{ .address = entry.address, .where = try s.whereOf(entry.address), .ref = entry.ref, .commit = entry.commit };
+    /// The collection a lock line names: at its commit, or with `newest` as its
+    /// ref is now.
+    fn reopen(s: *Session, entry: Entry, newest: bool) !Collection {
+        var from: Collection = .{ .address = entry.address, .where = try s.whereOf(entry.address), .ref = entry.ref };
+        if (!isGit(entry.address)) return from;
+        const ref: ?[]const u8 = if (std.mem.eql(u8, entry.ref, "-")) null else entry.ref;
+        if (!newest and !isCommit(entry.commit)) return refuse("cups.lock has no commit for {s}", .{entry.name});
+        const repository = try s.fetchGit(from.where, ref, if (newest) null else entry.commit);
+        from.commit = repository.commit;
+        from.repository = repository;
+        return from;
+    }
+
+    fn fetchGit(s: *Session, where: []const u8, ref: ?[]const u8, commit: ?[]const u8) !*const git.Repository {
+        return s.git.open(where, ref, commit, s.work, s.options.yes) catch |err| {
+            if (interrupted.load(.monotonic)) return refuse("interrupted; nothing was changed", .{});
+            return err;
+        };
     }
 
     /// The source at `file` of a collection, null when there is none.
     fn fetch(s: *Session, from: Collection, file: []const u8) !?[]const u8 {
+        if (from.repository) |repository| return s.fetchBlob(from, repository, file);
         var path = from.where;
         var parts = std.mem.splitScalar(u8, file, '/');
         var kind: Io.File.Kind = .directory;
@@ -428,6 +445,24 @@ const Session = struct {
             error.StreamTooLong => return refuse("{s} is larger than 16 MB", .{path}),
             else => return refuse("{s}: {s}", .{ path, @errorName(err) }),
         };
+    }
+
+    fn fetchBlob(s: *Session, from: Collection, repository: *const git.Repository, file: []const u8) !?[]const u8 {
+        var at: usize = 0;
+        while (true) {
+            const end = std.mem.indexOfScalarPos(u8, file, at, '/') orelse file.len;
+            const path = file[0..end];
+            const node = repository.tree.get(path) orelse return null;
+            if (std.mem.eql(u8, node.mode, "120000")) return refuse("{s} of {s} is a symbolic link; a collection may not have any", .{ path, from.address });
+            if (std.mem.eql(u8, node.kind, "commit")) return refuse("{s} of {s} is a submodule, which is not fetched", .{ path, from.address });
+            if (end == file.len) {
+                if (!std.mem.eql(u8, node.kind, "blob")) return refuse("{s} of {s} is not a file", .{ path, from.address });
+                if (node.size > source_limit) return refuse("{s} of {s} is larger than 16 MB", .{ path, from.address });
+                return try s.git.blob(repository, node, source_limit);
+            }
+            if (!std.mem.eql(u8, node.kind, "tree")) return null;
+            at = end + 1;
+        }
     }
 
     /// The file that holds the cup `name`, null when the collection has none.
@@ -450,6 +485,21 @@ const Session = struct {
     /// The names of the cups of a collection, sorted.
     fn namesIn(s: *Session, from: Collection) ![]const []const u8 {
         var names: std.ArrayList([]const u8) = .empty;
+        if (from.repository) |repository| {
+            for (repository.tree.keys(), repository.tree.values()) |path, node| {
+                if (std.mem.indexOfScalar(u8, path, '/') != null or std.mem.eql(u8, node.kind, "commit")) continue;
+                if (std.mem.eql(u8, node.kind, "tree")) {
+                    const pn = try s.print("{s}/{s}.pn", .{ path, path });
+                    const zig = try s.print("{s}/{s}.zig", .{ path, path });
+                    if (validName(path) and (repository.tree.contains(pn) or repository.tree.contains(zig))) try addName(s.a, &names, path);
+                } else {
+                    const extension = std.fs.path.extension(path);
+                    if (!std.mem.eql(u8, extension, ".pn") and !std.mem.eql(u8, extension, ".zig")) continue;
+                    if (validName(std.fs.path.stem(path))) try addName(s.a, &names, std.fs.path.stem(path));
+                }
+            }
+            return sorted(names.items);
+        }
         var dir = Io.Dir.cwd().openDir(s.io, from.where, .{ .iterate = true }) catch |err|
             return refuse("{s}: {s}", .{ from.where, @errorName(err) });
         defer dir.close(s.io);
@@ -465,17 +515,24 @@ const Session = struct {
                 const zig = try s.join(&.{ folder, try s.print("{s}.zig", .{name}) });
                 if (try s.kindOf(pn) == null and try s.kindOf(zig) == null) continue;
             }
-            for (names.items) |other| {
-                if (std.mem.eql(u8, other, name)) break;
-            } else try names.append(s.a, try s.a.dupe(u8, name));
+            try addName(s.a, &names, try s.a.dupe(u8, name));
         }
+        return sorted(names.items);
+    }
+
+    fn addName(a: Allocator, names: *std.ArrayList([]const u8), name: []const u8) !void {
+        for (names.items) |other| if (std.mem.eql(u8, other, name)) return;
+        try names.append(a, name);
+    }
+
+    fn sorted(names: [][]const u8) []const []const u8 {
         const lessThan = struct {
             fn lessThan(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.lessThan(u8, x, y);
             }
         }.lessThan;
-        std.mem.sort([]const u8, names.items, {}, lessThan);
-        return names.items;
+        std.mem.sort([]const u8, names, {}, lessThan);
+        return names;
     }
 
     // Planning.
@@ -877,7 +934,7 @@ const Session = struct {
             var item: Item = .{ .entry = entry, .where = "", .note = "" };
             const present = try s.installedSource(entry);
             if (present == null) {
-                const data = try s.fetch(try s.reopen(entry), entry.file) orelse
+                const data = try s.fetch(try s.reopen(entry, false), entry.file) orelse
                     return refuse("{s}: there is no {s} in {s}", .{ entry.name, entry.file, entry.address });
                 if (!std.mem.eql(u8, try hexDigest(s.a, data), entry.sha))
                     return refuse("{s}: {s} of {s} is not what cups.lock records (grappa update takes what is there now)", .{ entry.name, entry.file, entry.address });
@@ -918,9 +975,7 @@ const Session = struct {
             // Loaded by an updated cup already.
             if (s.planned(entry.name) != null) continue;
             _ = try s.installedSource(entry);
-            var from = try s.reopen(entry);
-            from.commit = "-";
-            try s.add(from, entry.file, entry.name);
+            try s.add(try s.reopen(entry, true), entry.file, entry.name);
         }
         try s.finish("everything is up to date");
     }
@@ -1000,7 +1055,7 @@ const Session = struct {
 };
 
 pub fn run(a: Allocator, io: Io, environment: *const Environ, home_folder: []const u8, options: Options) !u8 {
-    var s: Session = .{ .a = a, .io = io, .environment = environment, .options = options, .home = home_folder };
+    var s: Session = .{ .a = a, .io = io, .environment = environment, .options = options, .home = home_folder, .git = .{ .a = a, .io = io, .environment = environment } };
     defer s.release();
     const done = switch (options.command) {
         .install => s.install(),
