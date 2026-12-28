@@ -4,7 +4,7 @@ Brew (`site/generate.pn`) turns the Grappa Book into a directory of
 Markdown chapters and a page of HTML. It is written in Grappa and runs on
 the `grappa` binary or as a compiled executable of its own.
 
-`make site` compiles it to `build/generate` and runs
+`make site` compiles it to `bin/generate` and runs
 it; `make site-preview` then serves `_site/` on port
 8000. This page is the reference for running it by hand.
 
@@ -57,8 +57,8 @@ pinning a number.
 grappa site/generate.pn -- BOOK.md docs _site
 
 # compiled, then run
-grappa build site/generate.pn -o build/generate
-build/generate BOOK.md docs _site
+grappa build site/generate.pn -o bin/generate
+bin/generate BOOK.md docs _site
 ```
 
 Both modes produce identical output; `test_site_generator` runs each and
@@ -67,7 +67,7 @@ compares the chapters, the front matter, and the page.
 ## The name
 
 A still is where a potion is distilled, so the generator that distils the
-book is `still`. The executable is `build/generate`; `still` is what the
+book is `still`. The executable is `bin/generate`; `still` is what the
 usage and this page call it.
 
 ## How it is built

@@ -73,7 +73,7 @@ pub fn listPids(allocator: std.mem.Allocator) Error![]i64 {
 }
 
 fn listPidsInner(allocator: std.mem.Allocator) ![]i64 {
-    // Plain C-API enumeration, matching src/directory.zig: no std.Io, because
+    // Plain C-API enumeration, matching core/directory.zig: no std.Io, because
     // the runtime may never spawn threads (plans/tui.md: no new threads).
     const handle = std.c.opendir("/proc") orelse return error.NoProc;
     var open_dir = true;

@@ -19,7 +19,7 @@
 load "cups/scan" as scan
 load "cups/markup" as m
 
-usage = "usage: still BOOK.md DOCS SITE\n       still BOOK.md DOCS      (SITE defaults to DOCS/../_site)\n\nSplits the book's numbered chapters into DOCS/<slug>.md with front matter,\ncounts the grappa examples each chapter holds, and writes a page into SITE.\nBoth directories must exist; `make site` builds this\ngenerator to build/generate and makes them first.\n"
+usage = "usage: still BOOK.md DOCS SITE\n       still BOOK.md DOCS      (SITE defaults to DOCS/../_site)\n\nSplits the book's numbered chapters into DOCS/<slug>.md with front matter,\ncounts the grappa examples each chapter holds, and writes a page into SITE.\nBoth directories must exist; `make site` builds this\ngenerator to bin/generate and makes them first.\n"
 
 args = ()
 ARGV each(word):

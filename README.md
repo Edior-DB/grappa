@@ -12,24 +12,35 @@ The design is human: the language, its semantics and what is built next are the 
 
 ## Build and run
 
+| Folder | Contents |
+| --- | --- |
+| `core/` | The Zig sources of `grappa` and its runtime. |
+| `bin/` | Built executables: `grappa`, and the site generator `generate`. |
+| `lib/` | `libgrappa.so`, the runtime of `build --shared` programs. |
+| `build/` | Zig caches. |
+| `examples/` | Example programs, cups and extensions. |
+| `editors/` | VS Code and Vim folders. |
+| `site/` | The site generator's sources. |
+| `tests/` | The test harnesses. |
+
 The project is built and tested on Linux with Zig 0.17.1 and uses libc. Run these commands from the repository root.
 
 ```sh
 make
-build/grappa -I -e 'double = (x): x * 2.
+bin/grappa -I -e 'double = (x): x * 2.
 double(21)'
-build/grappa run script.pn -- first-argument
-build/grappa run-native script.pn
-build/grappa build script.pn -o ./script
+bin/grappa run script.pn -- first-argument
+bin/grappa run-native script.pn
+bin/grappa build script.pn -o ./script
 ./script -I
 make test
 make test-quick
 make test-changed
 ```
 
-`build/grappa` with no arguments, at a terminal, is an interactive session:
+`bin/grappa` with no arguments, at a terminal, is an interactive session:
 one scope across entries, a line editor with history and completion, values
-shown in colour and rows drawn as tables. `build/grappa repl` reads entries
+shown in colour and rows drawn as tables. `bin/grappa repl` reads entries
 from a pipe without prompt or colour. See [the Book](BOOK.md#the-interactive-session).
 
 `test` runs everything, including the native-compiler fixtures and the pty
@@ -67,7 +78,7 @@ grappa build-cup --shared stats.pn -o stats.cup   # or stats.zig
 make shared                                      # or: grappa build --shared
 ```
 
-`build --shared` makes a small executable that uses `libgrappa.so`, the runtime, one per Grappa version. The library is looked for beside `grappa`, then in `${XDG_DATA_HOME:-~/.local/share}/grappa/`; when neither is current it is built at first use (beside `grappa` if that folder is writable). The program looks for it in the folder it was linked against, then in its own folder. Without it the system loader reports that `libgrappa.so` cannot be opened; with a library of another version the program asks to be rebuilt before running any of its code.
+`build --shared` makes a small executable that uses `libgrappa.so`, the runtime, one per Grappa version. The library is looked for in `lib/` in Grappa's home folder, then in `${XDG_DATA_HOME:-~/.local/share}/grappa/`; when neither holds a current one it is built at first use, in the home folder's `lib/` if that folder exists and is writable (it is never created), otherwise in the data folder. The home folder is `GRAPPA_HOME` when that is set and not empty, and it must then be an existing folder. Otherwise it is found from where `grappa` is: the folder above it when `grappa` is in a folder named `bin`, else its own folder. The program looks for it in the folder it was linked against, then in its own folder. Without it the system loader reports that `libgrappa.so` cannot be opened; with a library of another version the program asks to be rebuilt before running any of its code.
 
 Every cup the program loads by a literal name, directly or through another cup, is a library of its own in `grappa-cups/` beside the program (`NAME.cup`, or `NAME.bare.cup` when first loaded bare). The program finds that folder from its real location, so both may be moved together and the program may be symlinked. `--ext` extensions become cups there too. A rebuild compiles only the cups that changed, and programs built into one folder share them.
 

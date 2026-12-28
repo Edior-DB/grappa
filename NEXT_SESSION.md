@@ -16,10 +16,17 @@ flight and no worker is running. The full suite passed on `2c2f3fb`: 41 of 41
 fixtures, unit tests, editors, book and terminal, in 12 minutes. The sections "In flight" further down are
 older records, already settled.
 
-**Next, once the maintainer says to start: `grappa install`.** The plan is
-`plans/install.md`; every point is decided except the address of the cup
-collection, which only step 4 needs. Begin with step 1 (`load` also looks
-in `cups/` and in the user folder).
+**In progress: the source layout** (`plans/layout.md`, five steps, one commit
+each). Step 1 is in: `core/` was `src/`, executables go to `bin/`,
+`libgrappa.so` to `lib/`, `build/` holds only caches, and `GRAPPA_HOME`, or
+grappa's own location, says where `lib/` is (`core/home.zig`). Next: `load`
+looks in the home; the cups move to `cups/`, `ext/` and `core/cups/`; `make`
+compiles every cup into `lib/`; `grappa NAME` runs `bin/grappa-NAME`. The
+full suite is owed before the next push.
+
+**After it: `grappa install`** (`plans/install.md`). Its step 1 is covered by
+the layout's step 2, except for the project's `cups/` and the user folder.
+Only the address of the cup collection is open, which step 4 there needs.
 
 **Small things left open**
 
@@ -52,7 +59,7 @@ Landed on top of it:
   results; the async cup roots what it awaits. Children still running
   when a script ends are stopped. Fixture `test_process_sweep`.
 - **User mixins.** `Mixin(requires=("a", "b"))`, `extend` through
-  `src/mixin.zig`, a class's own methods before `relalg` on instances
+  `core/mixin.zig`, a class's own methods before `relalg` on instances
   (`plans/mixins.md`, `plans/message-resolution.md` step 1). Fixture
   `test_mixins`.
 - **`Main` and `export`.** `Main` is a bind-time constant, true only in
@@ -89,15 +96,15 @@ Landed on top of it:
 
 - **`build --shared` and `build-cup --shared`.** A small executable over
   `libgrappa.so`, with every cup a library in `grappa-cups/`; standalone
-  `build` stays the default. `src/shared_build.zig` (steps),
-  `src/cup_library.zig` (trailer, checks, loading), `src/shared_lib.zig`.
+  `build` stays the default. `core/shared_build.zig` (steps),
+  `core/cup_library.zig` (trailer, checks, loading), `core/shared_lib.zig`.
   Fixture `test_shared`. Linux only so far.
 - **Editors.** `editors/vscode` and `editors/vim`, plain folders;
   `make test-editors` compares their colours with the lexer. It is not part
   of `make test`.
 
-- **`run-native` compiles only the script** (`src/host.zig`,
-  `src/host_api.zig`, `src/hosted/`): the library is loaded into the running
+- **`run-native` compiles only the script** (`core/host.zig`,
+  `core/host_api.zig`, `core/hosted/`): the library is loaded into the running
   `grappa`, which is its runtime. A one-line script takes 0.3 s instead of
   15 s. Only C functions and plain data cross, checked at compile time; the
   one exception is the allocator an extension reaches through `ctx.a`. The
@@ -105,7 +112,7 @@ Landed on top of it:
 - **`Roots.pop` and `Frame.pop` take constant time**, through a back link:
   10,000 tasks awaiting each other take 0.5 s.
 
-- **The REPL** (`src/repl.zig`, `src/line_editor.zig`, `src/show.zig`):
+- **The REPL** (`core/repl.zig`, `core/line_editor.zig`, `core/show.zig`):
   each entry binds as a `session` unit whose root scope already holds the
   earlier names, and runs in one `Env` that grows between entries. An
   `else` on a line of its own comes too late: write `. else:`. Not checked:
@@ -509,9 +516,9 @@ Two mechanics that cost us output twice:
   file. And repeated rebuild-and-probe loops burned an hour on the
   `class`-keyword question on 18 Dec; the fixture now records today's
   behavior (`test_class_key`) and the fix stays a separate decision.
-- `build/grappa` is rebuilt by `make` only when `src/*.zig` is newer; a
+- `bin/grappa` is rebuilt by `make` only when `core/*.zig` is newer; a
   probe that runs after `make` reports "Nothing to be done" is running
-  the previous binary. Check `ls -la build/grappa` before concluding.
+  the previous binary. Check `ls -la bin/grappa` before concluding.
 
 Two lessons from the 26 Dec units:
 

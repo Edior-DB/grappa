@@ -18,11 +18,11 @@
 //    map active). Stage the runtime SDK sources beside this file in a temp
 //    dir, then build the shared library (note -dynamic):
 //        mkdir build-async
-//        cp src/*.zig examples/extensions/async.zig build-async/
+//        cp core/*.zig examples/extensions/async.zig build-async/
 //        cd build-async
 //        zig build-lib async.zig -dynamic -lc -lncursesw -ltinfo \
 //          -O ReleaseSafe -femit-bin=async.cup
-//    Stage a copy of the current src/*.zig runtime sources: the cup embeds
+//    Stage a copy of the current core/*.zig runtime sources: the cup embeds
 //    its own runtime copy and must match the host's ABI token.
 //
 // 2. Static (--ext) linked into a generated executable. No shared object or

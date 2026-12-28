@@ -8,7 +8,7 @@ files or arguments of its own is marked `<!-- book: needs a filesystem -->`;
 one that needs a terminal is marked `<!-- book: tui -->` and is only checked
 for a successful parse and bind.
 
-Usage: python3 tests/book.py build/grappa
+Usage: python3 tests/book.py bin/grappa
 """
 
 import os
@@ -23,6 +23,8 @@ from pathlib import Path
 import multiprocessing
 
 GRAPPA = Path(sys.argv[1]).resolve()
+# A developer's setting must not reach the tests.
+os.environ.pop("GRAPPA_HOME", None)
 BOOK = Path(__file__).resolve().parent.parent / "BOOK.md"
 JOBS = max(1, int(os.getenv("GRAPPA_BOOK_JOBS", os.getenv("GRAPPA_TEST_JOBS", "1"))))
 
@@ -85,7 +87,7 @@ def _worker_init(counter):
     with counter.get_lock():
         index = counter.value
         counter.value += 1
-    cache = GRAPPA.parent / "zig-global" / f"w{index}"
+    cache = Path(__file__).resolve().parent.parent / "build/zig-global" / f"w{index}"
     cache.mkdir(parents=True, exist_ok=True)
     os.environ["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
 

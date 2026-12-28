@@ -49,7 +49,7 @@ The `grappa` binary interprets by default. Give it a script, or `-e` for
 a one-liner. `-I` prints the value of the script's last expression:
 
 ```sh
-build/grappa -I -e 'double = (x): x * 2.
+bin/grappa -I -e 'double = (x): x * 2.
 double(21)'
 ```
 
@@ -61,7 +61,7 @@ double(21)
 ```
 
 ```sh
-build/grappa -I report.pn
+bin/grappa -I report.pn
 ```
 
 There are two execution backends, and everything in this book holds in

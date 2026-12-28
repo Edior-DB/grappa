@@ -170,14 +170,14 @@ Not API: `Object.Payload` internals beyond those helpers,
 
 ```sh
 # shared: the cup uses its host's runtime
-build/grappa build-cup --shared examples/extensions/counter.zig -o counter.cup
+bin/grappa build-cup --shared examples/extensions/counter.zig -o counter.cup
 
 # static: linked into one executable
-build/grappa build examples/extensions/driver.pn \
+bin/grappa build examples/extensions/driver.pn \
     --ext examples/extensions/counter.zig -o driver
 ```
 
-The hand-written route in `counter.zig`'s header stages `src/*.zig` beside
+The hand-written route in `counter.zig`'s header stages `core/*.zig` beside
 the cup and runs `zig build-lib counter.zig -dynamic -lc -lncursesw
 -ltinfo -O ReleaseSafe -femit-bin=counter.cup`; cups link the same
 libraries as programs, because a cup never runs the terminal loop and the

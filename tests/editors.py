@@ -1,11 +1,11 @@
 """Checks the editor folders under editors/ against Grappa itself.
 
 Colours are compared, byte by byte, with the tokens of `tokenize` in
-src/frontend.zig, for every .pn file of the repository, every ```grappa block
+core/frontend.zig, for every .pn file of the repository, every ```grappa block
 of BOOK.md and tests/editors/tricky.pn: Vim's in a headless Neovim, VS Code's
 with the TextMate engine inside an installed VS Code, which is only read.
 
-Usage: python3 tests/editors.py build/grappa
+Usage: python3 tests/editors.py bin/grappa
 """
 
 import json
@@ -62,7 +62,7 @@ def sources(scratch):
 def lexer(scratch, files):
     tool = scratch / "tokens"
     run([os.getenv("ZIG", "zig"), "build-exe", "--dep", "frontend", f"-Mroot={HERE / 'tokens.zig'}",
-         f"-Mfrontend={ROOT / 'src' / 'frontend.zig'}", "--cache-dir", ROOT / "build" / "zig-cache",
+         f"-Mfrontend={ROOT / 'core' / 'frontend.zig'}", "--cache-dir", ROOT / "build" / "zig-cache",
          "--global-cache-dir", ROOT / "build" / "zig-global", f"-femit-bin={tool}"], limit=120, check=True)
     tokens = {}
     for line in run([tool, *files], check=True).stdout.decode().splitlines():

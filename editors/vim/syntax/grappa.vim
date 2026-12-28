@@ -1,5 +1,5 @@
 " Vim syntax file for Grappa. It follows the lexer, `tokenize` in
-" src/frontend.zig: a word takes in inner `.` and `:` and one final `?`.
+" core/frontend.zig: a word takes in inner `.` and `:` and one final `?`.
 if exists('b:current_syntax')
   finish
 endif

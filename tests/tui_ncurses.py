@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wide-character ncurses backend tests for the Grappa built-in TUI.
 
-Run as `python3 tests/tui_ncurses.py build/grappa`. The fixtures mirror the
+Run as `python3 tests/tui_ncurses.py bin/grappa`. The fixtures mirror the
 helper style in tests/compatibility.py: real ptys, raw output byte checks, and
 termios restoration assertions.
 """
@@ -21,6 +21,8 @@ import termios
 import time
 
 GRAPPA = Path(sys.argv[1]).resolve()
+# A developer's setting must not reach the tests.
+os.environ.pop("GRAPPA_HOME", None)
 # `make test-quick` passes `-k not run-native`; the pty tests then cover the
 # interpreted run only, skipping the native build and run-native passes.
 QUICK = any(after == "-k" and name == "not" and target == "run-native"

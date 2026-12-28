@@ -6,6 +6,7 @@ const emitter = @import("emitter.zig");
 const runtime = @import("runtime.zig");
 const api = @import("host_api.zig");
 const cup_library = runtime.cup_library;
+const home = @import("home.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ.Map;
@@ -160,24 +161,31 @@ const Build = struct {
         return .{ .abi = @bitCast(runtime.abi_token), .layout = api.layout, .digest = digest, .kind = kind, .source = source, .deps = deps, .intact = true };
     }
 
-    /// The folder holding a current `libgrappa.so`, which is built when there
-    /// is none: beside `grappa`, or in the user's data folder.
+    /// The folder holding a current `libgrappa.so`: `lib/` in Grappa's home
+    /// folder (see home.zig), else the user's data folder. When neither does,
+    /// it is built in `lib/` if that is a writable folder already there, which
+    /// is never created, and otherwise in the data folder.
     fn runtimeLibrary(b: *Build) ![]const u8 {
         var parts: [runtime_modules.len][]const u8 = undefined;
         inline for (runtime_modules, 0..) |module, index| parts[index] = @embedFile(module);
         const digest = digestOf(&parts);
-        const home = try std.process.executableDirPathAlloc(b.io, b.a);
+        const root = home.find(b.a, b.io, b.environment) catch |err| switch (err) {
+            error.NotAFolder => return refuse("GRAPPA_HOME is not a folder: {s}", .{b.environment.get("GRAPPA_HOME").?}),
+            else => |other| return other,
+        };
+        const lib = try b.join(&.{ root, "lib" });
         const data: ?[]const u8 = if (b.environment.get("XDG_DATA_HOME")) |given|
             (if (given.len != 0) try b.join(&.{ given, "grappa" }) else null)
         else
             null;
         const fallback = data orelse if (b.environment.get("HOME")) |user| try b.join(&.{ user, ".local/share/grappa" }) else null;
-        for ([_]?[]const u8{ home, fallback }) |candidate| {
+        for ([_]?[]const u8{ lib, fallback }) |candidate| {
             const dir = candidate orelse continue;
             if (current(try b.inspect(try b.join(&.{ dir, "libgrappa.so" })), digest)) return dir;
         }
-        const writable = access((try b.a.dupeSentinel(u8, home, 0)).ptr, 2) == 0;
-        const dir = if (writable) home else fallback orelse return refuse("{s} is not writable and there is no home folder for libgrappa.so", .{home});
+        // With "/.", only a folder passes.
+        const writable = access((try std.fmt.allocPrintSentinel(b.a, "{s}/.", .{lib}, 0)).ptr, 2) == 0;
+        const dir = if (writable) lib else fallback orelse return refuse("{s} is not a writable folder, and without XDG_DATA_HOME or HOME there is nowhere else to build libgrappa.so", .{lib});
         try Io.Dir.cwd().createDirPath(b.io, dir);
         const out = try b.join(&.{ dir, "libgrappa.so" });
         std.debug.print("grappa: building {s} (once per Grappa version)\n", .{out});
@@ -326,8 +334,8 @@ pub fn build(a: Allocator, io: Io, environment: *const Environ, request: Request
         } else if (!Build.current(found, item.digest) or found.?.kind != item.kind) try changed.append(a, item);
     }
 
-    var home: []const u8 = "";
-    if (!request.cup) home = try b.runtimeLibrary();
+    var library: []const u8 = "";
+    if (!request.cup) library = try b.runtimeLibrary();
 
     defer for (changed.items) |item| if (item.built.len != 0) b.remove(item.built);
     var running: [jobs]std.process.Child = undefined;
@@ -369,7 +377,7 @@ pub fn build(a: Allocator, io: Io, environment: *const Environ, request: Request
         var compiler = try b.spawn(&.{ b.driver, "build-obj", root_path, "-lc", "-fPIC", "-fstrip", "-fllvm", "-O", own_mode, "--cache-dir", try b.join(&.{ b.work, "cache" }), try b.print("-femit-bin={s}", .{object}) });
         if (!try b.wait(&compiler)) return 1;
         // The run path: the folder linked against, then the program's own.
-        var linker = try b.spawn(&.{ b.driver, "cc", object, try b.join(&.{ home, "libgrappa.so" }), "-o", built, "-s", try b.print("-Wl,-rpath,{s}", .{home}), "-Wl,-rpath,$ORIGIN", "-Wl,-z,stack-size=16777216" });
+        var linker = try b.spawn(&.{ b.driver, "cc", object, try b.join(&.{ library, "libgrappa.so" }), "-o", built, "-s", try b.print("-Wl,-rpath,{s}", .{library}), "-Wl,-rpath,$ORIGIN", "-Wl,-z,stack-size=16777216" });
         if (!try b.wait(&linker)) return 1;
     }
 

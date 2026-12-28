@@ -27,6 +27,8 @@ import multiprocessing
 import traceback
 
 GRAPPA = Path(sys.argv[1]).resolve()
+# A developer's setting must not reach the tests.
+os.environ.pop("GRAPPA_HOME", None)
 # `make test-quick` names fixtures to skip with `-k not <name>`; nothing else
 # may follow the binary path, so the flags are consumed here.
 excluded = set()
@@ -401,7 +403,7 @@ def compile_slot():
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                cache = GRAPPA.parent / "zig-global" / f"w{index}"
+                cache = Path(__file__).resolve().parent.parent / "build/zig-global" / f"w{index}"
                 cache.mkdir(parents=True, exist_ok=True)
                 yield {"ZIG_GLOBAL_CACHE_DIR": str(cache)}
                 return
@@ -483,7 +485,7 @@ def invoke(*args, env=None, input=None, timeout=None):
 
 def split_program(args):
     """The arguments of `run-native` as those of `build`, the flags the built
-    program takes, and the script's arguments (src/main.zig)."""
+    program takes, and the script's arguments (core/main.zig)."""
     words = [str(arg) for arg in args]
     build, flags, index = [], [], 0
     while index < len(words):
@@ -2132,7 +2134,7 @@ def test_compiled_cups(root):
     cases = []
     extsdk = root / "extsdk"
     extsdk.mkdir()
-    for source in sorted(Path("src").glob("*.zig")):
+    for source in sorted(Path("core").glob("*.zig")):
         shutil.copy(source, extsdk / source.name)
     shutil.copy("examples/extensions/counter.zig", extsdk / "counter.zig")
 
@@ -2314,7 +2316,7 @@ def test_bare_cup_load(root):
     and `get` answers the count unchanged."""
     cupdir = root / "barecup"
     cupdir.mkdir()
-    for source in sorted(Path("src").glob("*.zig")):
+    for source in sorted(Path("core").glob("*.zig")):
         shutil.copy(source, cupdir / source.name)
     shutil.copy("examples/extensions/counter.zig", cupdir / "counter.zig")
     args = ["zig", "build-lib", "counter.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
@@ -2369,7 +2371,7 @@ def build_async_cup(root):
             return
         extsdk = root / "async-extsdk"
         extsdk.mkdir()
-        for source in sorted(Path("src").glob("*.zig")):
+        for source in sorted(Path("core").glob("*.zig")):
             shutil.copy(source, extsdk / source.name)
         shutil.copy("examples/extensions/async.zig", extsdk / "async.zig")
         args = ["zig", "build-lib", "async.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
@@ -4830,10 +4832,10 @@ def test_shared(root):
         result = run(program)
         assert result.returncode == 1 and all(piece in result.stderr for piece in pieces), result
 
-    # The first build of the run makes the runtime library, beside grappa.
+    # The first build of the run makes the runtime library, in lib/ beside bin/.
     put(root / "first", {"one.pn": '"one" say\n'})
     build(root / "first/one.pn", "-o", root / "first/one")
-    library = GRAPPA.parent / "libgrappa.so"
+    library = GRAPPA.parent.parent / "lib/libgrappa.so"
     assert library.exists(), library
     made = library.stat().st_mtime_ns
     says(run(root / "first/one"), "one\n")
@@ -5002,16 +5004,48 @@ def test_shared(root):
     result = run(root / "first/stale")
     assert result.returncode == 1 and result.stdout == "" and "rebuild" in result.stderr, result
 
-    # A folder of grappa that cannot be written: the library goes to the
+    # GRAPPA_HOME, here a symlink: its lib/ is used, and the program's run
+    # path is the real folder.
+    elsewhere = root / "elsewhere"
+    (elsewhere / "lib").mkdir(parents=True)
+    shutil.copy(library, elsewhere / "lib/libgrappa.so")
+    (root / "home-link").symlink_to(elsewhere)
+    env = {**os.environ, "GRAPPA_HOME": str(root / "home-link"), "XDG_DATA_HOME": str(root / "no-data")}
+    result = build(root / "first/one.pn", "-o", root / "first/elsewhere", env=env)
+    assert "building" not in result.stderr, result
+    (root / "home-link").unlink()
+    says(run(root / "first/elsewhere"), "one\n")
+    (elsewhere / "lib/libgrappa.so").rename(elsewhere / "lib/away")
+    result = run(root / "first/elsewhere")
+    assert result.returncode != 0 and "libgrappa.so" in result.stderr, result
+    missing = root / "nowhere"
+    result = build(root / "first/one.pn", "-o", root / "first/nowhere", ok=False,
+                   env={**os.environ, "GRAPPA_HOME": str(missing)})
+    assert result.returncode == 1 and f"grappa: GRAPPA_HOME is not a folder: {missing}\n" == result.stderr, result
+    assert not missing.exists() and not (root / "first/nowhere").exists()
+
+    # A grappa outside bin/, with no lib/: the data folder, and no lib/ made.
+    plain = root / "plain"
+    plain.mkdir()
+    shutil.copy(GRAPPA, plain / "grappa")
+    result = run(plain / "grappa", "build", "--shared", root / "first/one.pn", "-o", root / "first/plain",
+                 env={**os.environ, "XDG_DATA_HOME": str(root / "plain-data")}, timeout=COMPILE_LIMIT)
+    assert result.returncode == 0 and "building" in result.stderr, result
+    says(run(root / "first/plain"), "one\n")
+    assert (root / "plain-data/grappa/libgrappa.so").exists()
+    assert not (plain / "lib").exists() and not (root / "lib").exists()
+
+    # A lib/ of grappa that cannot be written: the library goes to the
     # user's data folder, and the program finds it there.
     closed = root / "closed"
-    closed.mkdir()
-    shutil.copy(GRAPPA, closed / "grappa")
-    closed.chmod(0o500)
+    (closed / "bin").mkdir(parents=True)
+    (closed / "lib").mkdir()
+    shutil.copy(GRAPPA, closed / "bin/grappa")
+    (closed / "lib").chmod(0o500)
     data = root / "data"
     env = {**os.environ, "XDG_DATA_HOME": str(data)}
     try:
-        result = run(closed / "grappa", "build", "--shared", root / "first/one.pn", "-o", root / "first/closed",
+        result = run(closed / "bin/grappa", "build", "--shared", root / "first/one.pn", "-o", root / "first/closed",
                      env=env, timeout=COMPILE_LIMIT)
         assert result.returncode == 0 and "building" in result.stderr, result
         says(run(root / "first/closed"), "one\n")
@@ -5019,7 +5053,7 @@ def test_shared(root):
         result = run(root / "first/closed")
         assert result.returncode != 0 and "libgrappa.so" in result.stderr, result
     finally:
-        closed.chmod(0o700)
+        (closed / "lib").chmod(0o700)
 
     # A closed pipe ends the program by signal, and Ctrl-C reaches it and the
     # command it waits for.
@@ -5212,18 +5246,18 @@ AFFECTS = (
     ("*.md docs/* plans/* reports/* LICENSE* .gitignore", ()),
     ("tests/book.py", ("book",)),
     ("tests/tui_ncurses.py", ("tui",)),
-    ("src/host.zig src/host_api.zig src/hosted/* src/emitter.zig",
+    ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
      ("check_core", "test_hosted", "test_shared", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("src/shared_build.zig src/shared_lib.zig src/cup_library.zig", ("check_core", "test_shared", "test_compiled_cups", "tui")),
-    ("src/runtime.zig src/interpreter.zig src/frontend.zig src/binder.zig src/main.zig", CORE_SET),
-    ("src/repl.zig src/line_editor.zig src/show.zig", ("test_repl",)),
-    ("src/relalg.zig src/mixin.zig", ("check_core", "test_mixins")),
-    ("src/cli*.zig src/command_pool.zig src/command_pipeline.zig", PROCESSES),
-    ("src/process.zig src/path.zig src/directory.zig",
+    ("core/shared_build.zig core/home.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_compiled_cups", "tui")),
+    ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig core/main.zig", CORE_SET),
+    ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
+    ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),
+    ("core/cli*.zig core/command_pool.zig core/command_pipeline.zig", PROCESSES),
+    ("core/process.zig core/path.zig core/directory.zig",
      ("check_core", "test_shell_objects", "test_csv_and_process", "test_process_sweep")),
-    ("src/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
-    ("src/git_status.zig", ("test_git_status", "test_cli_pipelines")),
-    ("src/terminal*.zig src/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
+    ("core/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
+    ("core/git_status.zig", ("test_git_status", "test_cli_pipelines")),
+    ("core/terminal*.zig core/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
     ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl")),
     ("examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
     ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
@@ -5232,11 +5266,11 @@ AFFECTS = (
 )
 # Which of the two Zig test roots a source file belongs to; any other source
 # is part of the runtime.
-BINDER_SOURCES = ("src/binder.zig", "src/frontend.zig", "src/syntax.zig")
-NOT_UNIT_TESTED = ("src/main.zig", "src/shared_build.zig", "src/shared_lib.zig", "src/host.zig", "src/host_api.zig", "src/hosted/runtime.zig",
-                   "src/hosted/cli.zig", "src/hosted/terminal.zig", "src/emitter.zig", "src/interpreter.zig", "src/repl.zig")
+BINDER_SOURCES = ("core/binder.zig", "core/frontend.zig", "core/syntax.zig")
+NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
+                   "core/hosted/cli.zig", "core/hosted/terminal.zig", "core/emitter.zig", "core/interpreter.zig", "core/repl.zig")
 # Source files with unit tests of their own.
-OWN_TESTS = ("src/line_editor.zig", "src/show.zig")
+OWN_TESTS = ("core/line_editor.zig", "core/show.zig")
 
 
 def git(*args):
@@ -5282,9 +5316,9 @@ def plan(files, base):
             chosen.setdefault(name, []).append(why)
 
     for path in files:
-        if path.startswith("src/") and path.endswith(".zig") and path not in NOT_UNIT_TESTED:
-            units.add(path if path in OWN_TESTS else "src/binder.zig" if path in BINDER_SOURCES else "src/runtime.zig")
-        if path == "src/interpreter.zig":
+        if path.startswith("core/") and path.endswith(".zig") and path not in NOT_UNIT_TESTED:
+            units.add(path if path in OWN_TESTS else "core/binder.zig" if path in BINDER_SOURCES else "core/runtime.zig")
+        if path == "core/interpreter.zig":
             choose(("book-interpreted",), path)
         if path == "tests/compatibility.py":
             names, left = changed_tests(base)
@@ -5343,7 +5377,7 @@ def main():
             selected = [fixture for fixture in FIXTURES if fixture.__name__ in chosen]
             shared_checks = tuple(shared for shared in (check_core, check_tui_build) if shared.__name__ in chosen)
             for unit in units:
-                command = ["zig", "test", unit, *(["-lc"] if unit != "src/binder.zig" else [])]
+                command = ["zig", "test", unit, *(["-lc"] if unit != "core/binder.zig" else [])]
                 if not run_step(command):
                     failed_steps.append(unit)
         try:

@@ -1,4 +1,11 @@
 /build/
+# Built files; each folder keeps its README.
+/bin/*
+!/bin/README.md
+/lib/*
+!/lib/README.md
+*.cup
+*.so
 /.zig-cache/
 /zig-out/
 __pycache__/

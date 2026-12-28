@@ -34,7 +34,7 @@ fn computeAbiToken() u32 {
     // steps, well past the default branch quota.
     @setEvalBranchQuota(1 << 21);
     var hash = std.hash.Wyhash.init(0);
-    // The module list is exactly the one `src/main.zig` copies beside generated
+    // The module list is exactly the one `core/main.zig` copies beside generated
     // programs (and cups' temp dirs), so a cup embedding that set hashes
     // identical bytes.
     inline for (.{
