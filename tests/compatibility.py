@@ -477,10 +477,10 @@ def run_command(args, *, timeout=None, env=None, cwd=None, input=None, text=Fals
     return result
 
 
-def invoke(*args, env=None, input=None, timeout=None):
+def invoke(*args, env=None, input=None, timeout=None, cwd=None):
     if env is None and args[0] not in COMPILING:
         env = interpreted_environment()
-    return execute([GRAPPA, *args], text=True, env=env, input=input, timeout=timeout)
+    return execute([GRAPPA, *args], text=True, env=env, input=input, timeout=timeout, cwd=cwd)
 
 
 def split_program(args):
@@ -5320,6 +5320,171 @@ def test_home_cups(root):
         assert invoke(flag, env=environment()).returncode == 0
 
 
+def test_installed_cups(root):
+    """`load` of a plain name: beside the program, then the `cups/` of the
+    folders above it and of the start folder, Grappa's home, and the user's
+    cups. A `cups/` with a `cups.lock` beside it holds installed cups."""
+    home, data, project, app = root / "home", root / "xdg/grappa", root / "project", root / "app"
+    cups, users = project / "cups", data / "cups"
+
+    def put(folder, files):
+        for name, source in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(source)
+
+    def cup(value):
+        return f'export Who\nWho = (): "{value}".\nHidden = "seen"\n'
+
+    put(home, {"cups/who.pn": cup("home"), "cups/both.pn": cup("home")})
+    put(users, {"who.pn": cup("user"), "both.pn": cup("user"), "mine.pn": cup("mine")})
+    put(project, {
+        "cups.lock": "",
+        "cups/who.pn": cup("project"),
+        "cups/near.pn": cup("outer"),
+        "cups/tick.pn": '"tick loaded" say\nexport Bump\ncount = 0\nBump = ():\n  count = count + 1\n  count\n.\n',
+        "cups/relay.pn": 'load "tick" as t\nexport Next\nNext = (): t Bump().\n',
+        "cups/inside.pn": 'load "counter" as c\nexport Five\nFive = (): x = c Counter(4)\n  x inc\n.\n',
+        "main.pn": 'load "who"\n(Who(), Hidden) say\n',
+        "sub/show.pn": 'load "who"\n(Who(), Hidden) say\n',
+        "sub/named.pn": 'load "who.cup" as c\nload "who.pn" as s\n(c Who(), s Who()) say\n',
+        "sub/slash.pn": 'load "cups/who"\n(Who(), Hidden) say\n',
+        "sub/once.pn": 'load "relay" as r\nload "tick" as t\n(r Next(), t Bump()) say\n',
+        "sub/use.pn": ('load "who"\nload "counter" as c\nload "inside" as i\n'
+                       'x = c Counter(1)\n(Who(), x inc, i Five()) say\n'),
+        "inner/cups.lock": "",
+        "inner/main.pn": 'load "near"\nWho() say\n'})
+    for folder in (cups, project / "inner/cups", users):
+        folder.mkdir(parents=True, exist_ok=True)
+    shutil.copy("ext/counter.zig", cups / "counter.zig")
+    shutil.copy("ext/counter.zig", project / "inner/cups/near.zig")
+    shutil.copy("ext/counter.zig", users / "tally.zig")
+    put(app, {"show.pn": 'load "who"\n(Who(), Hidden) say\n', "show-both.pn": 'load "both"\nWho() say\n',
+              "show-mine.pn": 'load "mine"\nWho() say\n', "show-tally.pn": 'load "tally" as t\nx = t Counter(3)\nx inc say\n'})
+    # Without cups.lock: a project's own files, and no Zig sources.
+    loose = root / "loose"
+    put(loose, {"cups/who.pn": cup("loose"), "cups/both.zig": "not a cup\n",
+                "sub/show.pn": 'load "who"\n(Who(), Hidden) say\n', "sub/show-both.pn": 'load "both"\nWho() say\n'})
+    (home / "lib").mkdir()
+    runtime = GRAPPA.parent.parent / "lib/libgrappa.so"
+    if runtime.exists():
+        shutil.copy(runtime, home / "lib/libgrappa.so")
+
+    def environment(base=None):
+        return {**(os.environ if base is None else base), "GRAPPA_HOME": str(home), "XDG_DATA_HOME": str(data.parent)}
+
+    def run(*args, cwd=None):
+        result = invoke(*args, env=environment({**interpreted_environment(), "LD_DEBUG": "files"}), cwd=cwd)
+        opened = set(re.findall(r"file=(\S+\.cup) ", result.stderr))
+        said = "".join(line + "\n" for line in result.stderr.splitlines() if not re.match(r"\s*\d+:", line) and line.strip())
+        return result.returncode, result.stdout, said, opened
+
+    def says(args, expected, opens=(), warned="", cwd=None):
+        status, out, said, opened = run(*args, cwd=cwd)
+        assert (status, out, said) == (0, expected, warned), (args, status, out, said)
+        assert opened == {str(path) for path in opens}, (args, opened)
+
+    def fails(args, message):
+        status, _, said, _ = run(*args)
+        assert status == 1 and message in said, (args, status, said)
+
+    def compile_(*args, cwd=None):
+        result = invoke(*args, env=environment(), cwd=cwd)
+        assert result.returncode == 0, (args, result.stderr)
+        return result
+
+    def cup_of(source):
+        return functools.partial(compile_, "build-cup", "--shared", source, "-o", source.with_suffix(".cup"))
+
+    def not_compiled(name, path, advice="run grappa install"):
+        return f"cup '{name}' is not compiled: {path}; {advice}"
+
+    # The order of the places, from source. An installed `.pn` runs as a cup:
+    # a bare load merges what it exports.
+    of_project = '(project, nil)\n'
+    says((project / "main.pn",), of_project)
+    says((project / "sub/show.pn",), of_project)
+    says((app / "show.pn",), '(home, nil)\n')
+    says((app / "show.pn",), of_project, cwd=project)
+    says((app / "show-both.pn",), "home\n")
+    says((app / "show-mine.pn",), "mine\n")
+    says((loose / "sub/show.pn",), '(loose, seen)\n')
+    says((loose / "sub/show-both.pn",), "home\n")
+    says((project / "sub/slash.pn",), '(project, seen)\n')
+    says((project / "sub/once.pn",), "tick loaded\n(1, 2)\n")
+    # The nearest folder that has the name in any form decides.
+    fails((project / "inner/main.pn",), not_compiled("near", project / "inner/cups/near.zig"))
+    fails((project / "sub/use.pn",), not_compiled("counter", cups / "counter.zig"))
+    fails((app / "show-tally.pn",), not_compiled("tally", users / "tally.zig", "run grappa install --user"))
+    # A file beside the program wins over every folder of cups.
+    put(project / "own", {"who.pn": 'Who = (): "own".\nHidden = 1\n', "main.pn": 'load "who"\n(Who(), Hidden) say\n'})
+    says((project / "own/main.pn",), "(own, 1)\n")
+
+    together([cup_of(cups / "who.pn"), cup_of(cups / "tick.pn"), cup_of(cups / "counter.zig"),
+              cup_of(users / "tally.zig")])
+    compiled = lambda *names: [cups / f"{name}.cup" for name in names]
+    says((project / "main.pn",), of_project, compiled("who"))
+    says((project / "sub/show.pn",), of_project, compiled("who"))
+    says((project / "sub/named.pn",), "(project, project)\n", compiled("who"))
+    says((project / "sub/once.pn",), "tick loaded\n(1, 2)\n", compiled("tick"))
+    says((app / "show-tally.pn",), "4\n", [users / "tally.cup"])
+    used = "(project, 2, 5)\n"
+    says((project / "sub/use.pn",), used, compiled("who", "counter"))
+
+    # An edited `.pn` wins over its library; an older Zig library is used, and
+    # said so. `check` reads sources. Without a source the library is the cup.
+    who = cups / "who.pn"
+    who.write_text(cup("edited"))
+    says((project / "sub/show.pn",), '(edited, nil)\n')
+    who.write_text(cup("project"))
+    for path, program, out, opens, advice in (
+            (cups / "counter.zig", project / "sub/use.pn", used, compiled("who", "counter"), "run grappa install"),
+            (users / "tally.zig", app / "show-tally.pn", "4\n", [users / "tally.cup"], "run grappa install --user")):
+        made_from = path.read_text()
+        path.write_text(made_from + "// newer\n")
+        says((program,), out, opens, warned=f"grappa: warning: {path.with_suffix('.cup')} is older than {path}; {advice}\n")
+        says(("check", program), "")
+        path.write_text(made_from)
+    who.rename(cups / "away")
+    says((project / "sub/show.pn",), of_project, compiled("who"))
+    (cups / "away").rename(who)
+
+    # A moved project stays current, and a cup built there over a sibling
+    # compiled before the move records the files where they are now.
+    moved = root / "moved"
+    project.rename(moved)
+    project, cups = moved, moved / "cups"
+    says((project / "sub/show.pn",), of_project, compiled("who"))
+    says((project / "sub/use.pn",), used, compiled("who", "counter"))
+    cup_of(cups / "relay.pn")()
+    says((project / "sub/once.pn",), "tick loaded\n(1, 2)\n", compiled("tick", "relay"))
+    tick = cups / "tick.pn"
+    ticking = tick.read_text()
+    tick.write_text(ticking + "# edited\n")
+    says((project / "sub/once.pn",), "tick loaded\n(1, 2)\n")
+    tick.write_text(ticking)
+
+    # Every other mode. A standalone program holds what it loads.
+    out = root / "out"
+    for name in ("alone", "shared"):
+        (out / name).mkdir(parents=True)
+    says(("check", project / "sub/use.pn"), "")
+    emitted = run("emit", project / "sub/use.pn")[1]
+    assert emitted.count('@import("ext_0.zig")') == 1 and "ext_1.zig" not in emitted, emitted[:2000]
+    assert "loadStaticCup" in emitted and "loadCompiledCup(ctx" not in emitted
+    built = together([functools.partial(compile_, "build", project / "sub/use.pn", "-o", out / "alone/use"),
+                      functools.partial(compile_, "build", "--shared", project / "sub/use.pn", "-o", out / "shared/use"),
+                      functools.partial(compile_, "build", app / "show-mine.pn", "-o", out / "alone/mine"),
+                      functools.partial(compile_, "run-native", project / "sub/use.pn"),
+                      functools.partial(compile_, "run-native", project / "sub/once.pn"),
+                      functools.partial(compile_, "run-native", app / "show-both.pn")])
+    assert [result.stdout for result in built[3:]] == [used, "tick loaded\n(1, 2)\n", "home\n"], built
+    project.rename(root / "gone")
+    data.rename(root / "gone-data")
+    for program, expected in (("alone/use", used), ("shared/use", used), ("alone/mine", "mine\n")):
+        result = execute([out / program], text=True)
+        assert (result.returncode, result.stdout, result.stderr) == (0, expected, ""), (program, result)
+
+
 def test_build_cups(root):
     """`build-cup --shared` with no source: every cup of the home into its
     `lib/`, each after the cups it loads, and only what changed."""
@@ -5556,6 +5721,7 @@ FIXTURES = (
     test_repl,
     test_shared,
     test_home_cups,
+    test_installed_cups,
     test_build_cups,
     test_external_commands,
 )
@@ -5674,11 +5840,11 @@ AFFECTS = (
     ("tests/book.py", ("book",)),
     ("tests/tui_ncurses.py", ("tui",)),
     ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
-     ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
-    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "tui")),
+     ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
+    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
+    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "tui")),
     ("core/cups_build.zig", ("test_build_cups",)),
-    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_build_cups", "test_external_commands")),
+    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_installed_cups", "test_build_cups", "test_external_commands")),
     ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig", CORE_SET),
     ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
     ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),
@@ -5689,7 +5855,7 @@ AFFECTS = (
     ("core/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("core/terminal*.zig core/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
     ("core/cups/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl", "test_static_extensions", "test_shared")),
-    ("ext/* core/cups/* examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load", "test_home_cups", "test_build_cups")),
+    ("ext/* core/cups/* examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load", "test_home_cups", "test_installed_cups", "test_build_cups")),
     ("cups/* examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
     ("site/*", ("test_site", "test_site_generator")),

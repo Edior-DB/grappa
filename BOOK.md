@@ -997,17 +997,29 @@ driver.pn --ext counter.zig -o driver` links the extension into the
 generated executable instead of loading a `.cup`. Both routes are in
 [ZIG-CUPS.md](ZIG-CUPS.md), the authoring guide.
 
-`load "stats"` looks upward from the loading file, then in the start
-folder, for `stats.cup` and then for `stats.pn`. When it finds neither, or
-only the `stats.pn` of the home's own `cups/`, it
-looks in Grappa's home folder (`GRAPPA_HOME`, else found from where
-`grappa` is): `lib/stats.cup` if it is current, else the source,
-`cups/stats.pn`, `ext/stats.zig` or `core/cups/stats.zig`. A Zig source
-cannot be interpreted, so an older `lib/stats.cup` is used with a warning,
-and a missing one is an error; run `make` in the home folder. A cup from the
-home behaves like a compiled one however it is loaded. A standalone `build`
-does not depend on `lib/`: it compiles or links the home's source into the
-executable.
+`load "stats"`, a name without `/`, looks in these places and takes the
+first that answers:
+
+1. `stats.cup`, then `stats.pn`, upward from the loading file and in the
+   start folder;
+2. `cups/` of each folder upward from the loading file, nearest first, then
+   `cups/` of the start folder;
+3. Grappa's home folder (`GRAPPA_HOME`, else found from where `grappa`
+   is), with its sources in `cups/`, `ext/` and `core/cups/` and its compiled
+   cups in `lib/`;
+4. `cups/` in the user's data folder, `$XDG_DATA_HOME/grappa` or
+   `~/.local/share/grappa`.
+
+A `cups/` with a file `cups.lock` beside it, and the user's `cups/`, hold
+installed cups: `stats.pn` or `stats.zig`, with its compiled `stats.cup`
+beside it (`build-cup --shared` makes it). Any other `cups/` holds your own
+`stats.cup` or `stats.pn`, and a `.zig` there is not used.
+
+For a cup of the home or an installed one, the compiled file is used while
+its sources are unchanged, else the `.pn` source, which then behaves like a
+compiled cup however it is loaded. A Zig source cannot be interpreted: an
+older compiled cup is used with a warning, and a missing one is an error. A
+standalone `build` compiles or links the source into the executable.
 
 `grappa build --shared tool.pn -o tool` makes a small executable that uses
 `libgrappa.so`, the runtime built once for each Grappa version. Every cup it

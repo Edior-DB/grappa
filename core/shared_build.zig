@@ -173,11 +173,7 @@ const Build = struct {
         const digest = digestOf(&parts);
         const root = try home.require(b.a, b.io, b.environment) orelse return error.Refused;
         const lib = try b.join(&.{ root, "lib" });
-        const data: ?[]const u8 = if (b.environment.get("XDG_DATA_HOME")) |given|
-            (if (given.len != 0) try b.join(&.{ given, "grappa" }) else null)
-        else
-            null;
-        const fallback = data orelse if (b.environment.get("HOME")) |user| try b.join(&.{ user, ".local/share/grappa" }) else null;
+        const fallback = try home.data(b.a, b.environment);
         for ([_]?[]const u8{ lib, fallback }) |candidate| {
             const dir = candidate orelse continue;
             if (current(try b.inspect(try b.join(&.{ dir, "libgrappa.so" })), digest)) return dir;
@@ -239,15 +235,19 @@ fn inputsOf(b: *Build, request: Request, shared: *const emitter.Shared) ![]const
 }
 
 /// The folder of the root source of the compiled cup at `path`. For a cup of
-/// the home's `lib/` it is that of the home's source: the trailer's path is of
-/// where the home was when the cup was built.
+/// the home's `lib/` or of an installed-cups folder it is that of the source
+/// there: the trailer's path is of where that was when the cup was built.
 fn sourceFolder(b: *Build, path: []const u8, recorded: []const u8) ![]const u8 {
     const root = try home.require(b.a, b.io, b.environment) orelse return error.Refused;
-    const lib = try realPath(b, try b.join(&.{ root, "lib" }));
-    if (std.mem.eql(u8, lib, try realPath(b, std.fs.path.dirname(path) orelse "."))) {
-        if (try home.source(b.a, b.io, root, std.fs.path.stem(path))) |found|
-            return realPath(b, std.fs.path.dirname(found).?);
-    }
+    const folder = try realPath(b, std.fs.path.dirname(path) orelse ".");
+    const set: ?home.Cups = if (std.mem.eql(u8, folder, try realPath(b, try b.join(&.{ root, "lib" }))))
+        try home.ofHome(b.a, root)
+    else if (std.mem.eql(u8, folder, try realPath(b, try b.join(&.{ root, "cups" }))))
+        null
+    else
+        try home.installed(b.a, b.io, folder, if (try home.data(b.a, b.environment)) |data| try realPath(b, data) else null);
+    if (set) |cups| if (try cups.source(b.a, b.io, std.fs.path.stem(path))) |found|
+        return realPath(b, std.fs.path.dirname(found).?);
     return std.fs.path.dirname(recorded) orelse ".";
 }
 

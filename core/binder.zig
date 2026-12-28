@@ -582,7 +582,7 @@ const Binder = struct {
             b.diagnostic.source = source.path;
             return err;
         };
-        const unit_kind: UnitKind = if (source.home) .cup else kind;
+        const unit_kind: UnitKind = if (source.cup) .cup else kind;
         var sub = try bind(b.a, source.path, tree, unit_kind, b.diagnostic, checker);
         defer sub.deinit(b.a);
         // The export names are slices of the module source; only the list itself is the sub-unit's.

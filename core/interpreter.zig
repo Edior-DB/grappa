@@ -19,8 +19,8 @@ pub const State = struct {
     warnings: []const binder.Warning = &.{},
     eval_cache: std.StringHashMapUnmanaged(rt.Code) = .empty,
     module_aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// The home's source cups loaded so far, by path.
-    home_cups: std.StringHashMapUnmanaged(void) = .empty,
+    /// The source cups of the home and the installed ones loaded so far, by path.
+    cup_sources: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn prepare(s: *State, path: []const u8, tree: *Node, diagnostic: *front.Diagnostic) front.Error!rt.Code {
         return s.prepareKind(path, tree, .program, diagnostic);
@@ -112,9 +112,9 @@ pub const State = struct {
         const origin = ctx.source orelse "<load>";
         const alias = try std.mem.concat(temporary, u8, &.{ origin, "\x00", name });
         if (s.module_aliases.get(alias)) |path| {
-            // A compiled cup, or one of the home, is merged by every bare
+            // A compiled cup, or one of the home or installed, is merged by every bare
             // load; any other source keeps the kind of its first load.
-            if (s.home_cups.contains(path) or std.mem.endsWith(u8, path, ".cup")) {
+            if (s.cup_sources.contains(path) or std.mem.endsWith(u8, path, ".cup")) {
                 if (ctx.cups.get(path)) |cup| {
                     try rt.mergeCup(ctx, cup);
                     return cup;
@@ -128,8 +128,8 @@ pub const State = struct {
             return loaded;
         }
         const source = (s.read(temporary, origin, name) catch |err|
-            return sourceError(ctx, .{}, err)) orelse return s.notFound(temporary, ctx, name);
-        if (source.home) {
+            return sourceError(ctx, .{}, err)) orelse return s.notFound(temporary, ctx, origin, name);
+        if (source.cup) {
             const cup = try s.sourceCup(temporary, ctx, source, alias);
             try rt.mergeCup(ctx, cup);
             return cup;
@@ -168,13 +168,13 @@ pub const State = struct {
         }
         if (try s.compiledCup(temporary, ctx, origin, name, alias)) |loaded| return loaded;
         const source = (s.read(temporary, origin, name) catch |err|
-            return sourceError(ctx, .{}, err)) orelse return s.notFound(temporary, ctx, name);
+            return sourceError(ctx, .{}, err)) orelse return s.notFound(temporary, ctx, origin, name);
         return s.sourceCup(temporary, ctx, source, alias);
     }
 
-    fn notFound(s: *State, temporary: std.mem.Allocator, ctx: *rt.Context, name: []const u8) rt.Failure {
+    fn notFound(s: *State, temporary: std.mem.Allocator, ctx: *rt.Context, origin: []const u8, name: []const u8) rt.Failure {
         if (s.loader.missing) |missing| {
-            const reason = missing(s.loader.context, temporary, name) catch |err|
+            const reason = missing(s.loader.context, temporary, origin, name) catch |err|
                 return sourceError(ctx, .{}, err);
             if (reason) |message| return ctx.failFmt("{s}", .{message});
         }
@@ -183,7 +183,7 @@ pub const State = struct {
 
     /// Run the source as a cup, or answer with the one its path already has.
     fn sourceCup(s: *State, temporary: std.mem.Allocator, ctx: *rt.Context, source: front.Source, alias: []const u8) rt.Failure!Value {
-        if (source.home) try s.home_cups.put(s.a, try s.a.dupe(u8, source.path), {});
+        if (source.cup) try s.cup_sources.put(s.a, try s.a.dupe(u8, source.path), {});
         try ctx.awaitLoad(source.path);
         if (rt.isLoaded(ctx, source.path)) {
             try s.module_aliases.put(s.a, try s.a.dupe(u8, alias), try s.a.dupe(u8, source.path));

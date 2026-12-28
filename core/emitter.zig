@@ -73,8 +73,8 @@ const links_cups = "pub const grappa_links_cups = true;\n";
 pub const Extension = struct { name: []const u8, source: []const u8 };
 
 /// Emit a standalone program. `statics` are the `--ext` names, imported as
-/// `ext_0.zig` and on; the home's Zig cups that the program loads are
-/// collected in `linked`, and imported under the numbers that follow.
+/// `ext_0.zig` and on; the Zig cups of the home and the installed ones that
+/// the program loads are collected in `linked`, and imported under the numbers that follow.
 pub fn generate(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader, statics: []const []const u8, linked: *std.ArrayList(Extension)) front.Error![]const u8 {
     var program: Program = .{ .a = a, .out = .{ .a = a }, .diagnostic = diagnostic, .loader = loader, .path = path, .statics = statics, .linked = linked };
     try program.out.append("const std = @import(\"std\");\nconst rt = @import(\"runtime.zig\");\n");
@@ -845,19 +845,23 @@ const Function = struct {
         return result;
     }
 
-    /// The load of a name that no file answers: the home's Zig cup, linked in
-    /// like an `--ext` one, or the reason it cannot be loaded.
+    /// The load of a name that no file answers: a Zig cup of the home or an
+    /// installed one, linked in like an `--ext` one, or the reason it cannot
+    /// be loaded.
     fn homeLoad(f: *Function, node: *Node, result: usize, name: []const u8) front.Error!bool {
         const loader = f.program.loader;
-        if (f.program.linked) |linked| if (loader.ext) |ext| if (try ext(loader.context, f.program.a, name)) |source| {
-            if (for (linked.items) |other| {
-                if (std.mem.eql(u8, other.name, name)) break false;
-            } else true) try linked.append(f.program.a, .{ .name = name, .source = source.text });
+        if (f.program.linked) |linked| if (loader.ext) |ext| if (try ext(loader.context, f.program.a, f.program.path, name)) |source| {
+            for (linked.items) |other| {
+                if (!std.mem.eql(u8, other.name, name)) continue;
+                if (!std.mem.eql(u8, other.source, source.text))
+                    return f.program.fail(node, try std.fmt.allocPrint(f.program.a, "this program has two cups named {s}; rename one of them", .{name}));
+                break;
+            } else try linked.append(f.program.a, .{ .name = name, .source = source.text });
             try f.site(node);
             try f.staticLoad(result, name);
             return true;
         };
-        if (loader.missing) |missing| if (try missing(loader.context, f.program.a, name)) |reason|
+        if (loader.missing) |missing| if (try missing(loader.context, f.program.a, f.program.path, name)) |reason|
             return f.program.fail(node, reason);
         return false;
     }
@@ -998,10 +1002,10 @@ const Function = struct {
                     }
                 }
                 if (try loader.load(loader.context, f.program.a, f.program.path, args[0].data.string)) |source| {
-                    const module = try f.program.module(source, node, if (source.home) .cup else .bare_load);
+                    const module = try f.program.module(source, node, if (source.cup) .cup else .bare_load);
                     try f.site(node);
-                    try f.sourceLoad(result, source, module, if (source.home) "cup" else "bare");
-                    if (source.home) try f.out.print("try rt.mergeCup(ctx, r[{d}]);\n", .{result});
+                    try f.sourceLoad(result, source, module, if (source.cup) "cup" else "bare");
+                    if (source.cup) try f.out.print("try rt.mergeCup(ctx, r[{d}]);\n", .{result});
                     return;
                 }
                 if (try f.homeLoad(node, result, args[0].data.string)) {

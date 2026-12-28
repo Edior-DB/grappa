@@ -12,9 +12,9 @@ pub const Diagnostic = struct { loc: Location = .{ .line = 1, .column = 1 }, mes
 pub const Source = struct {
     path: []const u8,
     text: []const u8,
-    /// A file of `cups/` in Grappa's home folder: it runs as a cup however it
-    /// is loaded, and a bare load then merges it, as with a compiled one.
-    home: bool = false,
+    /// A cup of Grappa's home or an installed one: it runs as a cup however
+    /// it is loaded, and a bare load then merges it, as with a compiled one.
+    cup: bool = false,
 };
 pub const Loader = struct {
     context: *anyopaque,
@@ -23,12 +23,12 @@ pub const Loader = struct {
     /// when none exists). Extensionless names prefer a sibling `<name>.cup`;
     /// an explicit `.cup` name (or absolute path) loads exactly that file.
     cup: ?*const fn (*anyopaque, Allocator, []const u8, []const u8) Error!?[]const u8 = null,
-    /// The source of the home's Zig cup `name` when the program is to link it
-    /// in. Asked when `cup` and `load` find nothing.
-    ext: ?*const fn (*anyopaque, Allocator, []const u8) Error!?Source = null,
-    /// Why `name` is not loaded when the home has a source that needs
-    /// compiling. Asked when `cup`, `load` and `ext` find nothing.
-    missing: ?*const fn (*anyopaque, Allocator, []const u8) Error!?[]const u8 = null,
+    /// The source of the Zig cup that `load name` takes, when the program is
+    /// to link it in. Asked when `cup` and `load` find nothing.
+    ext: ?*const fn (*anyopaque, Allocator, []const u8, []const u8) Error!?Source = null,
+    /// Why `name` is not loaded when there is a source that needs compiling.
+    /// Asked when `cup`, `load` and `ext` find nothing.
+    missing: ?*const fn (*anyopaque, Allocator, []const u8, []const u8) Error!?[]const u8 = null,
 };
 
 pub const Kind = enum {

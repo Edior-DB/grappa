@@ -114,14 +114,14 @@ pub fn run(a: Allocator, io: Io, environment: *const std.process.Environ.Map, ro
         return 1;
     }
     var list: std.ArrayList(Cup) = .empty;
-    inline for (home.places) |place| {
-        for (try names(a, io, try std.fs.path.join(a, &.{ root, place[0] }), place[1])) |name| {
-            const source = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ place[0], name, place[1] });
+    for (home.places) |place| {
+        for (try names(a, io, try std.fs.path.join(a, &.{ root, place.folder }), place.suffix)) |name| {
+            const source = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ place.folder, name, place.suffix });
             if (find(list.items, name)) |other| {
                 std.debug.print("grappa: two cups are named {s}: {s}/{s} and {s}/{s}; rename one of them\n", .{ name, root, list.items[other].source, root, source });
                 return 1;
             }
-            try list.append(a, .{ .name = name, .source = source, .zig = std.mem.eql(u8, place[1], ".zig") });
+            try list.append(a, .{ .name = name, .source = source, .zig = std.mem.eql(u8, place.suffix, ".zig") });
         }
     }
     const cups = list.items;
