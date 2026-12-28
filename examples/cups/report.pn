@@ -11,8 +11,9 @@
 #   · an empty invocation raises a record the top handler turns
 #     into usage text.
 #
-# Run:  grappa run report.pn -- 4 8 15 16 oops 42
-# Run:  grappa run report.pn          (no arguments: usage)
+# The cup is cups/stats.pn, found in Grappa's home folder. Run, after `make`:
+#   bin/grappa run examples/cups/report.pn -- 4 8 15 16 oops 42
+#   bin/grappa run examples/cups/report.pn          (no arguments: usage)
 
 load "stats" as stats
 

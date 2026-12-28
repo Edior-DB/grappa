@@ -30,6 +30,7 @@ pub const Evaluation = core.Evaluation;
 pub const Roots = core.Roots;
 pub const process = core.process;
 pub const status = core.status;
+pub const exportCup = core.exportCup;
 pub const truth = core.truth;
 pub const transfer = core.transfer;
 pub const discard = core.discard;

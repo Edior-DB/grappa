@@ -18,7 +18,10 @@ The design is human: the language, its semantics and what is built next are the 
 | `bin/` | Built executables: `grappa`, and the site generator `generate`. |
 | `lib/` | `libgrappa.so`, the runtime of `build --shared` programs. |
 | `build/` | Zig caches. |
-| `examples/` | Example programs, cups and extensions. |
+| `cups/` | Cups written in Grappa that come with it. |
+| `ext/` | Cups written in Zig that come with it. |
+| `core/cups/` | Cups that depend on the runtime's internals. |
+| `examples/` | Example programs. |
 | `editors/` | VS Code and Vim folders. |
 | `site/` | The site generator's sources. |
 | `tests/` | The test harnesses. |
@@ -230,7 +233,7 @@ sum = (values):
 
 Cup units are pre-bound, so an exported function may call a helper defined later in the file, and sends to exported closures run with the cup as their receiver. Exported lowercase bindings read their live top-level slot, so later writes stay visible. Two `load … as` aliases of one path share a single cup object, and the first load of a path decides its kind for the whole process: loading bare first and then `as` wraps the bare execution (its exported view is the program globals, filtered by the export list), while a cup first means a later bare load returns the cup's result and merges nothing. Cyclic loads and missing files use the bare-load diagnostics (`cyclic source load` / `cyclic literal load` in native mode, `could not load Grappa source`).
 
-A file with a top-level `export` may also be run directly or checked on its own: the list publishes nothing there, and the file is pre-bound as a cup is. `Main` is `true` only in the file that was run directly, so `if Main: ... .` guards its script part; it is a constant decided at bind time, not a global. `examples/cups/` is a worked example in both modes, and `tests/compatibility.py::test_cups` pins all of the above.
+A file with a top-level `export` may also be run directly or checked on its own: the list publishes nothing there, and the file is pre-bound as a cup is. `Main` is `true` only in the file that was run directly, so `if Main: ... .` guards its script part; it is a constant decided at bind time, not a global. `examples/cups/report.pn`, which loads `cups/stats.pn`, is a worked example in both modes, and `tests/compatibility.py::test_cups` pins all of the above.
 
 ## Compiled cups
 
@@ -244,7 +247,7 @@ A standalone `build` or `emit` does not depend on `lib/`: it compiles the `.pn` 
 
 With `stats.cup` beside `report.pn`, both `grappa run report.pn -- 4 8 15 16 oops 42` and `grappa run-native report.pn -- 4 8 15 16 oops 42` load the compiled cup and print `(skipping oops)` then `(mean: 17, spread: 176)`. `grappa check` on a script whose literal load resolves a compiled cup succeeds: the library is opaque to the checker, so there is no source to bind-validate.
 
-A `.cup` need not come from Grappa source. [ZIG-CUPS.md](ZIG-CUPS.md) is the guide to writing one in Zig — the two routes, the ABI token, the callback status ABI, the blessed runtime surface, and the build commands. `examples/extensions/counter.zig` is a hand-written extension against the runtime SDK: it exports `grappa_cup_abi` (the runtime ABI token) and `grappa_cup_init`, and registers a `Counter` class using `rt.makeClosure` with `.external` bodies, `rt.installMethod`, and `rt.argValue`. Build it by staging the runtime sources beside `counter.zig` in a temporary directory and running:
+A `.cup` need not come from Grappa source. [ZIG-CUPS.md](ZIG-CUPS.md) is the guide to writing one in Zig — the two routes, the ABI token, the callback status ABI, the blessed runtime surface, and the build commands. `ext/counter.zig` is a hand-written extension against the runtime SDK: with `rt.exportCup` it exports `grappa_cup_abi` (the runtime ABI token) and `grappa_cup_init`, and registers a `Counter` class using `rt.makeClosure` with `.external` bodies, `rt.installMethod`, and `rt.argValue`. Build it by staging the runtime sources beside `counter.zig` in a temporary directory and running:
 
 ```sh
 zig build-lib counter.zig -dynamic -lc -lncursesw -ltinfo -O ReleaseSafe -femit-bin=counter.cup
@@ -260,7 +263,7 @@ cup '.../abiv2.cup' was built for a different Grappa ABI (expected 38ff41c5, got
 
 A library missing the token symbol reports `does not export grappa_cup_abi`, and an init failure surfaces the extension's diagnostic at the `load` site. `tests/compatibility.py::test_compiled_cups` pins the hand-written extension, source compilation, sibling preference, both execution modes, error diagnostics, and check mode.
 
-For trusted, bundled extensions there is also a static route that links the Zig module into a generated executable instead of loading a `.cup`. `examples/extensions/counter.zig` exports both the C-ABI pair (`grappa_cup_abi`, `grappa_cup_init`) and the static entry `grappa_ext_register(ctx) rt.Failure!void`, sharing one `register` body. With `counter.zig` and `driver.pn` beside each other:
+For trusted, bundled extensions there is also a static route that links the Zig module into a generated executable instead of loading a `.cup`. `ext/counter.zig` has both the C-ABI pair (`grappa_cup_abi`, `grappa_cup_init`) and the static entry `grappa_ext_register(ctx) rt.Failure!void`, sharing one `register` body. With `counter.zig` and `driver.pn` beside each other:
 
 ```sh
 grappa build driver.pn --ext counter.zig -o driver

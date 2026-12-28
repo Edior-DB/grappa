@@ -23,6 +23,14 @@ extern "c" fn getcwd(buffer: [*]u8, size: usize) ?[*:0]u8;
 pub const Failure = Allocator.Error || error{ Runtime, Cancelled, Io };
 pub const Body = *const fn (*Context, ?*Env, Value, []const Value) Failure!Value;
 
+/// Export a Zig cup's `grappa_cup_abi` and `grappa_cup_init`, which `cup`
+/// declares, unless the root links cups in: two of them would collide.
+pub fn exportCup(comptime cup: type) void {
+    if (@hasDecl(@import("root"), "grappa_links_cups")) return;
+    @export(&cup.grappa_cup_abi, .{ .name = "grappa_cup_abi" });
+    @export(&cup.grappa_cup_init, .{ .name = "grappa_cup_init" });
+}
+
 /// The ABI token a compiled cup exports from `grappa_cup_abi`. It hashes the
 /// embedded runtime sources and the Zig version, so a host and a cup compute
 /// the same value iff their sources and toolchain match; the loader checks it

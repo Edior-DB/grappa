@@ -1,16 +1,14 @@
 # stats.pn — a cup of statistics helpers.
 #
-# Loaded with `load "stats" as …` (see report.pn), this file runs as a
+# Loaded with `load "stats" as …` (see examples/cups/report.pn), this file runs as a
 # cup: a fresh scope with its own globals map, pre-bound so the exported
 # `Mean` can call the later lowercase `sum` defined at its foot. The
 # export list publishes only Mean and Spread; `sum` and any other
 # unlisted name stay private — sends to the cup resolve exported names
 # only and never fall through to the importer's lobby.
 #
-# Checked on its own this file is a program unit, so `grappa check`
-# fails with `export is only valid in a loaded file/cup` by design:
-# a cup is validated through its importer (`grappa check
-# examples/cups/report.pn` passes, binding this file as a cup).
+# Run or checked on its own the file works too: the export list then
+# publishes nothing.
 
 export Mean, Spread
 

@@ -66,6 +66,9 @@ fn isStaticName(statics: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// Keeps `rt.exportCup` from exporting in a program that links cups in.
+const links_cups = "pub const grappa_links_cups = true;\n";
+
 /// A Zig extension linked into a generated program.
 pub const Extension = struct { name: []const u8, source: []const u8 };
 
@@ -86,6 +89,7 @@ pub fn generate(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.
         try program.out.print("const ext_{d} = @import(\"ext_{d}.zig\");\n", .{ index, index });
         try names.append(a, extension.name);
     }
+    if (names.items.len != 0) try program.out.append(links_cups);
     if (names.items.len == 0) {
         try program.out.print("pub fn main(init: std.process.Init.Minimal) u8 {{ return rt.entry(init, fn_{d}, ", .{entry});
         try program.out.string(path);
@@ -112,6 +116,7 @@ pub fn generateHosted(a: Allocator, tree: *Node, path: []const u8, diagnostic: *
     for (statics, 0..) |_, index| {
         try program.out.print("const ext_{d} = @import(\"ext_{d}.zig\");\n", .{ index, index });
     }
+    if (statics.len != 0) try program.out.append(links_cups);
     const root_unit = try binder.bind(a, path, tree, .program, diagnostic, null);
     const entry = try program.function(&root_unit, root_unit.root);
     try program.out.append("const grappa_cups = [_]rt.StaticCupEntry{\n");

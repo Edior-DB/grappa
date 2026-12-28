@@ -1,10 +1,10 @@
 # Zig cups: extensions written in Zig
 
 A **cup** is a module Grappa loads by name. One is written in Grappa
-(`examples/cups/stats.pn`); this page is about the other kind, a cup
+(`cups/stats.pn`); this page is about the other kind, a cup
 written in Zig and made available to a Grappa program.
 
-`examples/extensions/counter.zig` is the worked example, and
+`ext/counter.zig` is the worked example, and
 `test_compiled_cups` / `test_static_extensions` pin both routes in the
 gate.
 
@@ -13,7 +13,7 @@ gate.
 | Route | Built by | Loaded by | Boundary |
 | --- | --- | --- | --- |
 | **shared** | `grappa build-cup --shared counter.zig -o counter.cup` | `load "counter" as c` | `dlopen`; the host's runtime is handed to the cup |
-| **dynamic** | `zig build-lib`, see Building | `load "counter" as c` | `dlopen`; the cup exports `grappa_cup_abi` and `grappa_cup_init` |
+| **dynamic** | `zig build-lib`, see Building | `load "counter" as c` | `dlopen`; the cup exports `grappa_cup_abi` and `grappa_cup_init` with `rt.exportCup` |
 | **static** | `grappa build driver.pn --ext counter.zig -o driver` | linked into the executable | in-process; the cup exports `grappa_ext_register` |
 
 The dynamic route is a real ELF shared object (`-dynamic` is mandatory:
@@ -36,10 +36,26 @@ error that names it; `build` has all of it.
 `build-cup --shared X.zig` compiles the cup against the runtime of whatever
 loads it, so it is a few tens of kilobytes and holds no second runtime. It
 loads in the interpreter, `run-native`, `--shared` programs and standalone
-programs. The source is one file, exporting `grappa_cup_abi` and
+programs. The source is one file, declaring `grappa_cup_abi` and
 `grappa_cup_init`; it may import `runtime.zig`, `cli.zig` and `terminal.zig`
 only, with the limits described above for `run-native`. `build --shared --ext`
 makes the same kind of library from `grappa_ext_register`.
+
+## The two exports
+
+A cup declares `grappa_cup_abi` and `grappa_cup_init` as plain `pub fn` with
+`callconv(.c)`, and asks the runtime to export them:
+
+```zig
+comptime {
+    rt.exportCup(@This());
+}
+```
+
+`rt.exportCup` exports both under their names, except in a program that links
+cups in (`build`, `run-native` and `emit` with a Zig cup), where the symbols of
+two cups would collide. A cup that writes `pub export fn` itself still builds,
+but cannot be linked into a program beside another such cup.
 
 ## The ABI token
 
@@ -48,7 +64,7 @@ checks that both were built from the same sources and the same Zig
 version. The token is a comptime hash in `runtime.zig`:
 
 ```zig
-pub export fn grappa_cup_abi() c_int {
+pub fn grappa_cup_abi() callconv(.c) c_int {
     return @bitCast(rt.abi_token);
 }
 ```
@@ -157,7 +173,7 @@ behind the ABI token.
   `rt.equal`, `rt.text`, `rt.copyText`, `rt.copyBytes`, `rt.ownBytes`,
   `rt.at`, `rt.hasMessage`, `rt.recover`, `rt.argValue`,
   `rt.setNative`, `rt.nativeOf`
-- **register**: `rt.abi_token`, `grappa_cup_abi`, `grappa_cup_init`,
+- **register**: `rt.abi_token`, `rt.exportCup`, `grappa_cup_abi`, `grappa_cup_init`,
   `grappa_ext_register`, `rt.cupSetLocals`, `rt.cupRestrictExports`,
   `rt.StaticCup`, `rt.entryStatic`, `rt.loadStaticCup`
 - **errors**: `ctx.fail`, `ctx.failFmt`, `rt.status`
@@ -170,11 +186,11 @@ Not API: `Object.Payload` internals beyond those helpers,
 
 ```sh
 # shared: the cup uses its host's runtime
-bin/grappa build-cup --shared examples/extensions/counter.zig -o counter.cup
+bin/grappa build-cup --shared ext/counter.zig -o counter.cup
 
 # static: linked into one executable
 bin/grappa build examples/extensions/driver.pn \
-    --ext examples/extensions/counter.zig -o driver
+    --ext ext/counter.zig -o driver
 ```
 
 The hand-written route in `counter.zig`'s header stages `core/*.zig` beside

@@ -1,13 +1,12 @@
-# jobs.pn — a short driver for the hand-written async cup (async.cup beside
-# this file; its source is examples/extensions/async.zig).
+# jobs.pn — a short driver for the hand-written async cup
+# (core/cups/async.zig).
 #
-# Build async.cup from async.zig first (see its header comment), then:
-#   grappa run examples/extensions/jobs.pn
-#   grappa run-native examples/extensions/jobs.pn
-#
-# Or link the cup statically into the program:
-#   grappa run-native examples/extensions/jobs.pn --ext examples/extensions/async.zig
-#   grappa build examples/extensions/jobs.pn --ext examples/extensions/async.zig -o jobs
+# `make`, which compiles the cup into lib/, then:
+#   bin/grappa run examples/extensions/jobs.pn
+#   bin/grappa run-native examples/extensions/jobs.pn
+#   bin/grappa build examples/extensions/jobs.pn -o jobs
+# `--ext core/cups/async.zig` links the source into run-native instead;
+# build does that by itself.
 
 load "async"
 

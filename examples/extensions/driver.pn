@@ -1,8 +1,11 @@
-# driver.pn — uses the hand-written Counter cup (counter.cup beside this file).
+# driver.pn — uses the hand-written Counter cup (ext/counter.zig).
 #
-# Build counter.cup from counter.zig first (see its header comment), then:
-#   grappa run examples/extensions/driver.pn
-#   grappa run-native examples/extensions/driver.pn
+# `make`, which compiles the cup into lib/, then:
+#   bin/grappa run examples/extensions/driver.pn
+#   bin/grappa run-native examples/extensions/driver.pn
+#   bin/grappa build examples/extensions/driver.pn -o driver
+# `--ext ext/counter.zig` links the source into run-native instead; build
+# does that by itself.
 
 load "counter" as c
 

@@ -10,15 +10,16 @@
 // is then reported on stderr and the exit status is 1. A TUI session has no
 // such end: there tasks go on only while something awaits.
 //
-// Two build routes:
+// `make` compiles it into lib/, so that `load` finds it, and a standalone
+// `build` links it from here. By hand, there are two more build routes:
 //
 // 1. Dynamic `.cup` loaded with dlopen. The cup is an ELF shared object
 //    exporting two C-ABI symbols: `grappa_cup_abi` (the runtime ABI token)
 //    and `grappa_cup_init` (which runs under the loader with the cup's fresh
-//    map active). Stage the runtime SDK sources beside this file in a temp
+//    map active); `rt.exportCup` exports them. Stage the runtime SDK sources beside this file in a temp
 //    dir, then build the shared library (note -dynamic):
 //        mkdir build-async
-//        cp core/*.zig examples/extensions/async.zig build-async/
+//        cp core/*.zig core/cups/async.zig build-async/
 //        cd build-async
 //        zig build-lib async.zig -dynamic -lc -lncursesw -ltinfo \
 //          -O ReleaseSafe -femit-bin=async.cup
@@ -54,11 +55,15 @@ const never: i128 = std.math.maxInt(i128);
 const ms: i128 = std.time.ns_per_ms;
 const max_reports = 20;
 
-pub export fn grappa_cup_abi() c_int {
+comptime {
+    rt.exportCup(@This());
+}
+
+pub fn grappa_cup_abi() callconv(.c) c_int {
     return @bitCast(rt.abi_token);
 }
 
-pub export fn grappa_cup_init(ctx: *rt.Context) c_int {
+pub fn grappa_cup_init(ctx: *rt.Context) callconv(.c) c_int {
     register(ctx) catch |err| return rt.status(err);
     return 0;
 }

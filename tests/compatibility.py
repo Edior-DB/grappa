@@ -2136,7 +2136,7 @@ def test_compiled_cups(root):
     extsdk.mkdir()
     for source in sorted(Path("core").glob("*.zig")):
         shutil.copy(source, extsdk / source.name)
-    shutil.copy("examples/extensions/counter.zig", extsdk / "counter.zig")
+    shutil.copy("ext/counter.zig", extsdk / "counter.zig")
 
     def zig_build(cwd, source, output, libraries):
         args = ["zig", "build-lib", source, "-dynamic", *libraries, "-O", "ReleaseSafe", f"-femit-bin={output}"]
@@ -2193,7 +2193,7 @@ def test_compiled_cups(root):
     # 3. P4 acceptance over a compiled cup, both modes.
     report = root / "report.pn"
     shutil.copy("examples/cups/report.pn", report)
-    shutil.copy("examples/cups/stats.pn", root / "stats.pn")
+    shutil.copy("cups/stats.pn", root / "stats.pn")
     built = invoke("build-cup", str(root / "stats.pn"), "-o", str(root / "stats.cup"))
     assert built.returncode == 0, built.stderr
     with_args = ("-I", str(report), "--", "4", "8", "15", "16", "oops", "42")
@@ -2260,10 +2260,23 @@ def test_static_extensions(root):
     linked into the generated executable instead of dlopen'd, with the static
     registry winning over sibling files, name=path aliases, registration
     failure diagnostics, and emit output."""
+    # Two Zig cups in one program: `build` takes them from the home, and
+    # `run-native` from two `--ext`.
+    both = root / "both"
+    both.mkdir()
+    program = both / "both.pn"
+    program.write_text(
+        'load "async"\nload "counter" as c\nx = c Counter(1)\n'
+        'job = async((): x inc.)\n(await job, x get) say\n')
+    built = invoke("build", program, "-o", both / "both")
+    assert built.returncode == 0, built.stderr
+    check(execute([both / "both"], text=True, capture_output=True), "(2, 2)")
+    check(invoke("run-native", program, "--ext", "core/cups/async.zig", "--ext", "ext/counter.zig"), "(2, 2)")
+
     driver_src = root / "static_driver.pn"
     shutil.copy("examples/extensions/driver.pn", driver_src)
     counter_zig = root / "counter.zig"
-    shutil.copy("examples/extensions/counter.zig", counter_zig)
+    shutil.copy("ext/counter.zig", counter_zig)
     # A decoy sibling `.pn` must lose to the static registry (a mis-resolution
     # would not publish Counter or compute the counter sequence).
     (root / "counter.pn").write_text("Nothing = 1\n")
@@ -2312,13 +2325,13 @@ def test_bare_cup_load(root):
     """A bare `load` of a compiled or static cup merges its names into the
     lobby (BOOK.md §17): `load "counter"` then a bare `Counter(9)`, while
     `load "counter" as c` publishes nothing unprefixed. Expected values come
-    from examples/extensions/counter.zig: `inc` answers the new count (9 + 1)
+    from ext/counter.zig: `inc` answers the new count (9 + 1)
     and `get` answers the count unchanged."""
     cupdir = root / "barecup"
     cupdir.mkdir()
     for source in sorted(Path("core").glob("*.zig")):
         shutil.copy(source, cupdir / source.name)
-    shutil.copy("examples/extensions/counter.zig", cupdir / "counter.zig")
+    shutil.copy("ext/counter.zig", cupdir / "counter.zig")
     args = ["zig", "build-lib", "counter.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
             "-O", "ReleaseSafe", "-femit-bin=counter.cup"]
     result = execute(args, cwd=cupdir, env=None, text=True, capture_output=True)
@@ -2373,7 +2386,7 @@ def build_async_cup(root):
         extsdk.mkdir()
         for source in sorted(Path("core").glob("*.zig")):
             shutil.copy(source, extsdk / source.name)
-        shutil.copy("examples/extensions/async.zig", extsdk / "async.zig")
+        shutil.copy("core/cups/async.zig", extsdk / "async.zig")
         args = ["zig", "build-lib", "async.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
                 "-O", "ReleaseSafe", f"-femit-bin={root / 'async.cup'}"]
         result = execute(args, cwd=extsdk, env=None, text=True, capture_output=True)
@@ -2517,7 +2530,7 @@ await(a, b, c)
     # The static route: run-native --ext and a built executable, on the first
     # program.
     async_zig = root / "async.zig"
-    shutil.copy("examples/extensions/async.zig", async_zig)
+    shutil.copy("core/cups/async.zig", async_zig)
     basic_script = root / "async_basic.pn"
     basic_expected = "((false, nil), 42, 42, true, 42, 7)"
     static_args = ("-I", basic_script, "--ext", async_zig)
@@ -2955,7 +2968,7 @@ def test_async_first(root):
 
     build_async_cup(root)
     async_zig = root / "async.zig"
-    shutil.copy("examples/extensions/async.zig", async_zig)
+    shutil.copy("core/cups/async.zig", async_zig)
     (root / "first_lib.pn").write_text("""load "async"
 broken = (): raise "lib broke".
 Broken = (): async(broken).
@@ -4938,8 +4951,8 @@ def test_shared(root):
     ext = root / "ext"
     ext.mkdir()
     answers = {}
-    for name in ("counter.zig", "async.zig", "driver.pn", "jobs.pn"):
-        shutil.copy(f"examples/extensions/{name}", ext / name)
+    for source in ("ext/counter.zig", "core/cups/async.zig", "examples/extensions/driver.pn", "examples/extensions/jobs.pn"):
+        shutil.copy(source, ext / Path(source).name)
     for script, extension, name in (("driver.pn", "counter.zig", "counter"), ("jobs.pn", "async.zig", "async")):
         out = root / f"ext-{name}"
         out.mkdir()
@@ -5110,7 +5123,7 @@ def test_home_cups(root):
         "inside.pn": 'load "counter" as c\nexport Next\nNext = (): x = c Counter(5)\n  x inc\n.\n'})
     for folder, name in (("ext", "counter"), ("core/cups", "tally")):
         (home / folder).mkdir(parents=True)
-        shutil.copy("examples/extensions/counter.zig", home / folder / f"{name}.zig")
+        shutil.copy("ext/counter.zig", home / folder / f"{name}.zig")
     (home / "lib").mkdir()
     runtime = GRAPPA.parent.parent / "lib/libgrappa.so"
     if runtime.exists():
@@ -5456,9 +5469,9 @@ AFFECTS = (
     ("core/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
     ("core/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("core/terminal*.zig core/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
-    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl")),
-    ("examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
-    ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
+    ("core/cups/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl", "test_static_extensions", "test_shared")),
+    ("ext/* core/cups/* examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load", "test_home_cups")),
+    ("cups/* examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
     ("site/*", ("test_site", "test_site_generator")),
 )
@@ -5514,7 +5527,7 @@ def plan(files, base):
             chosen.setdefault(name, []).append(why)
 
     for path in files:
-        if path.startswith("core/") and path.endswith(".zig") and path not in NOT_UNIT_TESTED:
+        if path.startswith("core/") and path.endswith(".zig") and not path.startswith("core/cups/") and path not in NOT_UNIT_TESTED:
             units.add(path if path in OWN_TESTS else "core/binder.zig" if path in BINDER_SOURCES else "core/runtime.zig")
         if path == "core/interpreter.zig":
             choose(("book-interpreted",), path)
