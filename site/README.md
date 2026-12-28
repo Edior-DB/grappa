@@ -1,23 +1,23 @@
-# Still: the Grappa site generator
+# The Grappa site generator
 
-Brew (`site/generate.pn`) turns the Grappa Book into a directory of
+`site/generate.pn` turns the Grappa Book into a directory of
 Markdown chapters and a page of HTML. It is written in Grappa and runs on
 the `grappa` binary or as a compiled executable of its own.
 
-`make site` compiles it to `bin/generate` and runs
-it; `make site-preview` then serves `_site/` on port
-8000. This page is the reference for running it by hand.
+`make site` compiles it to `bin/grappa-site` and runs it as `grappa site`;
+`make site-preview` then serves `_site/` on port 8000. This page is the
+reference for running it by hand.
 
 ## Usage
 
 ```
-still BOOK.md DOCS SITE
-still BOOK.md DOCS      (SITE defaults to DOCS/../_site)
-still --help          (also -h; exits 0)
+grappa site BOOK.md DOCS SITE
+grappa site BOOK.md DOCS      (SITE defaults to DOCS/../_site)
+grappa site --help            (also -h; exits 0)
 ```
 
 `--` is optional and skipped when present. Both directories must exist:
-still creates files, not directories, and fails with `could not open file`
+the generator creates files, not directories, and fails with `could not open file`
 when one is missing. With no arguments it prints the usage on stderr and
 exits 1.
 
@@ -57,18 +57,15 @@ pinning a number.
 grappa site/generate.pn -- BOOK.md docs _site
 
 # compiled, then run
-grappa build site/generate.pn -o bin/generate
-bin/generate BOOK.md docs _site
+grappa build site/generate.pn -o bin/grappa-site
+grappa site BOOK.md docs _site
 ```
+
+`grappa site` finds the executable in the `bin/` of Grappa's home, and runs
+it when the current folder has no file called `site`.
 
 Both modes produce identical output; `test_site_generator` runs each and
 compares the chapters, the front matter, and the page.
-
-## The name
-
-A still is where a potion is distilled, so the generator that distils the
-book is `still`. The executable is `bin/generate`; `still` is what the
-usage and this page call it.
 
 ## How it is built
 

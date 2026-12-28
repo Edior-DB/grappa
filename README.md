@@ -15,7 +15,7 @@ The design is human: the language, its semantics and what is built next are the 
 | Folder | Contents |
 | --- | --- |
 | `core/` | The Zig sources of `grappa` and its runtime. |
-| `bin/` | Built executables: `grappa`, and the site generator `generate`. |
+| `bin/` | Built executables: `grappa`, and the site generator `grappa-site`. |
 | `lib/` | `libgrappa.so`, the runtime of `build --shared` programs, and the compiled cups. |
 | `build/` | Zig caches. |
 | `cups/` | Cups written in Grappa that come with it. |
@@ -74,6 +74,12 @@ suite: run `make test` before a push.
 `grappa script.pn`, `run`, and `-e` interpret by default. `check` validates syntax and lexical bindings. It also warns, with exit status 0, when a local follows a message as if it were its argument: with a local `key`, `table at key` sends `key` to the result of `at`, so write `table at(key)`. The warning is left out where the words may be a program's arguments or the name is also a field, method or builtin. `-I` prints the returned value.
 
 `run-native` compiles only the script, as a temporary library, and runs it inside `grappa`, which is its runtime. `build` saves a native executable, and `emit` prints the generated Zig. Set `GRAPPA_ZIG` to use a different compiler path for `run-native` and `build`; for `run-native` it must be the Zig version that built `grappa`.
+
+As with Git, `grappa NAME ARGS...` runs the command `bin/grappa-NAME` of
+Grappa's home (`GRAPPA_HOME`, else found from the executable), with the
+arguments and environment as they are. `NAME` consists of letters, digits, `_`
+and `-`. A built-in command, or a file called `NAME` in the current folder,
+comes first. The site generator is one: `grappa site BOOK.md docs _site`.
 
 ### Small executables with a shared runtime
 

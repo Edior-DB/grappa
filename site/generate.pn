@@ -1,7 +1,8 @@
-# generate.pn — Still, the Grappa site generator (plans/site.md, site/README.md).
+# generate.pn — the Grappa site generator, `grappa site` (plans/site.md,
+# site/README.md).
 #
-#   still BOOK.md docs _site
-#   still -- BOOK.md docs _site
+#   grappa site BOOK.md docs _site
+#   grappa site -- BOOK.md docs _site
 #
 # Reads the book, splits its numbered chapters into docs/ (one Markdown file
 # per chapter, with front matter Publii's Markdown editor reads), counts the
@@ -9,17 +10,17 @@
 # cup. docs/ and _site/ must already exist: the generator creates files,
 # not directories, and fails loudly with `could not open file` otherwise.
 #
-#   still -h, still --help  this usage, on stdout, exit 0
-#   still                  the usage on stderr, exit 1
+#   grappa site -h, grappa site --help  this usage, on stdout, exit 0
+#   grappa site                         the usage on stderr, exit 1
 #
 # Two arguments are allowed as a shorthand for the full three: the site
-# path defaults to `<docs>/../_site`, so `still BOOK.md docs` works from a
-# build directory. `--` is optional and skipped when present.
+# path defaults to `<docs>/../_site`, so `grappa site BOOK.md docs` works from
+# a build directory. `--` is optional and skipped when present.
 
 load "cups/scan" as scan
 load "cups/markup" as m
 
-usage = "usage: still BOOK.md DOCS SITE\n       still BOOK.md DOCS      (SITE defaults to DOCS/../_site)\n\nSplits the book's numbered chapters into DOCS/<slug>.md with front matter,\ncounts the grappa examples each chapter holds, and writes a page into SITE.\nBoth directories must exist; `make site` builds this\ngenerator to bin/generate and makes them first.\n"
+usage = "usage: grappa site BOOK.md DOCS SITE\n       grappa site BOOK.md DOCS      (SITE defaults to DOCS/../_site)\n\nSplits the book's numbered chapters into DOCS/<slug>.md with front matter,\ncounts the grappa examples each chapter holds, and writes a page into SITE.\nBoth directories must exist; `make site` builds this\ngenerator to bin/grappa-site and makes them first.\n"
 
 args = ()
 ARGV each(word):
@@ -30,12 +31,11 @@ ARGV each(word):
 first = args at(0)
 if (first == nil or first cmp("-h") == 0 or first cmp("--help") == 0):
   if (first == nil):
-    "still: missing arguments" say
+    "grappa site: missing arguments" say
     usage say
     "usage" raise
   .
   usage say
-  0 say
   return 0
 .
 book_path = args at(0)
@@ -45,7 +45,7 @@ if (site_path == nil):
   site_path = docs_path + "/../_site"
 .
 if (docs_path == nil):
-  "still: expected BOOK.md and DOCS" say
+  "grappa site: expected BOOK.md and DOCS" say
   usage say
   "usage" raise
 .

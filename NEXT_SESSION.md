@@ -16,18 +16,16 @@ flight and no worker is running. The full suite passed on `2c2f3fb`: 41 of 41
 fixtures, unit tests, editors, book and terminal, in 12 minutes. The sections "In flight" further down are
 older records, already settled.
 
-**In progress: the source layout** (`plans/layout.md`, five steps, one commit
-each). Step 1 is in: `core/` was `src/`, executables go to `bin/`,
-`libgrappa.so` to `lib/`, `build/` holds only caches, and `GRAPPA_HOME`, or
-grappa's own location, says where `lib/` is (`core/home.zig`). Step 2 is in:
-`load` looks in the home after the program's own folders (`SourceLoader`), and
-a compiled cup counts only while its sources are unchanged. Steps 3 and 4 are
-in: `cups/stats.pn`, `ext/counter.zig`, `core/cups/async.zig`; `make` compiles
-every cup into `lib/` (`core/cups_build.zig`; `make bin/grappa` is the quick
-build). Next: `grappa NAME` runs `bin/grappa-NAME`, first `grappa site`. The
-full suite is owed before the next push.
+**Done: the source layout** (`plans/layout.md`). `core/` was `src/`;
+executables go to `bin/`, `libgrappa.so` and the compiled cups to `lib/`,
+`build/` holds only caches. `GRAPPA_HOME`, or grappa's own location, is the
+home (`core/home.zig`). `load` looks there after the program's own folders
+(`SourceLoader`), and a compiled cup counts only while its sources are
+unchanged. `make` compiles every cup of `cups/`, `ext/` and `core/cups/` into
+`lib/` (`core/cups_build.zig`); `make bin/grappa` is the quick build.
+`grappa NAME` runs `bin/grappa-NAME`; `grappa site` is the first.
 
-**After it: `grappa install`** (`plans/install.md`). Its step 1 is covered by
+**Next, once the maintainer says to start: `grappa install`** (`plans/install.md`). Its step 1 is covered by
 the layout's step 2, except for the project's `cups/` and the user folder.
 Only the address of the cup collection is open, which step 4 there needs.
 
@@ -44,6 +42,10 @@ Only the address of the cup collection is open, which step 4 there needs.
 - `build --shared` is Linux only. A `,` or `:` in the path of the folder
   holding `libgrappa.so` is untested and probably breaks the run path.
 - `.cup` files made before 28 Dec must be rebuilt (the ABI token changed).
+- `load "x" as y` and then a bare `load "x"` in one file: native code merges
+  the names, the interpreter does not (compiled cups and home cups).
+- A command run as `grappa NAME` inherits the 16 MB stack limit that Zig's
+  start-up sets for grappa.
 - Ideas offered, not requested: an async chapter in the book, `pause`
   without a stack of its own, `cancel` also ending the tasks a job started,
   a language server and a Tree-sitter grammar.

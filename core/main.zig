@@ -15,6 +15,7 @@ const cup_library = runtime.cup_library;
 extern "c" fn isatty(fd: c_int) c_int;
 const version = "0.1.0";
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+extern "c" fn strerror(number: c_int) [*:0]const u8;
 
 /// The optimize mode `grappa` was built in: a program it loads must share it,
 /// or the two would not agree on the layout of values.
@@ -41,9 +42,12 @@ const usage =
     \\usage: grappa [run|run-native|build|build-cup|emit|check] [options] SOURCE [-- SCRIPT_ARGS...]
     \\       grappa [options] -e SOURCE [-- SCRIPT_ARGS...]
     \\       grappa [repl]
+    \\       grappa NAME [ARGS...]
     \\
     \\With no arguments at a terminal, and as `repl`, grappa reads and runs
     \\entries one at a time.
+    \\
+    \\With no file NAME here, `grappa NAME` runs bin/grappa-NAME of Grappa's home.
     \\
     \\For run and run-native, put launcher options before SOURCE.
     \\Arguments after SOURCE are available to the script in ARGV.
@@ -99,6 +103,8 @@ fn run(init: std.process.Init) !u8 {
     var output: ?[]const u8 = null;
     var ext_specs: std.ArrayList(ExtensionSpec) = .empty;
     var cursor: usize = 1;
+    if (args.len > 1 and commandName(args[1]) and !namesScript(io, args[1]))
+        return external(a, io, init, args[1]);
     const asked = args.len > 1 and std.mem.eql(u8, args[1], "repl");
     if (asked or (args.len == 1 and isatty(0) != 0 and isatty(1) != 0)) {
         if (args.len > 2) return invalid("repl takes no arguments");
@@ -314,6 +320,53 @@ fn run(init: std.process.Init) !u8 {
     return runLoaded(a, io, template, executable, script_args, init.minimal.environ, inspect_result, tui);
 }
 
+/// Whether `word`, given first, may name a command `grappa-NAME`: not a path,
+/// an option or a built-in command.
+fn commandName(word: []const u8) bool {
+    if (word.len == 0 or word[0] == '-') return false;
+    for (word) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
+    return std.meta.stringToEnum(Command, word) == null and !std.mem.eql(u8, word, "repl");
+}
+
+/// Whether something other than a folder is called `name` in the current
+/// folder, a link that leads nowhere included.
+fn namesScript(io: std.Io, name: []const u8) bool {
+    const cwd = std.Io.Dir.cwd();
+    const found = cwd.statFile(io, name, .{}) catch |err| {
+        if (err != error.FileNotFound) return true;
+        _ = cwd.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
+        return true;
+    };
+    return found.kind != .directory;
+}
+
+/// Become `bin/grappa-NAME` of the home, with the arguments after NAME and the
+/// environment as they are. Returns only when that is not possible.
+fn external(a: std.mem.Allocator, io: std.Io, init: std.process.Init, name: []const u8) !u8 {
+    const home_folder = try home.require(a, io, init.environ_map) orelse return 1;
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/bin/grappa-{s}", .{ home_folder, name }, 0);
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| if (err == error.FileNotFound or err == error.NotDir) {
+        std.debug.print("grappa: '{s}' is neither a script nor a command (there is no {s})\n", .{ name, path });
+        return 1;
+    };
+    const rest = init.minimal.args.vector[2..];
+    const argv = try a.allocSentinel(?[*:0]const u8, rest.len + 1, null);
+    argv[0] = path.ptr;
+    for (rest, argv[1..]) |from, *to| to.* = from;
+    defaultSignals();
+    _ = std.c.execve(path.ptr, argv.ptr, init.minimal.environ.block.slice.ptr);
+    std.debug.print("grappa: {s}: {s}\n", .{ path, std.mem.span(strerror(std.c._errno().*)) });
+    return 126;
+}
+
+/// The signal dispositions of a program as it is started, in place of the
+/// handlers `grappa`'s own I/O installed: a closed pipe ends it.
+fn defaultSignals() void {
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.PIPE, &default, null);
+    std.posix.sigaction(.IO, &default, null);
+}
+
 fn homeCups(a: std.mem.Allocator, io: std.Io, variables: *const std.process.Environ.Map) !u8 {
     const home_folder = try home.require(a, io, variables) orelse return 1;
     var source_loader = try SourceLoader.init(a, io, home_folder);
@@ -347,11 +400,8 @@ fn runLoaded(a: std.mem.Allocator, io: std.Io, temporary: []const u8, library: [
     };
     // The mapping outlives the files, so a script that dies leaves nothing.
     std.Io.Dir.cwd().deleteTree(io, temporary) catch {};
-    // The script sees the signal dispositions of a compiled executable, not the
-    // handlers `grappa`'s own I/O installed: a closed pipe ends it.
-    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    std.posix.sigaction(.PIPE, &default, null);
-    std.posix.sigaction(.IO, &default, null);
+    // The script sees the signal dispositions of a compiled executable.
+    defaultSignals();
     const get: *const fn () callconv(.c) *const host_api.Program = @ptrCast(@alignCast(symbol));
     const program = get();
     const cups = try host.attach(a, program) orelse return 1;

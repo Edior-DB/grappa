@@ -75,6 +75,7 @@ both:
 | `grappa build --shared script.pn -o ./tool` | A small executable that uses `libgrappa.so`; its cups go to `grappa-cups/`. |
 | `grappa emit script.pn` | Prints the generated Zig for inspection. |
 | `grappa check script.pn` | Parses and binds only; catches syntax and name errors without running. |
+| `grappa NAME args…` | With no file `NAME` here, runs the command `grappa-NAME` from the `bin/` of Grappa's home. |
 
 Arguments after the script name (or after `-e`) belong to the script and
 arrive as strings in `ARGV`:

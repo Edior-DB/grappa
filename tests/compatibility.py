@@ -5391,6 +5391,108 @@ def test_build_cups(root):
     assert not lib.exists()
 
 
+def test_external_commands(root):
+    """`grappa NAME` runs `bin/grappa-NAME` of the home (core/main.zig) when
+    the current folder has no file NAME."""
+    home, here = root / "home", root / "here"
+    (home / "bin").mkdir(parents=True)
+    here.mkdir()
+
+    def tool(name, script=None, link=None, mode=0o755):
+        path = home / "bin" / f"grappa-{name}"
+        if link is not None:
+            path.symlink_to(shutil.which(link))
+        else:
+            path.write_text(f"#!/bin/sh\n{script}\n")
+            path.chmod(mode)
+        return path
+
+    # Links to programs, which see the arguments as `execve` gave them.
+    cat = tool("cat0", link="cat")
+    tool("env0", link="env")
+    tool("ls0", link="ls")
+    tool("fail", "echo out; exit 7")
+    tool("killed", "kill -TERM $$")
+    tool("pid", "echo $$")
+    tool("site", "echo tool")
+    tool("run", "echo tool")
+    tool("foo", "echo tool")
+    base = {**os.environ, "GRAPPA_HOME": str(home)}
+
+    def grappa(*args, env=base, **how):
+        return run_command([GRAPPA, *args], env=env, cwd=here, **how)
+
+    def answer(result):
+        return result.returncode, result.stdout, result.stderr
+
+    words = ["--help", "-I", "--", "", "-e", os.fsdecode(b"\xff\xfe"), "--version"]
+    result = grappa("cat0", "/proc/self/cmdline")
+    assert answer(result) == (0, os.fsencode(cat) + b"\0/proc/self/cmdline\0", b""), result
+    tool("args", link="printf")
+    result = grappa("args", "%s\\0", *words)
+    assert answer(result) == (0, b"".join(os.fsencode(word) + b"\0" for word in words), b""), result
+    result = grappa("cat0", input=b"in\0put\n")
+    assert answer(result) == (0, b"in\0put\n", b""), result
+    assert answer(grappa("fail")) == (7, b"out\n", b"")
+    assert grappa("killed").returncode == -signal.SIGTERM
+    with subprocess.Popen([GRAPPA, "pid"], env=base, cwd=here, stdout=subprocess.PIPE) as process:
+        out = process.communicate(timeout=INTERPRETED_LIMIT)[0]
+    assert process.returncode == 0 and int(out) == process.pid, (out, process.pid)
+
+    # Nothing ignored or caught, and no descriptor of grappa's.
+    result = grappa("cat0", "/proc/self/status")
+    masks = {line.split()[0]: int(line.split()[1], 16) for line in result.stdout.decode().splitlines()
+             if line.startswith(("SigIgn:", "SigCgt:"))}
+    for number in (signal.SIGPIPE, signal.SIGIO):
+        assert not any(mask >> (number - 1) & 1 for mask in masks.values()), masks
+    # A handler does not outlast `execve`, but an ignored signal would.
+    def ignore():
+        for number in (signal.SIGPIPE, signal.SIGIO):
+            signal.signal(number, signal.SIG_IGN)
+
+    with subprocess.Popen([GRAPPA, "cat0", "/proc/self/status"], env=base, cwd=here, stdout=subprocess.PIPE,
+                          preexec_fn=ignore) as process:
+        out = process.communicate(timeout=INTERPRETED_LIMIT)[0].decode()
+    ignored = int(re.search(r"^SigIgn:\s*(\w+)", out, re.M)[1], 16)
+    assert not ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGIO - 1)), out
+    direct = run_command([shutil.which("ls"), "/proc/self/fd"], env=base, cwd=here)
+    result = grappa("ls0", "/proc/self/fd")
+    assert answer(result) == answer(direct), (result, direct)
+
+    def variables(result):
+        assert result.returncode == 0, result
+        return sorted(result.stdout.split(b"\0")[:-1])
+
+    env = {"GRAPPA_HOME": str(home), "PATH": "/usr/bin", "EMPTY": "", "ZIG_PROGRESS": "3"}
+    assert variables(grappa("env0", "-0", env=env)) == sorted(f"{k}={v}".encode() for k, v in env.items())
+    # A home found from the executable stays out of the environment.
+    other = root / "other/bin"
+    other.mkdir(parents=True)
+    shutil.copy(GRAPPA, other / "grappa")
+    (other / "grappa-env0").symlink_to(shutil.which("env"))
+    result = run_command([other / "grappa", "env0", "-0"], env={"PATH": "/usr/bin"}, cwd=here)
+    assert variables(result) == [b"PATH=/usr/bin"], result
+
+    # What comes before a command.
+    (here / "site").mkdir()
+    assert answer(grappa("site")) == (0, b"tool\n", b"")
+    (here / "foo").write_text('"script" say\n')
+    assert answer(grappa("foo")) == (0, b"script\n", b"")
+    assert answer(grappa("run", "foo")) == (0, b"script\n", b"")
+    result = grappa("run")
+    assert result.returncode == 2 and result.stdout == b"" and b"missing source file" in result.stderr, result
+    for args in (("foo.pn",), ("./none",), ("run", "none"), ("-I", "none")):
+        result = grappa(*args)
+        name = args[-1]
+        assert answer(result) == (1, b"", f"grappa: {name}: FileNotFound\n".encode()), result
+
+    result = grappa("none", "--help")
+    missing = f"grappa: 'none' is neither a script nor a command (there is no {home}/bin/grappa-none)\n"
+    assert answer(result) == (1, b"", missing.encode()), result
+    plain = tool("plain", "echo tool", mode=0o644)
+    assert answer(grappa("plain")) == (126, b"", f"grappa: {plain}: Permission denied\n".encode())
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -5435,6 +5537,7 @@ FIXTURES = (
     test_shared,
     test_home_cups,
     test_build_cups,
+    test_external_commands,
 )
 
 
@@ -5552,9 +5655,10 @@ AFFECTS = (
     ("tests/tui_ncurses.py", ("tui",)),
     ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
      ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("core/shared_build.zig core/home.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "tui")),
+    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
+    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "tui")),
     ("core/cups_build.zig", ("test_build_cups",)),
-    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_build_cups")),
+    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_build_cups", "test_external_commands")),
     ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig", CORE_SET),
     ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
     ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),

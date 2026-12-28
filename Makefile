@@ -49,13 +49,13 @@ test-changed: $(BIN_DIR)/grappa
 # The static site (plans/site.md): docs/ and _site/ are build output.
 # The generator is a program of its own: `make site` compiles it once and
 # runs the executable, so the site build needs no interpreter at run time.
-$(BIN_DIR)/generate: $(BIN_DIR)/grappa site/generate.pn $(wildcard site/cups/*.pn)
+$(BIN_DIR)/grappa-site: $(BIN_DIR)/grappa site/generate.pn $(wildcard site/cups/*.pn)
 	$(BIN_DIR)/grappa build site/generate.pn -o "$@"
 
-site: $(BIN_DIR)/generate
+site: $(BIN_DIR)/grappa-site
 	rm -rf docs _site
 	mkdir -p docs _site
-	$(BIN_DIR)/generate BOOK.md docs _site
+	$(IN_TREE) $(BIN_DIR)/grappa site BOOK.md docs _site
 
 site-preview: site
 	cd _site && python3 -m http.server 8000
