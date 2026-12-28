@@ -24,6 +24,7 @@ build/grappa build script.pn -o ./script
 ./script -I
 make test
 make test-quick
+make test-changed
 ```
 
 `test` runs everything, including the native-compiler fixtures and the pty
@@ -32,8 +33,20 @@ suite. `test-quick` runs the interpreter-only half (no `run-native` or
 `GRAPPA_TEST_FILTER=<substring>` to run a single fixture, which finishes in
 seconds. The fixtures and the book examples run several at a time (`JOBS=4`
 by default; `JOBS=1` runs them one at a time). The fixtures that measure
-time or drive a terminal always run alone, after the others. Use
-`test-quick` for the inner loop and `test` before a commit.
+time or drive a terminal always run alone, after the others. A fixture builds
+its native programs together, at most `JOBS` compiles at once in the whole
+run, each program once a run, and then runs them one at a time. A command
+that passes its time limit is killed with its process group. A failing
+fixture is reported as soon as it ends, the rest still run, and a table of
+times per fixture closes the run.
+
+The interpreted half of every test runs with
+`GRAPPA_GC_STRESS=1`, the native half with the ordinary collector.
+
+Use `make test-changed` while working and before a commit: it runs only the
+unit tests, fixtures and book check that the files changed since `HEAD`, or
+since `BASE=<commit>`, can affect, and says which and why. It is not the whole
+suite: run `make test` before a push.
 
 `grappa script.pn`, `run`, and `-e` interpret by default. `check` validates syntax and lexical bindings. It also warns, with exit status 0, when a local follows a message as if it were its argument: with a local `key`, `table at key` sends `key` to the result of `at`, so write `table at(key)`. The warning is left out where the words may be a program's arguments or the name is also a field, method or builtin. `-I` prints the returned value.
 

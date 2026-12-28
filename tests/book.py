@@ -13,6 +13,8 @@ Usage: python3 tests/book.py build/grappa
 
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,8 @@ FENCE = re.compile(r"^(?:<!-- book: ([a-z-]+) -->\n)?^```(\w*)[ \t]*\n(.*?)^```[
                    re.S | re.M)
 NAMED = re.compile(r"\b(?:is|prints|answers|yields|returns)\s+`([^`]+)`")
 CLAUSE = re.compile(r"\bthen\s+`([^`]+)`")
+# Time limits in seconds: interpreting, and compiling then running.
+LIMITS = {None: 20, "run-native": 150}
 
 
 def literals(block):
@@ -52,8 +56,20 @@ def run(source, mode):
         # The mode comes first: `grappa run-native -I script`, as README and
         # the fixtures spell it.
         args = [str(GRAPPA), *([mode] if mode else []), "-I", str(script)]
-        env = {**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}"}
-        return subprocess.run(args, text=True, capture_output=True, timeout=240, env=env)
+        # As in the fixtures, the interpreter collects at every checkpoint.
+        stress = {} if mode else {"GRAPPA_GC_STRESS": "1"}
+        env = {**stress, **os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}"}
+        with subprocess.Popen(args, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, process_group=0) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=LIMITS[mode])
+            except BaseException as error:
+                # A group of its own gets no Ctrl-C: kill it on any way out.
+                os.killpg(proc.pid, signal.SIGKILL)
+                if isinstance(error, subprocess.TimeoutExpired):
+                    raise AssertionError(f"killed after the {LIMITS[mode]} s limit: {shlex.join(args)}\n{source}") from None
+                raise
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
 
 
 def _task(pair):
@@ -75,6 +91,8 @@ def _worker_init(counter):
 
 
 def main():
+    # `--interpreted` leaves out `run-native`: for a change to the interpreter.
+    modes = (None,) if "--interpreted" in sys.argv[2:] else (None, "run-native")
     text = BOOK.read_text()
     examples = []
     for fence in FENCE.finditer(text):
@@ -86,7 +104,7 @@ def main():
         tasks = [(source, mode)
                  for source, mark, expected in examples
                  if mark != "filesystem"
-                 for mode in (None, "run-native")]
+                 for mode in modes]
         if tasks:
             context = multiprocessing.get_context("spawn")
             counter = context.Value("i", 0)
@@ -101,7 +119,7 @@ def main():
         if mark == "filesystem":
             skipped += 1
             continue
-        for mode in (None, "run-native"):
+        for mode in modes:
             if outcomes is not None:
                 # The pool keeps input order; replay today's checks in the
                 # original order of the examples on the collected results.

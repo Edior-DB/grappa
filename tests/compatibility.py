@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
+import ast
+import concurrent.futures
+import contextlib
+import fcntl
+import fnmatch
+import functools
+import hashlib
+import itertools
 import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -21,6 +30,10 @@ excluded = set()
 while len(sys.argv) > 2 and sys.argv[2] == "-k":
     excluded.add(sys.argv[3])
     del sys.argv[2:4]
+# `--changed [BASE]` runs only what the files changed since BASE affect.
+CHANGED = None
+if sys.argv[2:3] == ["--changed"]:
+    CHANGED = sys.argv[3] if len(sys.argv) > 3 else "HEAD"
 # GRAPPA_TEST_FILTER=<substring> runs only the fixtures whose name contains
 # it and skips the shared core and TUI checks, so one fixture runs in
 # seconds. A comma-separated list (a,b,c) runs every fixture matching any
@@ -290,12 +303,231 @@ sales select("id") rename("id", "sale_id") distinct say
 
 
 def interpreted_environment():
-    return {**os.environ, "GRAPPA_ZIG": "/nonexistent/grappa-test-zig", "TMPDIR": "/nonexistent/grappa-test-temp", "PATH": ""}
+    """No compiler, and a collection at every checkpoint: the interpreted half
+    of a fixture finds values nobody rooted, the native half runs the same
+    program with the ordinary collector. An outer GRAPPA_GC_STRESS=0 wins."""
+    return {"GRAPPA_GC_STRESS": "1", **os.environ, "GRAPPA_ZIG": "/nonexistent/grappa-test-zig", "TMPDIR": "/nonexistent/grappa-test-temp", "PATH": ""}
 
 
-def invoke(*args):
-    env = None if args[0] in ("build", "run-native", "build-cup") else interpreted_environment()
-    return subprocess.run([GRAPPA, *args], text=True, capture_output=True, timeout=240, env=env)
+# Time limits in seconds, by kind of command; a caller may pass its own.
+INTERPRETED_LIMIT = 20
+COMPILE_LIMIT = 120
+PROGRAM_LIMIT = 30
+COMPILING = ("build", "build-cup", "run-native")
+
+LIVE = set()  # process groups of the commands now running
+STOPPING = False
+COMPILES = []  # seconds of each compile of the fixture now running
+
+
+def kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def kill_live():
+    global STOPPING
+    STOPPING = True
+    for pid in list(LIVE):
+        kill_group(pid)
+
+
+def run_directory():
+    """The run's temporary tree: main() makes it and workers inherit its name."""
+    return Path(os.environ["GRAPPA_TEST_RUN"])
+
+
+@contextlib.contextmanager
+def compile_slot():
+    """One of JOBS compiles running across all processes of the run. Above one
+    job each slot has its own Zig global cache, so no two compiles share one."""
+    if JOBS == 1:
+        yield {}
+        return
+    while True:
+        for index in range(JOBS):
+            with open(run_directory() / f"slot{index}.lock", "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                cache = GRAPPA.parent / "zig-global" / f"w{index}"
+                cache.mkdir(parents=True, exist_ok=True)
+                yield {"ZIG_GLOBAL_CACHE_DIR": str(cache)}
+                return
+        if STOPPING:
+            raise KeyboardInterrupt
+        time.sleep(0.05)
+
+
+def execute(args, *, timeout=None, env=None, cwd=None, input=None, text=False, capture_output=True, check=False):
+    """`subprocess.run` with output captured, a limit by kind of command, and
+    the whole process group killed when the command does not finish."""
+    command = [str(arg) for arg in args]
+    grappa = command[0] == str(GRAPPA)
+    compiles = command[0] == "zig" or (grappa and command[1] in COMPILING)
+    if timeout is None:
+        if compiles:
+            # `run-native` compiles and then runs the program.
+            timeout = COMPILE_LIMIT + (PROGRAM_LIMIT if grappa and command[1] == "run-native" else 0)
+        elif not grappa and Path(command[0]).is_relative_to(run_directory()):
+            timeout = PROGRAM_LIMIT
+        else:
+            timeout = INTERPRETED_LIMIT
+    with compile_slot() if compiles else contextlib.nullcontext({}) as slot:
+        if compiles:
+            # Grappa's own build tree stays inside the run's, so a killed
+            # compile leaves nothing behind.
+            env = {**(os.environ if env is None else env), "TMPDIR": str(run_directory() / "tmp"), **slot}
+        if STOPPING:
+            raise KeyboardInterrupt
+        started = time.monotonic()
+        with subprocess.Popen(command, env=env, cwd=cwd, text=text, process_group=0,
+                              stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            LIVE.add(proc.pid)
+            try:
+                stdout, stderr = proc.communicate(input, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                kill_group(proc.pid)
+                raise AssertionError(f"killed after the {timeout} s limit: {shlex.join(command)}") from None
+            except BaseException:
+                kill_group(proc.pid)
+                raise
+            finally:
+                LIVE.discard(proc.pid)
+                if compiles:
+                    COMPILES.append(time.monotonic() - started)
+    result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
+def invoke(*args, env=None, input=None, timeout=None):
+    if env is None and args[0] not in COMPILING:
+        env = interpreted_environment()
+    return execute([GRAPPA, *args], text=True, env=env, input=input, timeout=timeout)
+
+
+def split_program(args):
+    """The arguments of `run-native` as those of `build`, the flags the built
+    program takes, and the script's arguments (src/main.zig)."""
+    words = [str(arg) for arg in args]
+    build, flags, index = [], [], 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word in ("-I", "--tui"):
+            flags.append(word)
+        elif word == "--ext":
+            build += [word, words[index]]
+            index += 1
+        elif word == "-e":
+            build += [word, words[index]]
+            index += 1
+            break
+        else:
+            build.append(word)
+            break
+    rest = words[index:]
+    if rest[:1] == ["--"]:
+        return build, flags, rest[1:]
+    while "--ext" in rest:
+        at = rest.index("--ext")
+        build += rest[at:at + 2]
+        del rest[at:at + 2]
+    return build, flags, rest
+
+
+@contextlib.contextmanager
+def locked(path):
+    with open(path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def compile_program(build, limit=None):
+    """The executable for `build`'s arguments, compiled once a run: its key is
+    what `emit` prints, which embeds every loaded source, and the bytes of
+    every extension. Returns (path, None), or (None, the failed result)."""
+    emitted = execute([GRAPPA, "emit", *build], env=interpreted_environment())
+    if emitted.returncode != 0:
+        return None, subprocess.CompletedProcess(emitted.args, emitted.returncode,
+                                                 emitted.stdout.decode(errors="replace"),
+                                                 emitted.stderr.decode(errors="replace"))
+    digest = hashlib.sha256(emitted.stdout)
+    for option, value in zip(build, build[1:]):
+        if option == "--ext":
+            digest.update(Path(value.split("=", 1)[-1]).read_bytes())
+    binary = run_directory() / "cache" / digest.hexdigest()
+    with locked(f"{binary}.lock"):
+        if not binary.exists():
+            partial = Path(f"{binary}.partial")
+            built = invoke("build", *build, "-o", partial, timeout=limit)
+            if built.returncode != 0:
+                return None, built
+            partial.rename(binary)
+    return binary, None
+
+
+def native(*args, env=None, input=None, compile_limit=None):
+    """What `invoke("run-native", *args)` answers, from a program compiled with
+    `build` (once a run) and executed directly."""
+    build, flags, words = split_program(args)
+    binary, failed = compile_program(build, compile_limit)
+    if failed:
+        return failed
+    return execute([binary, *flags, "--", *words], text=True, env=env, input=input)
+
+
+def together(tasks):
+    """The results of `tasks`, run up to JOBS at a time."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=JOBS) as threads:
+        try:
+            return list(threads.map(lambda task: task(), tasks))
+        except KeyboardInterrupt:
+            kill_live()
+            threads.shutdown(cancel_futures=True)
+            raise
+
+
+def prebuild(*programs, direct=(), limits=()):
+    """Compile the programs `native` will be asked to run, in parallel, so that
+    whatever a fixture times or cancels runs with no compile beside it. The
+    `direct` cases go through `run-native` itself beside those builds, so they
+    must time nothing; their results are returned."""
+    tasks = [functools.partial(invoke, "run-native", *case[0], **options(case)) for case in direct]
+    tasks += [functools.partial(compile_program, split_program(args)[0], limit)
+              for args, limit in itertools.zip_longest(programs, limits)]
+    return together(tasks)[:len(direct)]
+
+
+def options(case):
+    """The env, input and compile limit of a case (args, expected[, options])."""
+    return case[2] if len(case) > 2 else {}
+
+
+def check_native(direct=(), built=()):
+    """The native half of a fixture. A case is (args, expected[, env and input]),
+    where expected is the stripped output or a function that asserts on the
+    result. `direct` cases go through `run-native` (see `prebuild`); `built`
+    cases run one at a time, after every compile has ended."""
+    results = prebuild(*(case[0] for case in built), direct=direct,
+                       limits=[options(case).get("compile_limit") for case in built])
+
+    def verify(result, expected):
+        if callable(expected):
+            expected(result)
+        else:
+            check(result, expected)
+
+    for case, result in zip(direct, results):
+        verify(result, case[1])
+    for case in built:
+        verify(native(*case[0], **options(case)), case[1])
 
 
 def check(result, expected):
@@ -346,7 +578,7 @@ def test_tui(command, exit_mode, env):
 
 
 def test_headless(command, env):
-    result = subprocess.run(command, text=True, capture_output=True, timeout=15, env=env)
+    result = execute(command, text=True, capture_output=True, timeout=15, env=env)
     assert result.returncode != 0 and "TUI requires --tui" in result.stderr
     with subprocess.Popen([*command, "--", "headless"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
         wait_for_output(proc, proc.stdout.fileno(), b"Reading\n")
@@ -462,26 +694,27 @@ def test_error_cancellation(root):
 
 
 def test_errors(root):
+    built = []
     passthrough = '''calls = 0
 handler = (err): calls++, 999.
 ("abc" length catch handler(), calls)
 '''
     check(invoke("-I", "-e", passthrough), "(3, 0)")
-    check(invoke("run-native", "-I", "-e", passthrough), "(3, 0)")
+    built.append((("-I", "-e", passthrough), "(3, 0)"))
 
     for source, expected in (
         ("1 / 0 catch 99", "99"),
         ("((1 / 0) catch (2 / 0)) catch 7", "7"),
     ):
         check(invoke("-I", "-e", source), expected)
-        check(invoke("run-native", "-I", "-e", source), expected)
+        built.append((("-I", "-e", source), expected))
 
     report = '''report = (1 / 0) catch (err): ((err /kind string) + " " + (err /message string), err /line > 0, err /column > 0, err /cause == nil, err /value == nil).
 report
 '''
     expected = "(Runtime division by zero, true, true, true, true)"
     check(invoke("-I", "-e", report), expected)
-    check(invoke("run-native", "-I", "-e", report), expected)
+    built.append((("-I", "-e", report), expected))
 
     propagation = '''boom = (): 1 / 0.
 Boom = Class
@@ -489,7 +722,7 @@ Boom fail = (): boom().
 Boom() fail() catch (err): err /message string.
 '''
     check(invoke("-I", "-e", propagation), "division by zero")
-    check(invoke("run-native", "-I", "-e", propagation), "division by zero")
+    built.append((("-I", "-e", propagation), "division by zero"))
 
     raised = '''a = raise "boom" catch (err): (err /value string, err /message string, err /kind string).
 Box = Class (code): /code = code.
@@ -498,12 +731,14 @@ c = (raise 9 catch (err): raise(err /value) .) catch (err): err /value .
 (a, b, c)
 '''
     check(invoke("-I", "-e", raised), "((boom, boom, Raise), 42, 9)")
-    check(invoke("run-native", "-I", "-e", raised), "((boom, boom, Raise), 42, 9)")
+    built.append((("-I", "-e", raised), "((boom, boom, Raise), 42, 9)"))
 
-    for options in (("-I",), ("run-native", "-I")):
-        uncaught = invoke(*options, "-e", "n = 3\nn / 0")
-        assert uncaught.returncode != 0, uncaught.stderr
-        assert uncaught.stderr == "<command line>:2:3: division by zero\n", uncaught.stderr
+    def uncaught(result):
+        assert result.returncode != 0, result.stderr
+        assert result.stderr == "<command line>:2:3: division by zero\n", result.stderr
+
+    uncaught(invoke("-I", "-e", "n = 3\nn / 0"))
+    direct = [(("-I", "-e", "n = 3\nn / 0"), uncaught)]
 
     gc = '''i = 0
 while (i < 2000): junk = (i, " transient", (i, i)), i++.
@@ -512,7 +747,9 @@ kept
 '''
     expected = "(division by zero, (2000, 2000))"
     check(invoke("-I", "-e", gc), expected)
-    check(invoke("run-native", "-I", "-e", gc), expected)
+    built.append((("-I", "-e", gc), expected))
+
+    check_native(direct, built)
 
     test_error_cancellation(root)
 
@@ -533,15 +770,15 @@ def test_cli(root):
     expected = ("(linux, 1, true, true, 127, nil, success, diagnostic, 0, true, "
                 "--name=two words::trailing, 1, true, known, live, 0)")
     env = dict(interpreted_environment(), PATH=str(bin_dir), GRAPPA_TEST_REMOVE="inherited")
-    result = subprocess.run([GRAPPA, "-I", probe, "--", root, child],
-                            env=env, text=True, capture_output=True, timeout=15)
+    result = execute([GRAPPA, "-I", probe, "--", root, child],
+                     env=env, text=True, capture_output=True, timeout=15)
     check(result, expected)
     check(invoke("run-native", "-I", probe, "--", root, child), expected)
-    check(subprocess.run([GRAPPA, "-e", 'shell printf "%s:%s" "default CLI" works'],
-                         env=env, text=True, capture_output=True, timeout=15), "default CLI:works")
+    check(execute([GRAPPA, "-e", 'shell printf "%s:%s" "default CLI" works'],
+                  env=env, text=True, capture_output=True, timeout=15), "default CLI:works")
 
     # A missing source file reports through the `grappa: ` diagnostic prefix.
-    absent = subprocess.run([GRAPPA, str(root / "nope.pn")], text=True, capture_output=True, timeout=15)
+    absent = execute([GRAPPA, str(root / "nope.pn")], text=True, capture_output=True, timeout=15)
     assert absent.returncode != 0 and absent.stderr.startswith("grappa: "), absent.stderr
     assert absent.stderr == f"grappa: {root / 'nope.pn'}: FileNotFound\n", absent.stderr
 
@@ -616,35 +853,36 @@ def test_command_dispatch(root):
     modes = (("interpreted", interpreted_env), ("native", native_env))
     setup = f'tools = CLI(options=(cwd="{root}", stdout="capture", stderr="capture"))\ntools extend systemCLI\n'
 
-    def run(source, env, show=True, input=None):
+    def run(source, env, input=None):
         args = [GRAPPA]
         if env is native_env:
             args.append("run-native")
-        if show:
-            args.append("-I")
-        args.extend(("-e", source))
-        return subprocess.run(args, env=env, text=True, capture_output=True, input=input, timeout=240)
+        args.extend(("-I", "-e", source))
+        return execute(args, env=env, text=True, capture_output=True, input=input)
+
+    built = []
 
     def both(source, expected):
-        for _, env in modes:
-            check(run(source, env), expected)
+        check(run(source, interpreted_env), expected)
+        built.append((("-I", "-e", source), expected, {"env": native_env}))
 
     for program, code in (("/usr/bin/true", 0), ("true", 0), ("false", 1),
                           ("cd .", 0), ("ls -d .", 0)):
         both(setup + f"result = tools {program}\nresult /exitCode", str(code))
     both(setup + 'result = tools [ -f "dispatch existing" ]\nresult /exitCode', "0")
     both(setup + 'result = tools [ -f "dispatch missing" ]\nresult /exitCode', "1")
-    for _, env in modes:
-        check(run(setup + "result = tools read\nresult /exitCode", env, input="a line\n"), "0")
+    source = setup + "result = tools read\nresult /exitCode"
+    check(run(source, interpreted_env, input="a line\n"), "0")
+    # Standard input goes through `run-native` itself.
+    direct = [(("-I", "-e", source), "0", {"env": native_env, "input": "a line\n"})]
 
     def compare_argv(program, words, reference_program, prefix=()):
-        reference = subprocess.run([bash, "-c", reference_program + ' "$@"', "argvchild", *prefix, *words],
-                                   cwd=root, env=interpreted_env, text=True, capture_output=True, timeout=15)
+        reference = execute([bash, "-c", reference_program + ' "$@"', "argvchild", *prefix, *words],
+                            cwd=root, env=interpreted_env, text=True, capture_output=True, timeout=15)
         assert reference.returncode == 0, reference.stderr
         source = setup + f"result = tools {program} " + " ".join(json.dumps(word) for word in (*prefix, *words))
         source += "\n(result /exitCode, result /stdout string)"
-        for _, env in modes:
-            check(run(source, env), f"(0, {reference.stdout})")
+        both(source, f"(0, {reference.stdout})")
 
     compare_argv("argvchild", ("a name with spaces", "", "--", "a,b|c"), "argvchild", (str(child),))
     compare_argv("./dispatch_script", ("relative arg",), "./dispatch_script")
@@ -657,7 +895,7 @@ def test_command_dispatch(root):
     both(setup + '''rows = tools pipe(Command("printf", ("%s\\n", "row")), stdout="lines") | collect
 rows''', "(row)")
     both("5 |> 2", "7")
-
+    check_native(direct, built)
 
 BASH_CONTEXT_CHILD = """import os, sys
 print(f"{sys.argv[1]}={os.environ.get(sys.argv[1])}")
@@ -695,7 +933,7 @@ def test_bash_context(root):
     git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
 
     def git_run(*args):
-        subprocess.run([git, *args], cwd=repo, env=git_env, capture_output=True, check=True, timeout=15)
+        execute([git, *args], cwd=repo, env=git_env, capture_output=True, check=True, timeout=15)
 
     git_run("init", "-q")
     (repo / "tracked.txt").write_text("original\n")
@@ -714,11 +952,17 @@ def test_bash_context(root):
         argv.extend(("-I", "-e", source))
         if args:
             argv.extend(("--", *args))
-        return subprocess.run(argv, env=env, text=True, capture_output=True, timeout=240)
+        return execute(argv, env=env, text=True, capture_output=True)
+
+    built = []
+
+    def native_case(source, expected, args=()):
+        words = ("-I", "-e", source, *(("--", *args) if args else ()))
+        built.append((words, expected, {"env": native_env}))
 
     def both(source, expected, args=()):
-        for _, env in modes:
-            check(run(source, env, args), expected)
+        check(run(source, interpreted_env, args), expected)
+        native_case(source, expected, args)
 
     setup = 'cli = CLI(options=(stdout="capture", stderr="capture")), cli extend systemCLI\n'
     plain = "cli = CLI(), cli extend systemCLI\n"
@@ -764,11 +1008,13 @@ after = cli pwd
 failed /stderr string say
 (failed /exitCode > 0, after /stdout string)
 '''
-    for _, env in modes:
-        result = run(failed_source, env)
+    def failed_cd(result):
         assert result.returncode == 0, result.stderr
         assert "No such file or directory" in result.stdout, result.stdout
         assert result.stdout.endswith(f"(true, {root}\n)\n"), result.stdout
+
+    failed_cd(run(failed_source, interpreted_env))
+    native_case(failed_source, failed_cd)
 
     both(setup + f'''cli cd "{root}"
 truth = cli true
@@ -783,13 +1029,15 @@ job cancel
 result = job wait
 (first string, result /signal, result /exitCode)
 '''
-    for _, env in modes:
-        result = run(cancel_source, env)
+    def cancelled(result):
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "(started\n, 9, nil)", result.stdout
         pid_file = root / "bash-ctx.pid"
         assert pid_file.read_text().isdigit(), "the bash-routed child never started"
         assert not Path(f"/proc/{int(pid_file.read_text())}").exists(), "a bash-routed child was not reaped"
+
+    cancelled(run(cancel_source, interpreted_env))
+    native_case(cancel_source, cancelled)
 
     engaged = setup + f'cli cd "{root}"\n'
     for prefix in (setup, engaged):
@@ -810,6 +1058,8 @@ rows = shell pipe(command) | where((row): (row at "worktreeStatus") == "M".) | t
 row = rows at 0
 (5 |> 2, rows length, row at "path", row at "worktreeStatus")
 ''', "(7, 1, tracked.txt, M)")
+    # The first program, which times nothing, goes through `run-native`.
+    check_native(built[:1], built[1:])
 
 
 def test_cli_streaming(root):
@@ -829,7 +1079,7 @@ job /stdin close
 result = job wait
 (n, job /stdout read(16) string, result /exitCode)
 '''
-    check(subprocess.run([GRAPPA, "-I", "-e", example], env=env, text=True, capture_output=True, timeout=15),
+    check(execute([GRAPPA, "-I", "-e", example], env=env, text=True, capture_output=True, timeout=15),
           "(5, hello, 0)")
 
     close_output = '''job = shell start(Command(ARGV at 0, ("-c", ARGV at 1), (stderr="capture")))
@@ -894,7 +1144,7 @@ def test_git_status(root):
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
 
     def git_run(*args):
-        subprocess.run([git, *args], cwd=repo, env=env, capture_output=True, check=True, timeout=15)
+        execute([git, *args], cwd=repo, env=env, capture_output=True, check=True, timeout=15)
 
     git_run("init", "-q")
     (repo / "old name.txt").write_text("same contents\n")
@@ -915,9 +1165,9 @@ def test_git_status(root):
     source.write_text(GIT_STATUS)
     args = ("-I", source, "--", repo, git, renamed, untracked)
     expected = "(0, git-status-v1-z, 3, true, old name.txt, M, true, nil, true, 1, true, 2, 0, 2, true)"
-    check(subprocess.run([GRAPPA, *args], env=dict(env, PATH="", GRAPPA_ZIG="/nonexistent/grappa-test-zig"),
-                         text=True, capture_output=True, timeout=20), expected)
-    check(subprocess.run([GRAPPA, "run-native", *args], env=env, text=True, capture_output=True, timeout=240), expected)
+    check(execute([GRAPPA, *args], env=dict(env, PATH="", GRAPPA_ZIG="/nonexistent/grappa-test-zig"),
+                  text=True, capture_output=True, timeout=20), expected)
+    check(execute([GRAPPA, "run-native", *args], env=env, text=True, capture_output=True), expected)
 
     encoded = '''defaults = gitStatus encode
 optional = gitStatus encode((directory=nil, paths=(), includeUntracked=nil, executable=nil))
@@ -936,8 +1186,8 @@ other = optional argv
     failure_source = '''command = gitStatus encode((directory=ARGV at 0, executable=ARGV at 1))
 result = shell run(command)
 '''
-    report = subprocess.run([GRAPPA, "-I", "-e", failure_source + '(result /exitCode > 0, result /stderr string)',
-                             "--", without_repo, git], env=env, text=True, capture_output=True, timeout=15)
+    report = execute([GRAPPA, "-I", "-e", failure_source + '(result /exitCode > 0, result /stderr string)',
+                      "--", without_repo, git], env=env, text=True, capture_output=True, timeout=15)
     assert report.returncode == 0 and "(true, fatal: not a git repository" in report.stdout, report
     invalid_result = invoke("-e", failure_source + "gitStatus decode(result)", "--", without_repo, git)
     assert invalid_result.returncode != 0 and "Git status did not succeed" in invalid_result.stderr, invalid_result.stderr
@@ -956,7 +1206,7 @@ gitStatus decode(input read(8192))
         result = invoke("-e", file_decode, "--", encoded_file)
         assert result.returncode != 0 and diagnostic in result.stderr, result.stderr
     encoded_file.write_bytes(b"C  copy\0source -> untouched\0UU conflict\0!! ignored\0?? raw\xff\0")
-    decoded = subprocess.run([GRAPPA, "-I", "-e", file_decode, "--", encoded_file], capture_output=True, timeout=15)
+    decoded = execute([GRAPPA, "-I", "-e", file_decode, "--", encoded_file], capture_output=True, timeout=15)
     assert decoded.returncode == 0 and b"previousPath=source -> untouched" in decoded.stdout, decoded
     assert b"indexStatus=U, worktreeStatus=U" in decoded.stdout and b"path=raw\xff" in decoded.stdout, decoded
 
@@ -980,7 +1230,7 @@ gitStatus decode(input read(8192))
     sleep = shutil.which("sleep")
     assert sleep is not None
     fake.write_text(f"#!/bin/sh\nexec {sleep} 60\n")
-    timeout = subprocess.run([GRAPPA, "-e", failure_source, "--", repo, fake], text=True, capture_output=True, timeout=12)
+    timeout = execute([GRAPPA, "-e", failure_source, "--", repo, fake], text=True, capture_output=True, timeout=12)
     assert timeout.returncode != 0 and "command version probe timed out" in timeout.stderr, timeout.stderr
 
 
@@ -992,7 +1242,7 @@ def test_cli_pipelines(root):
     args = ("-I", source, "--", sys.executable, CLI_PIPE_CHILD, payload)
     expected = "((ok, , last), (x y, -z), 0, nil, diagnostic)"
     env = dict(interpreted_environment(), PATH=os.defpath)
-    check(subprocess.run([GRAPPA, *args], env=env, text=True, capture_output=True, timeout=15), expected)
+    check(execute([GRAPPA, *args], env=env, text=True, capture_output=True, timeout=15), expected)
     check(invoke("run-native", *args), expected)
 
     child = root / "split status"
@@ -1023,7 +1273,7 @@ row = rows at 0
 path = row at "path"
 (path length, row at("previousPath"), source /result)
 '''
-        check(subprocess.run([GRAPPA, "-I", "-e", script, "--", child], env=env, text=True, capture_output=True, timeout=8),
+        check(execute([GRAPPA, "-I", "-e", script, "--", child], env=env, text=True, capture_output=True, timeout=8),
               expected)
         if ending.startswith("take(0)"):
             assert not marker.exists(), "a command started for take(0)"
@@ -1071,6 +1321,7 @@ count = source | count
 
 
 def test_stabilization_regressions(root):
+    built = []
     assert shutil.which("bash") is not None
     bin_dir = root / "stab-bin"
     bin_dir.mkdir()
@@ -1110,7 +1361,7 @@ last = log at 199
 '''
     expected = "hi\nhi(hello, true, 2, local:echo, 1, 0, captured, 200, 5, 204)"
     check(invoke("-I", "-e", core), expected)
-    check(invoke("run-native", "-I", "-e", core), expected)
+    built.append((("-I", "-e", core), expected))
 
     # Native and interpreted catch control flow, local `shell` CLI shadowing,
     # >=16 generated functions (no `fn f16` Zig primitive shadowing), and the
@@ -1164,7 +1415,7 @@ many = c1() + c8()
 '''
     expected = f"(0, local-cli, (1, 0, 0), (3, 0, 0), 42, 1, 0, 9{spilled_value})"
     check(invoke("-I", "-e", flow), expected)
-    check(invoke("run-native", "-I", "-e", flow), expected)
+    built.append((("-I", "-e", flow), expected))
 
     # Bash context hardening and usesCommandFallback for lobby builtins.
     bash_source = f'''c = CLI(options=(cwd="{work}", env=(FOO="initial"), stdout="capture", stderr="capture"))
@@ -1197,10 +1448,11 @@ res = shell read -r line
         if env is native_env:
             argv.append("run-native")
         argv.extend(("-I", "-e", source))
-        return subprocess.run(argv, env=env, text=True, capture_output=True, input=stdin, timeout=240)
+        return execute(argv, env=env, text=True, capture_output=True, input=stdin)
 
-    for _, env in (("interpreted", interpreted_env), ("native", native_env)):
-        check(run(bash_source, env, stdin="hello\n"), bash_expected)
+    check(run(bash_source, interpreted_env, stdin="hello\n"), bash_expected)
+    built.append((("-I", "-e", bash_source), bash_expected, {"env": native_env, "input": "hello\n"}))
+    check_native(built[:1], built[1:])
 
 
 def test_load_globals(root):
@@ -1567,14 +1819,19 @@ def test_main(root):
     aliased.write_text('load "main_mod" as m\nm Where() say\nm Closure() say\nMain say\n')
     direct = lambda count: f"true\ntrue\nfalse\n{count}\ndirect"
     loaded = lambda count: f"false\nfalse\nfalse\n{count}"
-    for mode in ("run", "run-native"):
-        check(invoke(mode, module), direct(0))
-        check(invoke(mode, module, "a", "b"), direct(2))
-        check(invoke(mode, bare), loaded(0) + "\nfalse\ntrue")
-        check(invoke(mode, bare, "a"), loaded(1) + "\nfalse\ntrue")
-        check(invoke(mode, aliased), loaded(0) + "\nloaded\nfalse\ntrue")
-        check(invoke(mode, aliased, "a"), loaded(1) + "\nloaded\nfalse\ntrue")
-        check(invoke(mode, "-e", 'Main say\nseen = "Main" eval\nseen say'), "true\nfalse")
+    built = []
+
+    def both(args, expected):
+        check(invoke("run", *args), expected)
+        built.append((args, expected))
+
+    both((module,), direct(0))
+    both((module, "a", "b"), direct(2))
+    both((bare,), loaded(0) + "\nfalse\ntrue")
+    both((bare, "a"), loaded(1) + "\nfalse\ntrue")
+    both((aliased,), loaded(0) + "\nloaded\nfalse\ntrue")
+    both((aliased, "a"), loaded(1) + "\nloaded\nfalse\ntrue")
+    both(("-e", 'Main say\nseen = "Main" eval\nseen say'), "true\nfalse")
 
     # A file that assigns `Main` anywhere keeps ordinary lookup for it.
     own = root / "main_own.pn"
@@ -1592,14 +1849,15 @@ def test_main(root):
         "unset = Main == nil\n"
         "unset say\n"
     )
-    for mode in ("run", "run-native"):
-        check(invoke(mode, own), "7\ntrue")
-        check(invoke(mode, param), "3\ntrue")
+    both((own,), "7\ntrue")
+    both((param,), "3\ntrue")
+    # The run with script arguments goes through `run-native` itself.
+    check_native([built.pop(1)], built)
 
     binary = root / "main_mod_bin"
     build = invoke("build", module, "-o", binary)
     assert build.returncode == 0, build.stderr
-    check(subprocess.run([binary, "a"], text=True, capture_output=True, timeout=30), direct(1))
+    check(execute([binary, "a"], text=True, capture_output=True, timeout=30), direct(1))
 
     compiled = root / "main_compiled.cup"
     build = invoke("build-cup", module, "-o", compiled)
@@ -1692,6 +1950,7 @@ def test_cups(root):
     exports view (explicit list, default-all, live lowercase slots), privacy
     against same-named program globals, load-once identity, the first-load
     rule in both orders, and GC survival under churn — in both modes."""
+    built = []
     stats = root / "cup_stats.pn"
     stats.write_text(
         "export Mean, Spread, ripen\n"
@@ -1778,7 +2037,7 @@ def test_cups(root):
         "2 false nil nil true 2 false nil true true 42 nil 1 1 nil 7 nil true false 5".split(" ")
     )
     check(invoke("-I", loader), expected)
-    check(invoke("run-native", "-I", loader), expected)
+    built.append((("-I", loader), expected))
 
     # A cup file checked on its own is a program unit: `export` is accepted
     # there and publishes nothing (test_main).
@@ -1820,11 +2079,14 @@ def test_cups(root):
     # The acceptance script from plans/remediation.md P4, both modes.
     with_args = ("examples/cups/report.pn", "--", "4", "8", "15", "16", "oops", "42")
     check(invoke("-I", *with_args), "(skipping oops)\n(mean: 17, spread: 176)")
-    check(invoke("run-native", "-I", *with_args), "(skipping oops)\n(mean: 17, spread: 176)")
+    built.append((("-I", *with_args), "(skipping oops)\n(mean: 17, spread: 176)"))
     usage = "usage: grappa run report.pn -- 4 8 15"
     check(invoke("-I", "examples/cups/report.pn"), usage)
-    check(invoke("run-native", "-I", "examples/cups/report.pn"), usage)
+    built.append((("-I", "examples/cups/report.pn"), usage))
     check(invoke("check", "examples/cups/report.pn"), "")
+
+    # The load diagnostics above are the compiler's own, through `run-native`.
+    check_native(built=built)
 
 
 def test_compiled_cups(root):
@@ -1833,6 +2095,7 @@ def test_compiled_cups(root):
     with sibling preference over a decoy `.pn`, the P4 acceptance report over
     a compiled cup, the ABI/registration error diagnostics, and check mode
     over an opaque cup."""
+    cases = []
     extsdk = root / "extsdk"
     extsdk.mkdir()
     for source in sorted(Path("src").glob("*.zig")):
@@ -1841,7 +2104,7 @@ def test_compiled_cups(root):
 
     def zig_build(cwd, source, output, libraries):
         args = ["zig", "build-lib", source, "-dynamic", *libraries, "-O", "ReleaseSafe", f"-femit-bin={output}"]
-        result = subprocess.run(args, cwd=cwd, env=None, text=True, capture_output=True, timeout=240)
+        result = execute(args, cwd=cwd, env=None, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
 
     # 1. Hand-written extension: stage the SDK sources, build counter.cup,
@@ -1852,7 +2115,7 @@ def test_compiled_cups(root):
     shutil.copy("examples/extensions/driver.pn", driver)
     counter_expected = "\n".join("true 10 11 11 12 12".split())
     check(invoke("-I", driver), counter_expected)
-    check(invoke("run-native", "-I", driver), counter_expected)
+    cases.append((("-I", driver), counter_expected))
     by_path = invoke(
         "-I", "-e",
         f'load "{counter_cup}" as c\ncounter = c Counter(4)\ncounter inc\ncounter get',
@@ -1887,7 +2150,7 @@ def test_compiled_cups(root):
     preference = root / "compiled_preference.pn"
     preference.write_text('load "compiled_stats" as s\ns Mean((1, 2, 3)) say\n')
     check(invoke("-I", preference), "2")
-    check(invoke("run-native", "-I", preference), "2")
+    cases.append((("-I", preference), "2"))
     checked = invoke("check", preference)
     assert checked.returncode == 0, checked.stderr
 
@@ -1900,10 +2163,12 @@ def test_compiled_cups(root):
     with_args = ("-I", str(report), "--", "4", "8", "15", "16", "oops", "42")
     report_expected = "(skipping oops)\n(mean: 17, spread: 176)"
     check(invoke(*with_args), report_expected)
-    check(invoke("run-native", *with_args), report_expected)
+    cases.append((with_args, report_expected))
     usage = "usage: grappa run report.pn -- 4 8 15"
     check(invoke("-I", str(report)), usage)
-    check(invoke("run-native", "-I", str(report)), usage)
+    cases.append((("-I", str(report)), usage))
+
+    check_native(cases[:1], cases[1:])
 
     # 4. Error cups (interpreted): wrong ABI token, missing ABI symbol,
     #    init failure diagnostic, and a missing extensionless cup.
@@ -1971,7 +2236,7 @@ def test_static_extensions(root):
     binary = root / "static_driver"
     built = invoke("build", driver_src, "--ext", counter_zig, "-o", binary)
     assert built.returncode == 0, built.stderr
-    result = subprocess.run([binary], text=True, capture_output=True, timeout=240)
+    result = execute([binary], text=True, capture_output=True)
     check(result, counter_expected)
 
     check(invoke("run-native", driver_src, "--ext", counter_zig), counter_expected)
@@ -1981,7 +2246,7 @@ def test_static_extensions(root):
     tools_binary = root / "tools_driver"
     built = invoke("build", tools_driver, "--ext", f"tools={counter_zig}", "-o", tools_binary)
     assert built.returncode == 0, built.stderr
-    result = subprocess.run([tools_binary], text=True, capture_output=True, timeout=240)
+    result = execute([tools_binary], text=True, capture_output=True)
     check(result, counter_expected)
 
     (root / "boom_static.zig").write_text(
@@ -1996,7 +2261,7 @@ def test_static_extensions(root):
     boom_binary = root / "boom_driver"
     built = invoke("build", boom_driver, "--ext", root / "boom_static.zig", "-o", boom_binary)
     assert built.returncode == 0, built.stderr
-    result = subprocess.run([boom_binary], text=True, capture_output=True, timeout=240)
+    result = execute([boom_binary], text=True, capture_output=True)
     assert result.returncode != 0 and "boom-static" in (result.stdout + result.stderr), (result.stdout, result.stderr)
 
     emitted = invoke("emit", driver_src, "--ext", counter_zig)
@@ -2020,7 +2285,7 @@ def test_bare_cup_load(root):
     shutil.copy("examples/extensions/counter.zig", cupdir / "counter.zig")
     args = ["zig", "build-lib", "counter.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
             "-O", "ReleaseSafe", "-femit-bin=counter.cup"]
-    result = subprocess.run(args, cwd=cupdir, env=None, text=True, capture_output=True, timeout=240)
+    result = execute(args, cwd=cupdir, env=None, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
 
     # Dynamic, bare: the sibling counter.cup's `Counter` lands unprefixed.
@@ -2055,23 +2320,29 @@ def test_bare_cup_load(root):
     binary = cupdir / "static_counter"
     built = invoke("build", static_bare, "--ext", cupdir / "counter.zig", "-o", binary)
     assert built.returncode == 0, built.stderr
-    result = subprocess.run([binary], text=True, capture_output=True, timeout=240)
+    result = execute([binary], text=True, capture_output=True)
     check(result, bare_expected)
 
 
 def build_async_cup(root):
-    """`root`/async.cup, built once for the async fixtures."""
+    """`root`/async.cup, built once a run for the async fixtures."""
     if (root / "async.cup").exists():
         return
-    extsdk = root / "async-extsdk"
-    extsdk.mkdir()
-    for source in sorted(Path("src").glob("*.zig")):
-        shutil.copy(source, extsdk / source.name)
-    shutil.copy("examples/extensions/async.zig", extsdk / "async.zig")
-    args = ["zig", "build-lib", "async.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
-            "-O", "ReleaseSafe", f"-femit-bin={root / 'async.cup'}"]
-    result = subprocess.run(args, cwd=extsdk, env=None, text=True, capture_output=True, timeout=240)
-    assert result.returncode == 0, result.stderr
+    shared = run_directory() / "cache" / "async.cup"
+    with locked(f"{shared}.lock"):
+        if shared.exists():
+            shutil.copy(shared, root / "async.cup")
+            return
+        extsdk = root / "async-extsdk"
+        extsdk.mkdir()
+        for source in sorted(Path("src").glob("*.zig")):
+            shutil.copy(source, extsdk / source.name)
+        shutil.copy("examples/extensions/async.zig", extsdk / "async.zig")
+        args = ["zig", "build-lib", "async.zig", "-dynamic", "-lc", "-lncursesw", "-ltinfo",
+                "-O", "ReleaseSafe", f"-femit-bin={root / 'async.cup'}"]
+        result = execute(args, cwd=extsdk, env=None, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        shutil.copy(root / "async.cup", shared)
 
 
 def test_async_cup(root):
@@ -2090,7 +2361,7 @@ def test_async_cup(root):
         "slow",
     ])
     check(invoke("-I", jobs), jobs_expected)
-    check(invoke("run-native", "-I", jobs), jobs_expected)
+    built = [(("-I", jobs), jobs_expected)]
 
     alias = """load "async" as a
 (async == nil) at 0
@@ -2205,7 +2476,7 @@ await(a, b, c)
         script = root / f"async_{name}.pn"
         script.write_text(source)
         check(invoke("-I", script), expected)
-        check(invoke("run-native", "-I", script), expected)
+        built.append((("-I", script), expected))
 
     # The static route: run-native --ext and a built executable, on the first
     # program.
@@ -2213,12 +2484,7 @@ await(a, b, c)
     shutil.copy("examples/extensions/async.zig", async_zig)
     basic_script = root / "async_basic.pn"
     basic_expected = "((false, nil), 42, 42, true, 42, 7)"
-    check(invoke("run-native", "-I", basic_script, "--ext", async_zig), basic_expected)
-    binary = root / "async_basic_binary"
-    built = invoke("build", basic_script, "--ext", async_zig, "-o", binary)
-    assert built.returncode == 0, built.stderr
-    result = subprocess.run([binary, "-I"], text=True, capture_output=True, timeout=240)
-    check(result, basic_expected)
+    static_args = ("-I", basic_script, "--ext", async_zig)
 
     diagnostics = (
         ("callable", "async(1)\n", "async expects a callable"),
@@ -2226,13 +2492,23 @@ await(a, b, c)
         ("cancel", "cancel(1)\n", "cancel expects a task"),
         ("pause", 'pause("x")\n', "pause expects a number of milliseconds"),
     )
+
+    def refuses(name, message, result):
+        assert result.returncode != 0, (name, result.stdout, result.stderr)
+        assert message in result.stderr, (name, result.stderr)
+
+    failing = []
     for name, body, message in diagnostics:
         script = root / f"async_diag_{name}.pn"
         script.write_text('load "async"\n' + body)
-        for args in (("-I", script), ("run-native", "-I", script)):
-            result = invoke(*args)
-            assert result.returncode != 0, (name, result.stdout, result.stderr)
-            assert message in result.stderr, (name, result.stderr)
+        verify = functools.partial(refuses, name, message)
+        verify(invoke("-I", script))
+        failing.append((("-I", script), verify))
+    # The alias program, the first diagnostic (an exit status) and the static
+    # program go through `run-native`; none of them times anything.
+    direct = [built.pop(1), failing.pop(0), (static_args, basic_expected)]
+    assert direct[0][1] == "true"
+    check_native(direct, built + [(static_args, basic_expected)] + failing)
 
 
 def test_async_faults(root):
@@ -2382,11 +2658,14 @@ while (i < 50):
         ("cancel_load", cancel_load, "begin\nbegin\n(task cancelled, 7)"),
         ("batches", batches, "(5000, (v4999, (4999, 4999)))"),
     )
+    built = []
     for name, source, expected in programs:
         script = root / f"faults_{name}.pn"
         script.write_text(source)
         check(invoke("-I", script), expected)
-        check(invoke("run-native", "-I", script), expected)
+        built.append((("-I", script), expected))
+    # `tamper`, which times nothing, goes through `run-native`.
+    check_native(built[:1], built[1:])
 
     # Files that load each other: the compiler refuses a cycle of literal
     # loads, so only the interpreter can get this far.
@@ -2546,33 +2825,46 @@ def test_shell_objects(root):
 
     path_script = root / "shell-path.pn"
     path_script.write_text(SHELL_OBJECTS_PATH)
-    path_expected = "(draft.txt, notes, notes/draft.txt, draft.txt, /tmp/draft.txt, true, true, true)"
-    check(invoke("-I", path_script), path_expected)
-    check(invoke("run-native", "-I", path_script), path_expected)
-
     invalid_script = root / "shell-path-invalid.pn"
     invalid_script.write_text(SHELL_OBJECTS_PATH_INVALID)
-    check(invoke("-I", invalid_script), "invalid path")
-    check(invoke("run-native", "-I", invalid_script), "invalid path")
-    uncaught = invoke("-e", 'Path("")')
-    assert uncaught.returncode != 0 and "invalid path" in uncaught.stderr, uncaught.stderr
-
+    directory_script = root / "shell-directory.pn"
+    directory_script.write_text(SHELL_OBJECTS_DIRECTORY)
+    process_script = root / "shell-process.pn"
+    process_script.write_text(SHELL_OBJECTS_PROCESS)
+    vanish_script = root / "shell-process-vanish.pn"
+    vanish_script.write_text(SHELL_OBJECTS_PROCESS_VANISH)
+    lines_script = root / "shell-lines.pn"
+    lines_script.write_text(SHELL_OBJECTS_LINES)
+    streaming_script = root / "shell-streaming.pn"
+    streaming_script.write_text(SHELL_OBJECTS_STREAMING)
     directory = root / "shell-objects"
     directory.mkdir()
     (directory / "f.txt").write_bytes(b"hello")
     (directory / "subdir").mkdir()
     (directory / "linked.txt").symlink_to("f.txt")
     missing = root / "shell-objects-missing"
-    directory_script = root / "shell-directory.pn"
-    directory_script.write_text(SHELL_OBJECTS_DIRECTORY)
     directory_expected = (
         f"(5, file, {directory}/f.txt, symlink, hello, nil, file is closed, "
         "could not open directory, could not stat directory entry, could not open file, "
         "could not open directory, 1, hello)"
     )
     directory_args = ("-I", directory_script, "--", directory, missing)
+    # The directory script, which takes arguments, goes through `run-native`.
+    directory_native, = prebuild(*(("-I", script) for script in (
+        path_script, invalid_script, process_script, vanish_script, lines_script, streaming_script)),
+        direct=[(directory_args,)])
+
+    path_expected = "(draft.txt, notes, notes/draft.txt, draft.txt, /tmp/draft.txt, true, true, true)"
+    check(invoke("-I", path_script), path_expected)
+    check(native("-I", path_script), path_expected)
+
+    check(invoke("-I", invalid_script), "invalid path")
+    check(native("-I", invalid_script), "invalid path")
+    uncaught = invoke("-e", 'Path("")')
+    assert uncaught.returncode != 0 and "invalid path" in uncaught.stderr, uncaught.stderr
+
     check(invoke(*directory_args), directory_expected)
-    check(invoke("run-native", *directory_args), directory_expected)
+    check(directory_native, directory_expected)
 
     stat_probe = root / "shell-stat-probe.pn"
     stat_probe.write_text(SHELL_OBJECTS_STAT_PROBE)
@@ -2586,23 +2878,19 @@ def test_shell_objects(root):
         output, _ = proc.communicate(b"\n", timeout=8)
         assert proc.returncode == 0 and b"5" in output, output
 
-    process_script = root / "shell-process.pn"
-    process_script.write_text(SHELL_OBJECTS_PROCESS)
     process_expected = ("(true, true, true, true, true, true, "
                         "process pid must be a nonnegative integer, true, nil, 0, true, true, true)")
     with subprocess.Popen([sleep, "30"]) as child:
         live_args = ("-I", process_script, "--", str(child.pid))
         check(invoke(*live_args), process_expected)
-        check(invoke("run-native", *live_args), process_expected)
+        check(native(*live_args), process_expected)
         child.kill()
         child.wait()
     assert not Path(f"/proc/{child.pid}").exists(), "sleep child was not reaped"
 
-    vanish_script = root / "shell-process-vanish.pn"
-    vanish_script.write_text(SHELL_OBJECTS_PROCESS_VANISH)
     vanish_args = ("-I", vanish_script, "--", str(child.pid))
     check(invoke(*vanish_args), "no such process")
-    check(invoke("run-native", *vanish_args), "no such process")
+    check(native(*vanish_args), "no such process")
 
     # --- D. Byte-stream adapters (plans/shell-objects.md §9, §12 step 4) ---
     stream = root / "shell-streams"
@@ -2612,20 +2900,16 @@ def test_shell_objects(root):
     (stream / "bytes.txt").write_bytes(b"caf\xe9X\n")
     (stream / "rows.jsonl").write_bytes(b'{"a": 1}\n[1, 2]\n3\n')
     (stream / "broken.jsonl").write_bytes(b'{"a": 1}\nnope\n')
-    lines_script = root / "shell-lines.pn"
-    lines_script.write_text(SHELL_OBJECTS_LINES)
     lines_expected = (
         "((one, two, three, last), (one, two), (one, two), nil, 1, 5, "
         "1, 1, 3, 3, invalid JSON in jsonLines at line 2)"
     )
     lines_args = ("-I", lines_script, "--", stream)
     check(invoke(*lines_args), lines_expected)
-    check(invoke("run-native", *lines_args), lines_expected)
+    check(native(*lines_args), lines_expected)
 
-    streaming_script = root / "shell-streaming.pn"
-    streaming_script.write_text(SHELL_OBJECTS_STREAMING)
     check(invoke("-I", streaming_script), "(one, two, command stdin is write-only, 0)")
-    check(invoke("run-native", "-I", streaming_script), "(one, two, command stdin is write-only, 0)")
+    check(native("-I", streaming_script), "(one, two, command stdin is write-only, 0)")
 
     # Uncaught failures: a malformed line past the pulled prefix, and a line
     # over the shared 8 MiB bound. Interpreted-only error probes, as elsewhere.
@@ -2658,11 +2942,13 @@ def test_bash_exit_read(root):
         if env is native_env:
             argv.append("run-native")
         argv.extend(("-I", "-e", source))
-        return subprocess.run(argv, env=env, text=True, capture_output=True, timeout=240)
+        return execute(argv, env=env, text=True, capture_output=True)
+
+    built = []
 
     def both(source, expected):
-        for _, env in modes:
-            check(run(source, env), expected)
+        check(run(source, interpreted_env), expected)
+        built.append((("-I", "-e", source), expected, {"env": native_env}))
 
     setup = 'cli = CLI(options=(stdout="capture", stderr="capture")), cli extend systemCLI\n'
     here = os.getcwd()
@@ -2685,17 +2971,17 @@ seen = cli bash("-c", "printf %s \\"${{X-unset}}\\"")
     # an empty file) exports nothing. Reading the read result's `/stdout`
     # directly returns a collectable result here, so the read is observed
     # through a probe that consumes the exported context.
-    for _, env in modes:
-        check(run(f'''cli = CLI(options=(stdin=File("{line}", "r"), stdout="capture")), cli extend systemCLI
+    both(f'''cli = CLI(options=(stdin=File("{line}", "r"), stdout="capture")), cli extend systemCLI
 cli read greeting
 seen = cli bash("-c", "printf %s \\"$greeting\\"")
 (1, 1)
-''', env), "(1, 1)")
-        check(run(f'''cli = CLI(options=(stdin=File("{empty}", "r"), stdout="capture")), cli extend systemCLI
+''', "(1, 1)")
+    both(f'''cli = CLI(options=(stdin=File("{empty}", "r"), stdout="capture")), cli extend systemCLI
 cli read greeting
 seen = cli bash("-c", "printf %s \\"${{greeting-unset}}\\"")
 (1, 1)
-''', env), "(1, 1)")
+''', "(1, 1)")
+    check_native(built[:1], built[1:])
 
 
 def test_process_sweep(root):
@@ -2746,17 +3032,25 @@ pid
         ("held", held, "(7, nil)"),
         ("at_exit", at_exit, None),
     )
+
+    def swept(expected, result):
+        if expected is not None:
+            check(result, expected)
+            return
+        assert result.returncode == 0, result.stderr
+        pid = int(result.stdout.strip())
+        assert not Path(f"/proc/{pid}").exists(), "a child still running at script end survived it"
+
+    built = []
     for name, source, expected in programs:
         script = root / f"sweep_{name}.pn"
         script.write_text(source)
-        for mode in ((), ("run-native",)):
-            result = invoke(*mode, "-I", script)
-            if expected is not None:
-                check(result, expected)
-                continue
-            assert result.returncode == 0, result.stderr
-            pid = int(result.stdout.strip())
-            assert not Path(f"/proc/{pid}").exists(), "a child still running at script end survived it"
+        verify = functools.partial(swept, expected)
+        verify(invoke("-I", script))
+        built.append((("-I", script), verify))
+    # The script that ends with its child running goes through `run-native`.
+    direct = [built.pop()]
+    check_native(direct, built)
 
 
 def test_grandchild_reaping(root):
@@ -2870,39 +3164,39 @@ def test_compat_delete_at(root):
         answering `nil` for every index while call syntax keeps indexing
         characters and `slice` stays end-exclusive.
     """
+    built = []
     table_delete = """x = (a=1, b=2)
 (x delete("a"), x keys, x delete("z"), x keys)"""
     check(invoke("-I", "-e", table_delete), "(nil, (b), nil, (b))")
-    check(invoke("run-native", "-I", "-e", table_delete), "(nil, (b), nil, (b))")
+    built.append((("-I", "-e", table_delete), "(nil, (b), nil, (b))"))
 
     unchanged = """r = (a=1, b=2)
 y = (1, 2, 3)
 (r remove("a"), r keys, y delete(1), y, y at 1, y at 5, y at (-1))"""
     check(invoke("-I", "-e", unchanged), "((b=2), (b), (1, 3), (1, 3), 3, nil, 3)")
-    check(invoke("run-native", "-I", "-e", unchanged), "((b=2), (b), (1, 3), (1, 3), 3, nil, 3)")
+    built.append((("-I", "-e", unchanged), "((b=2), (b), (1, 3), (1, 3), 3, nil, 3)"))
 
     table_at = """t = (a=1)
 (t at "a", t at "z")"""
     check(invoke("-I", "-e", table_at), "(1, nil)")
-    check(invoke("run-native", "-I", "-e", table_at), "(1, nil)")
+    built.append((("-I", "-e", table_at), "(1, nil)"))
 
     # A `#` inside a shell string is an argument, not a comment.
     check(invoke("-I", "-e", 'shell echo "# not a comment" | collect'),
           "# not a comment\n(<CommandResult>)")
-    check(invoke("run-native", "-I", "-e", 'shell echo "# not a comment" | collect'),
-          "# not a comment\n(<CommandResult>)")
+    built.append((("-I", "-e", 'shell echo "# not a comment" | collect'), "# not a comment\n(<CommandResult>)"))
 
     string_at = """x = "abcd"
 neg = -1
 neg5 = -5
 (x at 0, x at 1, x at 4, x at 5, x at neg, x at neg5, x at 1.0, x at "1", x(1), x(-1), x(4), "abcd" slice(1))"""
     check(invoke("-I", "-e", string_at), "(nil, nil, nil, nil, nil, nil, nil, nil, b, d, nil, bcd)")
-    check(invoke("run-native", "-I", "-e", string_at), "(nil, nil, nil, nil, nil, nil, nil, nil, b, d, nil, bcd)")
+    built.append((("-I", "-e", string_at), "(nil, nil, nil, nil, nil, nil, nil, nil, b, d, nil, bcd)"))
 
     book_example = '''("abc" length, "abc" at 1, "abc" slice(1), "abc" reverse, "ab" + "cd", "abc" ord, 97 chr, "a\\uABCD" ord(1))'''
     check(invoke("-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)")
-    check(invoke("run-native", "-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)")
-
+    built.append((("-I", "-e", book_example), "(3, nil, bc, cba, abcd, 97, a, 43981)"))
+    check_native(built[:1], built[1:])
 
 CMP_SORT = """numbers = (1 cmp 2, 2 cmp 1, 2 cmp 2)
 strings = ("a" cmp "b", "b" cmp "a", "ab" cmp "ab")
@@ -3040,6 +3334,7 @@ def test_process_pool(root):
     (plans/concurrency.md P3): a bounded spawn, completion-order `next`,
     `drain`, and a bounded wait that answers nil. The pool works the same
     on an explicit `CLI()` receiver, not only the built-in `shell`."""
+    built = []
     script = root / "pool.pn"
     script.write_text("""cli = CLI()
 cli extend systemCLI
@@ -3056,7 +3351,7 @@ first = pool next(5000)
 """)
     sh = "/bin/sh"
     check(invoke("-I", script, "--", sh), "(nil, true, true, false, (b), 1)")
-    check(invoke("run-native", "-I", script, "--", sh), "(nil, true, true, false, (b), 1)")
+    direct = [(("-I", script, "--", sh), "(nil, true, true, false, (b), 1)")]
 
     drained = """pool = ProcessPool(3)
 sh = "/bin/sh"
@@ -3068,7 +3363,7 @@ lines = (a /stdout lines | collect, b /stdout lines | collect, c /stdout lines |
 results = pool drain
 (results length, lines, pool running)"""
     check(invoke("-I", "-e", drained), "(3, ((a), (b), (c)), 0)")
-    check(invoke("run-native", "-I", "-e", drained), "(3, ((a), (b), (c)), 0)")
+    built.append((("-I", "-e", drained), "(3, ((a), (b), (c)), 0)"))
 
     # A collection due when `drain` starts must not free its result list.
     pairs = ", ".join(f"({i}, {i})" for i in range(1500))
@@ -3080,12 +3375,13 @@ all = ({pairs}, pool drain)
 results = all at 1500
 (results length, results at(0) /exitCode, results at(1) /exitCode)"""
     check(invoke("-I", "-e", collected), "(2, 3, 4)")
-    check(invoke("run-native", "-I", "-e", collected), "(2, 3, 4)")
+    # The 1500-pair literal alone can take the compiler over COMPILE_LIMIT.
+    built.append((("-I", "-e", collected), "(2, 3, 4)", {"compile_limit": 300}))
 
     empty = """pool = ProcessPool(1)
 (pool next(10), pool drain, pool running)"""
     check(invoke("-I", "-e", empty), "(nil, (), 0)")
-    check(invoke("run-native", "-I", "-e", empty), "(nil, (), 0)")
+    built.append((("-I", "-e", empty), "(nil, (), 0)"))
 
     misuse = invoke("-e", "pool = ProcessPool(1)\npool spawn(1)\n")
     assert misuse.returncode != 0 and "a pool holds processes" in misuse.stderr, misuse.stderr
@@ -3097,8 +3393,8 @@ spawned = pool spawn(a)
 a wait
 (both, spawned, a /stdout lines | collect, pool next(5000), pool running)"""
     check(invoke("-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)")
-    check(invoke("run-native", "-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)")
-
+    built.append((("-I", "-e", alias), "((true, true), true, (z), <CommandResult>, 0)"))
+    check_native(direct, built)
 
 def test_multi_poll(root):
     """Several children are serviced by one poll (plans/fibers-async.md
@@ -3125,19 +3421,20 @@ def check_core(root):
     """The shared-language checks every run starts with: core values,
     operators, pipelines, directory records, and the ARGV/emit/check/error
     surface. GRAPPA_TEST_FILTER skips these so a single fixture runs alone."""
+    built = []
     script = root / "core.pn"
     script.write_text(CORE)
     expected = "(4, 13, 16, 15, -77, 9, Potion, 3.25, -1025)"
     check(invoke("-I", script), expected)
-    check(invoke("run-native", "-I", script), expected)
+    built.append((("-I", script), expected))
 
     operators = 'optional = (x=N|y=N): x + y.\n(5 |> 2 & 3, optional(8), | 4 + 5 .)'
     check(invoke("-I", "-e", operators), "(7, 8, 9)")
-    check(invoke("run-native", "-I", "-e", operators), "(7, 8, 9)")
+    built.append((("-I", "-e", operators), "(7, 8, 9)"))
 
     pipeline_expected = "((2, 4), 2, 1, (5, 15, 6, 16), (nil), 0, ((1, 2)), true)"
     check(invoke("-I", "-e", PIPELINES), pipeline_expected)
-    check(invoke("run-native", "-I", "-e", PIPELINES), pipeline_expected)
+    built.append((("-I", "-e", PIPELINES), pipeline_expected))
 
     directory = root / "entries"
     directory.mkdir()
@@ -3147,7 +3444,7 @@ def check_core(root):
     directory_expected = "(true, ((name=report draft.txt, size=5)), 0, 1, 0)"
     directory_args = ("-I", "-e", DIRECTORY_PIPELINE, "--", directory, root / "missing")
     check(invoke(*directory_args), directory_expected)
-    check(invoke("run-native", *directory_args), directory_expected)
+    built.append((directory_args, directory_expected))
 
     for source, diagnostic in (
         ("1 | 2", "expected a pipeline stage; use |> for bitwise OR"),
@@ -3175,7 +3472,8 @@ def check_core(root):
     args_expected = "(true, true, (report draft.txt, --version, --tui, -I))"
     check(invoke("run", "-I", args_script, *script_options), args_expected)
     check(invoke("run", "-I", args_script, "--", *script_options), args_expected)
-    check(invoke("run-native", "-I", args_script, *script_options), args_expected)
+    # Script arguments go through `run-native` itself.
+    direct = [(("-I", args_script, *script_options), args_expected)]
     check(invoke("-I", "-e", "ARGV", "--", "--", "--check", "-e", ""), "(--, --check, -e, )")
 
     generated = invoke("emit", script)
@@ -3262,7 +3560,7 @@ r close
         "(((amount=1)), ((id=8)), false, true, false)",
     ))
     check(invoke("-I", rel_script), relational_expected)
-    check(invoke("run-native", "-I", rel_script), relational_expected)
+    built.append((("-I", rel_script), relational_expected))
 
     invalid_relations = (
         ('(1, 2) extend relalg', "relalg rows must be named tables"),
@@ -3286,11 +3584,13 @@ kept select("id")
 """)
     check(rooted, "((id=1), (id=2))")
 
+    check_native(direct, built)
+
     original = os.getenv("ORIGINAL_POTION")
     if original:
-        ref = subprocess.run([original, "-B", "-I", script], text=True, capture_output=True, timeout=15)
+        ref = execute([original, "-B", "-I", script], text=True, capture_output=True, timeout=15)
         check(ref, expected)
-        ref = subprocess.run([original, "-B", "-I", messages], text=True, capture_output=True, timeout=15)
+        ref = execute([original, "-B", "-I", messages], text=True, capture_output=True, timeout=15)
         check(ref, message_result)
 
 
@@ -3394,89 +3694,283 @@ FIXTURES = (
 
 
 _worker_root = None
-_worker_roots = []
+
+
+def _quit_worker(signum, frame):
+    kill_live()
+    os._exit(130)
 
 
 def _worker_init(counter):
-    """Pool initializer: one private temporary root and one private Zig
-    global cache directory per worker process (index from 0, one per
-    worker); concurrent workers never share a cache directory. The cache
-    directory lives under the binary's `zig-global`, and `invoke()` passes
-    it through for `run-native`, `build` and `build-cup` (env=None), as do
-    the direct `zig build-lib` calls."""
+    """Pool initializer: one private temporary root per worker process, inside
+    the run's, so that the parent removes it. Ctrl-C is the parent's to handle:
+    it terminates the workers, which first kill what they are running."""
     global _worker_root
+    signal.signal(signal.SIGINT, lambda signum, frame: None)
+    signal.signal(signal.SIGTERM, _quit_worker)
     with counter.get_lock():
         index = counter.value
         counter.value += 1
-    cache = GRAPPA.parent / "zig-global" / f"w{index}"
-    cache.mkdir(parents=True, exist_ok=True)
-    os.environ["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
-    holder = tempfile.TemporaryDirectory(prefix="grappa-tests.")
-    _worker_roots.append(holder)  # keep it alive for the worker's lifetime
-    _worker_root = Path(holder.name)
+    _worker_root = run_directory() / f"w{index}"
+    _worker_root.mkdir()
 
 
-def _run_fixture(fixture):
-    """Run one fixture in a worker: a raise must not kill the run, so the
-    traceback comes back with the fixture name for the parent to print."""
+def _run_fixture(fixture, root=None):
+    """Run one fixture: a raise must not end the run, so the traceback comes
+    back with the name, the wall time and the compile times."""
+    COMPILES.clear()
+    started = time.monotonic()
     try:
-        fixture(_worker_root)
-        return fixture.__name__, None
+        fixture(_worker_root if root is None else root)
+        error = None
     except Exception:
-        return fixture.__name__, traceback.format_exc()
+        error = traceback.format_exc()
+    return fixture.__name__, error, time.monotonic() - started, len(COMPILES), sum(COMPILES)
+
+
+def report(outcome):
+    name, error, wall, count, compiling = outcome
+    print(f"{'ok  ' if error is None else 'FAIL'} {name} {wall:.1f} s", flush=True)
+    if error is not None:
+        print(f"--- {name} ---\n{error}", file=sys.stderr, flush=True)
+
+
+def summarize(outcomes, phases):
+    """One line per fixture, slowest first, then the phases."""
+    print("    wall  compiles  compiling  fixture")
+    for name, error, wall, count, compiling in sorted(outcomes, key=lambda outcome: -outcome[2]):
+        print(f"{wall:7.1f}s  {count:8}  {compiling:8.1f}s  {name}{'' if error is None else '  FAILED'}")
+    for label, count, wall in phases:
+        print(f"{label}: {count} fixtures in {wall:.1f} s", flush=True)
+
+
+def run_fixtures(selected):
+    """Every selected fixture, whether or not an earlier one failed. Returns
+    the outcomes and (label, count, wall seconds) of each phase."""
+    root = run_directory() / "main"
+    outcomes = []
+
+    def record(outcome):
+        report(outcome)
+        outcomes.append(outcome)
+
+    if JOBS == 1:
+        started = time.monotonic()
+        for fixture in selected:
+            record(_run_fixture(fixture, root))
+        return outcomes, [("one at a time", len(selected), time.monotonic() - started)]
+    concurrent_ = [fixture for fixture in selected if fixture.__name__ not in SERIAL_FIXTURES]
+    serial = [fixture for fixture in selected if fixture.__name__ in SERIAL_FIXTURES]
+    phases = []
+    if concurrent_:
+        started = time.monotonic()
+        context = multiprocessing.get_context("spawn")
+        counter = context.Value("i", 0)
+        jobs = min(JOBS, len(concurrent_))
+        pool = context.Pool(processes=jobs, initializer=_worker_init, initargs=(counter,))
+        try:
+            for outcome in pool.imap_unordered(_run_fixture, concurrent_):
+                record(outcome)
+            pool.close()
+        except BaseException:
+            pool.terminate()
+            raise
+        finally:
+            pool.join()
+        phases.append((f"concurrent phase, {jobs} jobs", len(concurrent_), time.monotonic() - started))
+    # The timed, cancelling and terminal-driven fixtures run after everything
+    # else, one at a time, on an otherwise idle machine.
+    started = time.monotonic()
+    for fixture in serial:
+        record(_run_fixture(fixture, root))
+    phases.append(("serial phase", len(serial), time.monotonic() - started))
+    return outcomes, phases
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+# `--changed`: which fixtures a change to a file can affect. The first matching
+# pattern wins; a source file that none matches runs the core set. A `check_`
+# name is one of the shared checks, "book" and "tui" their scripts.
+CORE_SET = ("check_core", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process")
+PROCESSES = ("test_cli", "test_cli_streaming", "test_cli_pipelines", "test_command_dispatch",
+             "test_bash_context", "test_bash_exit_read", "test_process_pool", "test_multi_poll",
+             "test_process_sweep", "test_grandchild_reaping")
+AFFECTS = (
+    # Documents. BOOK.md is checked by running it.
+    ("BOOK.md", ("book",)),
+    ("*.md docs/* plans/* reports/* LICENSE* .gitignore", ()),
+    ("tests/book.py", ("book",)),
+    ("tests/tui_ncurses.py", ("tui",)),
+    ("src/runtime.zig src/interpreter.zig src/frontend.zig src/binder.zig src/main.zig", CORE_SET),
+    ("src/relalg.zig src/mixin.zig", ("check_core", "test_mixins")),
+    ("src/cli*.zig src/command_pool.zig src/command_pipeline.zig", PROCESSES),
+    ("src/process.zig src/path.zig src/directory.zig",
+     ("check_core", "test_shell_objects", "test_csv_and_process", "test_process_sweep")),
+    ("src/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
+    ("src/git_status.zig", ("test_git_status", "test_cli_pipelines")),
+    ("src/terminal*.zig src/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
+    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults")),
+    ("examples/extensions/*", ("test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
+    ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
+    ("examples/*", ("test_examples",)),
+    ("site/*", ("test_site", "test_site_generator")),
+)
+# Which of the two Zig test roots a source file belongs to; any other source
+# is part of the runtime.
+BINDER_SOURCES = ("src/binder.zig", "src/frontend.zig", "src/syntax.zig")
+NOT_UNIT_TESTED = ("src/main.zig", "src/emitter.zig", "src/interpreter.zig")
+
+
+def git(*args):
+    return subprocess.run(["git", *args], text=True, capture_output=True, check=True, timeout=30).stdout
+
+
+def changed_tests(base):
+    """The fixtures and shared checks whose own source, or a constant or helper
+    they name, differs from `base`; and the changed names that reach none."""
+    def definitions(source):
+        found = {}
+        for node in ast.parse(source).body:
+            name = getattr(node, "name", None)
+            if isinstance(node, ast.Assign):
+                name = getattr(node.targets[0], "id", None)
+            if name:
+                found[name] = node
+        return found
+
+    old = definitions(git("show", f"{base}:tests/compatibility.py"))
+    new = definitions(Path("tests/compatibility.py").read_text())
+    changed = {name for name, node in new.items()
+               if name not in old or ast.dump(node) != ast.dump(old[name])}
+    chosen, reached = [], set()
+    for name, node in new.items():
+        if name.startswith(("test_", "check_")) and name in {f.__name__ for f in (*FIXTURES, check_core, check_tui_build)}:
+            used = ({name} | {x.id for x in ast.walk(node) if isinstance(x, ast.Name)}) & changed
+            # A helper named by nearly every fixture says nothing about one.
+            used -= {"check", "invoke", "native", "check_native", "execute"} - {name}
+            if used:
+                chosen.append(name)
+                reached |= used
+    return chosen, sorted(changed - reached)
+
+
+def plan(files, base):
+    """What the changed `files` affect: {name: [files that chose it]}, and the
+    unit test roots to run."""
+    chosen, units = {}, set()
+
+    def choose(names, why):
+        for name in names:
+            chosen.setdefault(name, []).append(why)
+
+    for path in files:
+        if path.startswith("src/") and path.endswith(".zig") and path not in NOT_UNIT_TESTED:
+            units.add("src/binder.zig" if path in BINDER_SOURCES else "src/runtime.zig")
+        if path == "src/interpreter.zig":
+            choose(("book-interpreted",), path)
+        if path == "tests/compatibility.py":
+            names, left = changed_tests(base)
+            choose(names or CORE_SET, path)
+            if left:
+                print(f"left out: no fixture is chosen for the changes to {', '.join(left)} in {path}")
+            continue
+        for patterns, names in AFFECTS:
+            if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns.split()):
+                choose(names, path)
+                break
+        else:
+            choose(CORE_SET, f"{path} (not in the table: core set)")
+    if files and not chosen:
+        choose(("book",), "documents only")
+    if "book" in chosen:
+        chosen.pop("book-interpreted", None)
+    return chosen, sorted(units)
+
+
+def changed_plan(base):
+    files = sorted(set(git("diff", "--name-only", "--no-renames", base).split("\n")
+                       + git("ls-files", "--others", "--exclude-standard").split("\n")) - {""})
+    chosen, units = plan(files, base)
+    print(f"Changed since {base}: {', '.join(files) or 'nothing'}")
+    for unit in units:
+        print(f"  unit tests of {unit}")
+    for name, why in chosen.items():
+        print(f"  {name}: {', '.join(why)}")
+    print("This is NOT the full suite; run `make test` before a push.", flush=True)
+    return chosen, units
+
+
+def run_step(command):
+    """A test program of its own, its output passed through."""
+    print(f"+ {shlex.join(command)}", flush=True)
+    return subprocess.run(command, timeout=600).returncode == 0
 
 
 def main():
+    signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="grappa-tests.") as directory:
-        root = Path(directory)
-        if not FILTER:
-            check_core(root)
-            check_tui_build(root)
+        os.environ["GRAPPA_TEST_RUN"] = directory
+        for name in ("core", "main", "cache", "tmp"):
+            (Path(directory) / name).mkdir()
         parts = [part for part in FILTER.split(",") if part]
         selected = [fixture for fixture in FIXTURES
                     if (not parts or any(part in fixture.__name__ for part in parts))
                     and fixture.__name__ not in excluded]
-        assert selected, f"GRAPPA_TEST_FILTER={FILTER!r} matches no fixture"
-        failures = []
-        concurrent = [fixture for fixture in selected if fixture.__name__ not in SERIAL_FIXTURES]
-        serial = [fixture for fixture in selected if fixture.__name__ in SERIAL_FIXTURES]
-        if JOBS == 1:
-            for fixture in selected:
-                fixture(root)
+        shared_checks = () if FILTER else (check_core, check_tui_build)
+        failed_steps = []
+        if CHANGED is not None:
+            chosen, units = changed_plan(CHANGED)
+            selected = [fixture for fixture in FIXTURES if fixture.__name__ in chosen]
+            shared_checks = tuple(shared for shared in (check_core, check_tui_build) if shared.__name__ in chosen)
+            for unit in units:
+                command = ["zig", "test", unit, *(["-lc"] if unit == "src/runtime.zig" else [])]
+                if not run_step(command):
+                    failed_steps.append(unit)
+        try:
+            if shared_checks:
+                for shared in shared_checks:
+                    started = time.monotonic()
+                    shared(Path(directory) / "core")
+                    print(f"ok   {shared.__name__} {time.monotonic() - started:.1f} s", flush=True)
+            assert selected or CHANGED is not None, f"GRAPPA_TEST_FILTER={FILTER!r} matches no fixture"
+            outcomes, phases = run_fixtures(selected)
+        except KeyboardInterrupt:
+            kill_live()
+            sys.exit(130)
+        summarize(outcomes, phases)
+        # A fixture lost on the way must not pass unnoticed.
+        ran = sorted(outcome[0] for outcome in outcomes)
+        if FILTER or CHANGED is not None:
+            expected = len(selected)
         else:
-            if concurrent:
-                context = multiprocessing.get_context("spawn")
-                counter = context.Value("i", 0)
-                pool = context.Pool(processes=min(JOBS, len(concurrent)),
-                                    initializer=_worker_init, initargs=(counter,))
-                try:
-                    results = pool.map(_run_fixture, concurrent)
-                finally:
-                    pool.close()
-                    pool.join()
-                failures.extend((name, error) for name, error in results if error is not None)
-            # The timed, cancelling and terminal-driven fixtures run after
-            # everything else, one at a time, on an otherwise idle machine.
-            for fixture in serial:
-                try:
-                    fixture(root)
-                except Exception:
-                    failures.append((fixture.__name__, traceback.format_exc()))
-            if failures:
-                for name, error in failures:
-                    print(f"--- {name} ---\n{error}", file=sys.stderr)
-                sys.exit(1)
-        if FILTER:
-            print(f"Grappa fixtures matching {FILTER!r} passed ({len(selected)})")
-            if JOBS > 1:
-                print(f"fixtures: {len(concurrent)} in {min(JOBS, len(concurrent))} jobs, "
-                      f"{len(serial)} one at a time")
-            return
-
-    print("Grappa interpreter, native compiler, runtime, CLI, and terminal tests passed")
-    if JOBS > 1:
-        print(f"fixtures: {len(concurrent)} in {min(JOBS, len(concurrent))} jobs, "
-              f"{len(serial)} one at a time")
+            expected = len(FIXTURES) - sum(fixture.__name__ in excluded for fixture in FIXTURES)
+        print(f"fixtures run: {len(set(ran))} of {expected} expected ({len(FIXTURES)} defined)", flush=True)
+        failed = [outcome[0] for outcome in outcomes if outcome[1] is not None]
+        if failed:
+            print(f"FAILED: {', '.join(failed)}", file=sys.stderr)
+        if ran != sorted(fixture.__name__ for fixture in selected) or len(set(ran)) != expected:
+            print(f"FAILED: the fixtures run are not the fixtures selected: {ran}", file=sys.stderr)
+            sys.exit(1)
+        if CHANGED is not None:
+            here = Path(__file__).resolve().parent
+            for name, command in (("tui", [str(here / "tui_ncurses.py"), str(GRAPPA)]),
+                                  ("book", [str(here / "book.py"), str(GRAPPA)]),
+                                  ("book-interpreted", [str(here / "book.py"), str(GRAPPA), "--interpreted"])):
+                if name in chosen and not run_step([sys.executable, *command]):
+                    failed_steps.append(name)
+        if failed_steps:
+            print(f"FAILED: {', '.join(failed_steps)}", file=sys.stderr)
+        if failed or failed_steps:
+            sys.exit(1)
+    if CHANGED is not None:
+        print("The affected tests passed. This was not the full suite.")
+    elif FILTER:
+        print(f"Grappa fixtures matching {FILTER!r} passed ({len(selected)})")
+    else:
+        print("Grappa interpreter, native compiler, runtime, CLI, and terminal tests passed")
 
 
 if __name__ == "__main__":

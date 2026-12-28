@@ -8,7 +8,7 @@ SOURCES := $(wildcard src/*.zig)
 COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups
 QUICK := $(foreach fixture,$(COMPILED_FIXTURES),-k not $(fixture)) -k not run-native
 
-.PHONY: all test test-quick site site-preview
+.PHONY: all test test-quick test-changed site site-preview
 all: $(BUILD_DIR)/grappa
 
 $(BUILD_DIR)/grappa: $(SOURCES) Makefile
@@ -21,6 +21,11 @@ test: $(BUILD_DIR)/grappa
 	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa"
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BUILD_DIR)/grappa"
 	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BUILD_DIR)/grappa"
+
+# Only what the files changed since BASE (default HEAD) affect. Not the suite.
+BASE ?= HEAD
+test-changed: $(BUILD_DIR)/grappa
+	GRAPPA_TEST_JOBS=$(JOBS) ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/compatibility.py "$(BUILD_DIR)/grappa" --changed "$(BASE)"
 
 # The static site (plans/site.md): docs/ and _site/ are build output.
 # The generator is a program of its own: `make site` compiles it once and

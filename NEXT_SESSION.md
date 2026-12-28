@@ -34,6 +34,33 @@ Landed on top of it:
 - `plans/`, `probes/`, `research/` and `reports/` are local notes now:
   ignored and untracked, so public documents must not link to them.
 
+- **Async cup, seven faults repaired.** The handle owns its task through
+  an instance's native part (`rt.setNative`), so handles cannot be forged
+  and finished tasks are freed; `rt.Evaluation` holds what belongs to one
+  task; a process error reaches only who awaits that process; two tasks
+  loading one file share the load; a wait that cannot end fails with
+  `await would never finish`. `async`/`await` stay ordinary names with
+  parser sugar. Fixture `test_async_faults`; `plans/fibers-async.md` R.7.
+
+- **A script finishes its tasks.** Unfinished tasks run to completion
+  when the script ends; a failure nobody awaited is reported on stderr
+  with exit status 1. A `pause` nobody awaits, a script that failed and a
+  TUI session do not run them. Fixture `test_async_end`; R.8.
+- **Test runner.** Native programs compile together, then run one at a
+  time; each program compiles once a run; hard limits; a table of times;
+  `make test-changed`. The interpreted half of every fixture collects at
+  every checkpoint (`GRAPPA_GC_STRESS=1`). Full suite with 12 jobs: 14
+  minutes, from 29. Of those the 15 serial fixtures take 8: next would be
+  to compile their programs during the concurrent phase.
+
+Open for the cup: `cancel` leaving a process the task started, `first(...)` and
+`timeout(ms, job)`, a `pause` without its own stack. A failed direct
+`p wait` is not recorded on the process, as an awaited one is.
+
+Testing: a native compile costs about 15 s against 2 ms interpreted, and
+nothing reuses it. Give every probe a hard limit, count compiles, and run
+the full suite once per push (see the testing protocol below).
+
 Open: user mixins on built-in kinds or single instances, an `each`
 pipeline sink, a byte-aware GC threshold and a bound on the `eval` cache.
 U3 (the async docs), the `gh-pages` regeneration and the static site are
@@ -382,9 +409,16 @@ maintainer stopped it). Three layers become one:
    patch is a single suite run, plus `tests/book.py` when the book
    changed. Never re-run the worker's verified set wholesale on the real
    tree.
-3. **The full `make test` runs ONCE per landed unit of work** — it is
-   the acceptance, not a per-commit formality within a batch. Filtered
-   runs are for iteration; the gate is for landing.
+3. **The full `make test` runs ONCE before a push** (maintainer, 28 Dec
+   2026; until then it ran once per landed unit). It covers every commit
+   since the last push. A commit needs only the checks its change
+   affects: `make test-changed`, or a `GRAPPA_TEST_FILTER` list.
+4. **A failure does not restart the suite.** Fix it, rerun the failing
+   fixture and what the fix affects, and push. Only a fix in the shared
+   core (`runtime`, `interpreter`, `frontend`, `binder`, `main`) that
+   changes behavior beyond the failing case earns a second full run.
+5. **Refactoring, documents and tests never trigger a full run** by
+   themselves; the affected checks do.
 
 Two mechanics that cost us output twice:
 
