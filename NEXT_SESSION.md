@@ -13,7 +13,8 @@ idioms.
 
 Everything below under "Done: 28 Dec 2026" is committed; no work is in
 flight and no worker is running. The full suite passed on
-`28cc599`: 44 of 44 fixtures, unit tests, editors, book and terminal. The sections "In flight" further down are
+the commit "A named argument always counts": 47 of 47 fixtures, unit tests,
+editors, book and terminal. The sections "In flight" further down are
 older records, already settled.
 
 **Done: the source layout** (`plans/layout.md`). `core/` was `src/`;
@@ -25,9 +26,23 @@ unchanged. `make` compiles every cup of `cups/`, `ext/` and `core/cups/` into
 `lib/` (`core/cups_build.zig`); `make bin/grappa` is the quick build.
 `grappa NAME` runs `bin/grappa-NAME`; `grappa site` is the first.
 
-**Next, once the maintainer says to start: `grappa install`** (`plans/install.md`). Its step 1 is covered by
-the layout's step 2, except for the project's `cups/` and the user folder.
-The cup collection has no default address yet: the user sets one.
+**Done: `grappa install`, `list`, `remove`, `update`** (`plans/install.md`,
+README "Installing cups"): `core/install.zig` and `core/install_git.zig`, with
+`cups.lock`. `load` also looks in `cups/` of the project and in the user's data
+folder. There is no default collection address: `default_address` in
+`core/install.zig` is null (TODO); `--address` or `GRAPPA_CUPS` gives one.
+
+**Done: the `regex` cup**, the first of the collection, in
+`~/sources/grappa-cups`: a plain folder, not a Git repository yet. The
+collection must not live under Edior-DB.
+
+**Decided: a named argument always counts**, also past the number of arguments
+given, where classic Potion drops it.
+
+**Next, not started: Grappa beside Python for our own scripts.** The Python
+suite stays as the independent check; Grappa equivalents grow beside it and
+become tutorial material. Proposed: the cups `text` and `fs`, then a port of
+`tests/book.py`, then `json`, `test` and `pty`.
 
 **Small things left open**
 
@@ -42,8 +57,8 @@ The cup collection has no default address yet: the user sets one.
 - `build --shared` is Linux only. A `,` or `:` in the path of the folder
   holding `libgrappa.so` is untested and probably breaks the run path.
 - `.cup` files made before 28 Dec must be rebuilt (the ABI token changed).
-- `load "x" as y` and then a bare `load "x"` in one file: native code merges
-  the names, the interpreter does not (compiled cups and home cups).
+- `grappa install` was not tested over ssh or https, only with `file://` and
+  local folders; nor were Git's credential questions.
 - A command run as `grappa NAME` inherits the 16 MB stack limit that Zig's
   start-up sets for grappa.
 - Ideas offered, not requested: an async chapter in the book, `pause`
