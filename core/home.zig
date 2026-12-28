@@ -33,9 +33,12 @@ pub fn require(a: Allocator, io: std.Io, environment: *const std.process.Environ
     };
 }
 
+/// The folders of the home's cups, and the sources each holds.
+pub const places = .{ .{ "cups", ".pn" }, .{ "ext", ".zig" }, .{ "core/cups", ".zig" } };
+
 /// The source of the cup `name` in the home folder `root`.
 pub fn source(a: Allocator, io: std.Io, root: []const u8, name: []const u8) !?[]const u8 {
-    inline for (.{ .{ "cups", ".pn" }, .{ "ext", ".zig" }, .{ "core/cups", ".zig" } }) |place| {
+    inline for (places) |place| {
         const path = try std.fs.path.join(a, &.{ root, place[0], try std.mem.concat(a, u8, &.{ name, place[1] }) });
         if (std.Io.Dir.cwd().access(io, path, .{})) |_| return path else |_| {}
     }

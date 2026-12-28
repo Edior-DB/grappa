@@ -21,9 +21,10 @@ each). Step 1 is in: `core/` was `src/`, executables go to `bin/`,
 `libgrappa.so` to `lib/`, `build/` holds only caches, and `GRAPPA_HOME`, or
 grappa's own location, says where `lib/` is (`core/home.zig`). Step 2 is in:
 `load` looks in the home after the program's own folders (`SourceLoader`), and
-a compiled cup counts only while its sources are unchanged. Next: the cups
-move to `cups/`, `ext/` and `core/cups/`; `make`
-compiles every cup into `lib/`; `grappa NAME` runs `bin/grappa-NAME`. The
+a compiled cup counts only while its sources are unchanged. Steps 3 and 4 are
+in: `cups/stats.pn`, `ext/counter.zig`, `core/cups/async.zig`; `make` compiles
+every cup into `lib/` (`core/cups_build.zig`; `make bin/grappa` is the quick
+build). Next: `grappa NAME` runs `bin/grappa-NAME`, first `grappa site`. The
 full suite is owed before the next push.
 
 **After it: `grappa install`** (`plans/install.md`). Its step 1 is covered by
@@ -170,7 +171,7 @@ re-running its named checks in the worker's clone):
   loaders only; fixture `test_bare_cup_load` covers the dynamic bare,
   dynamic aliased (nothing merged) and static routes. Worker
   `opencode-go/qwen3.8-flash` under `opencode-go/minimax-m3.1-flash`.
-- `f11f7c1` — **U2, the async cup**: `examples/extensions/async.zig`
+- `f11f7c1` — **U2, the async cup**: `core/cups/async.zig`
   (a scheduler over `Io.fiber.contextSwitch`, one thread, 16 MiB guarded
   stacks), `examples/extensions/jobs.pn`, and `test_async_cup` with eight
   programs. Two independent reviews (`opencode-go/minimax-m3.1-flash` and

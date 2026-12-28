@@ -5232,6 +5232,8 @@ def test_home_cups(root):
         zig.write_text(made_from + "// newer\n")
         warning = f"grappa: warning: {home / 'lib' / (name + '.cup')} is older than {zig}; run make in {home}\n"
         says((app / program,), out, [name], warned=warning)
+        # `check` reads sources, not lib/.
+        says(("check", app / program), "")
         zig.write_text(made_from)
     (home / "lib/counter.cup").rename(home / "lib/away")
     missing = f"cup 'counter' is not compiled: {home / 'ext/counter.zig'}; run make in {home}"
@@ -5298,6 +5300,97 @@ def test_home_cups(root):
         assert invoke(flag, env=environment()).returncode == 0
 
 
+def test_build_cups(root):
+    """`build-cup --shared` with no source: every cup of the home into its
+    `lib/`, each after the cups it loads, and only what changed."""
+    home, lib = root / "home", root / "home/lib"
+    for folder in ("cups", "ext", "lib"):
+        (home / folder).mkdir(parents=True)
+    # `alpha` loads the two others: the order of the names is the wrong one.
+    (home / "cups/alpha.pn").write_text(
+        'load "omega" as o\nload "zeta" as z\nexport Sum\nSum = (): x = z Counter(1)\n  o Two + x inc\n.\n')
+    (home / "cups/omega.pn").write_text('export Two\nTwo = 2\n')
+    shutil.copy("ext/counter.zig", home / "ext/zeta.zig")
+    program = root / "main.pn"
+    program.write_text('load "alpha" as a\na Sum() say\n')
+    env = {**os.environ, "GRAPPA_HOME": str(home)}
+
+    def build(status=0):
+        result = invoke("build-cup", "--shared", env=env)
+        assert (result.returncode, result.stdout) == (status, ""), result
+        return result.stderr.splitlines()
+
+    def compiled(*sources):
+        return sorted(f"grappa: compiled {source} -> lib/{Path(source).stem}.cup" for source in sources)
+
+    def stamps():
+        return {path.name: (path.stat().st_ino, path.stat().st_mtime_ns) for path in lib.glob("*.cup")}
+
+    def says(expected):
+        result = invoke(program, env={**env, "LD_DEBUG": "files"})
+        opened = set(re.findall(r"file=(\S+\.cup) ", result.stderr))
+        assert (result.returncode, result.stdout) == (0, expected), result
+        assert opened == {str(lib / f"{name}.cup") for name in ("alpha", "omega", "zeta")}, opened
+
+    said = build()
+    # `zeta` and `omega` are independent and may end in either order.
+    assert sorted(said) == compiled("cups/alpha.pn", "cups/omega.pn", "ext/zeta.zig"), said
+    assert said[-1] == compiled("cups/alpha.pn")[0], said
+    assert not (lib / "grappa-cups").exists()
+    says("4\n")
+    first = stamps()
+    assert build() == [] and stamps() == first
+
+    (home / "cups/omega.pn").write_text('export Two\nTwo = 5\n')
+    said = build()
+    assert sorted(said) == compiled("cups/alpha.pn", "cups/omega.pn"), said
+    assert stamps()["zeta.cup"] == first["zeta.cup"]
+    says("7\n")
+
+    # A failure: its cup stays, what loads it is skipped, the rest is built.
+    (home / "cups/omega.pn").write_text('export Two\nTwo = (\n')
+    with open(home / "ext/zeta.zig", "a") as source:
+        source.write("// edited\n")
+    before = stamps()
+    said = build(status=1)
+    assert compiled("ext/zeta.zig")[0] in said, said
+    assert "grappa: could not compile cups/omega.pn" in said, said
+    assert "grappa: skipped cups/alpha.pn: it loads omega, which failed" in said, said
+    assert any(str(home / "cups/omega.pn") + ":" in line for line in said), said
+    assert {name for name, stamp in stamps().items() if stamp != before[name]} == {"zeta.cup"}
+    (home / "cups/omega.pn").write_text('export Two\nTwo = 5\n')
+    assert build() == compiled("cups/alpha.pn")
+
+    # Cups that load each other.
+    (home / "cups/ping.pn").write_text('load "pong" as p\nexport A\nA = 1\n')
+    (home / "cups/pong.pn").write_text('load "ping" as p\nexport B\nB = 1\n')
+    said = build(status=1)
+    assert any("cyclic" in line for line in said) and not (lib / "ping.cup").exists(), said
+    (home / "cups/ping.pn").unlink()
+    (home / "cups/pong.pn").unlink()
+
+    # One name in two folders: nothing is compiled.
+    shutil.copy("ext/counter.zig", home / "ext/omega.zig")
+    (home / "cups/alpha.pn").write_text('export Sum\nSum = (): 0.\n')
+    before = stamps()
+    said = build(status=1)
+    assert len(said) == 1 and str(home / "cups/omega.pn") in said[0] and str(home / "ext/omega.zig") in said[0], said
+    assert stamps() == before
+    (home / "ext/omega.zig").unlink()
+
+    # A compiled cup whose source is gone is reported and left.
+    (home / "cups/alpha.pn").unlink()
+    assert build() == ["grappa: lib/alpha.cup has no source; left in place"]
+    assert (lib / "alpha.cup").exists()
+
+    for args in (("-o", root / "x.cup"), ("--ext", home / "ext/zeta.zig")):
+        result = invoke("build-cup", "--shared", *args, env=env)
+        assert result.returncode == 2 and "takes no -o or --ext" in result.stderr, result
+    lib.rename(home / "away")
+    assert build(status=1) == [f"grappa: {lib} is not a writable folder"]
+    assert not lib.exists()
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -5341,6 +5434,7 @@ FIXTURES = (
     test_repl,
     test_shared,
     test_home_cups,
+    test_build_cups,
 )
 
 
@@ -5457,9 +5551,10 @@ AFFECTS = (
     ("tests/book.py", ("book",)),
     ("tests/tui_ncurses.py", ("tui",)),
     ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
-     ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("core/shared_build.zig core/home.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_compiled_cups", "tui")),
-    ("core/main.zig", (*CORE_SET, "test_home_cups")),
+     ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
+    ("core/shared_build.zig core/home.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_build_cups", "test_compiled_cups", "tui")),
+    ("core/cups_build.zig", ("test_build_cups",)),
+    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_build_cups")),
     ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig", CORE_SET),
     ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
     ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),
@@ -5470,7 +5565,7 @@ AFFECTS = (
     ("core/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("core/terminal*.zig core/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
     ("core/cups/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl", "test_static_extensions", "test_shared")),
-    ("ext/* core/cups/* examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load", "test_home_cups")),
+    ("ext/* core/cups/* examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load", "test_home_cups", "test_build_cups")),
     ("cups/* examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
     ("site/*", ("test_site", "test_site_generator")),
@@ -5478,7 +5573,7 @@ AFFECTS = (
 # Which of the two Zig test roots a source file belongs to; any other source
 # is part of the runtime.
 BINDER_SOURCES = ("core/binder.zig", "core/frontend.zig", "core/syntax.zig")
-NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
+NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/cups_build.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
                    "core/hosted/cli.zig", "core/hosted/terminal.zig", "core/emitter.zig", "core/interpreter.zig", "core/repl.zig")
 # Source files with unit tests of their own.
 OWN_TESTS = ("core/line_editor.zig", "core/show.zig")

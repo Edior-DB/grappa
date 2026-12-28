@@ -7,18 +7,26 @@ JOBS ?= 4
 SOURCES := $(wildcard core/*.zig core/hosted/*.zig)
 # Fixtures that compile or build (run-native, build, build-cup) and dominate
 # the suite's wall time; `make test-quick` leaves them out.
-COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted test_shared test_home_cups
+COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted test_shared test_home_cups test_build_cups
 QUICK := $(foreach fixture,$(COMPILED_FIXTURES),-k not $(fixture)) -k not run-native
 
 .PHONY: all test test-quick test-changed site site-preview
-all: $(BIN_DIR)/grappa
+all: shared cups
+
+# What keeps a build in this tree: the shell's GRAPPA_HOME is overridden, and a
+# libgrappa.so already in the user's data folder does not count.
+IN_TREE = GRAPPA_HOME="$(CURDIR)" XDG_DATA_HOME=/nonexistent/grappa-data ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)"
 
 # The runtime of `build --shared`, which grappa otherwise builds at first use.
-# Into this tree's lib/: the shell's GRAPPA_HOME is overridden, and a library
-# already in the user's data folder does not count.
+# Into this tree's lib/.
 .PHONY: shared
 shared: $(BIN_DIR)/grappa
-	GRAPPA_HOME="$(CURDIR)" XDG_DATA_HOME=/nonexistent/grappa-data ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" $(BIN_DIR)/grappa build --shared
+	$(IN_TREE) $(BIN_DIR)/grappa build --shared
+
+# The cups of cups/, ext/ and core/cups/, into lib/, after the runtime.
+.PHONY: cups
+cups: shared
+	$(IN_TREE) $(BIN_DIR)/grappa build-cup --shared
 
 $(BIN_DIR)/grappa: $(SOURCES) Makefile
 	mkdir -p "$(BUILD_DIR)" "$(BIN_DIR)"

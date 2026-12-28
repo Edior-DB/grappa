@@ -17,7 +17,7 @@ extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 extern "c" fn getpid() c_int;
 
 /// How many compilers run at once.
-const jobs = 4;
+pub const jobs = 4;
 
 /// Everything must be compiled as `grappa` was: the layout of values is shared.
 const own_mode = switch (@import("builtin").mode) {

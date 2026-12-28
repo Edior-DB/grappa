@@ -16,8 +16,9 @@
 // 1. Dynamic `.cup` loaded with dlopen. The cup is an ELF shared object
 //    exporting two C-ABI symbols: `grappa_cup_abi` (the runtime ABI token)
 //    and `grappa_cup_init` (which runs under the loader with the cup's fresh
-//    map active); `rt.exportCup` exports them. Stage the runtime SDK sources beside this file in a temp
-//    dir, then build the shared library (note -dynamic):
+//    map active); `rt.exportCup` exports them. Stage the runtime SDK
+//    sources beside this file in a temp dir, then build the shared library
+//    (note -dynamic):
 //        mkdir build-async
 //        cp core/*.zig core/cups/async.zig build-async/
 //        cd build-async

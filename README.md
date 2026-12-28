@@ -16,7 +16,7 @@ The design is human: the language, its semantics and what is built next are the 
 | --- | --- |
 | `core/` | The Zig sources of `grappa` and its runtime. |
 | `bin/` | Built executables: `grappa`, and the site generator `generate`. |
-| `lib/` | `libgrappa.so`, the runtime of `build --shared` programs. |
+| `lib/` | `libgrappa.so`, the runtime of `build --shared` programs, and the compiled cups. |
 | `build/` | Zig caches. |
 | `cups/` | Cups written in Grappa that come with it. |
 | `ext/` | Cups written in Zig that come with it. |
@@ -27,6 +27,10 @@ The design is human: the language, its semantics and what is built next are the 
 | `tests/` | The test harnesses. |
 
 The project is built and tested on Linux with Zig 0.17.1 and uses libc. Run these commands from the repository root.
+
+`make` builds `bin/grappa`, then `lib/libgrappa.so`, then every cup of `cups/`,
+`ext/` and `core/cups/` into `lib/`; a second `make` compiles nothing.
+`make bin/grappa` builds the executable alone, and `make cups` the cups.
 
 ```sh
 make
@@ -79,6 +83,7 @@ suite: run `make test` before a push.
 grappa build --shared report.pn -o report
 grappa build-cup --shared stats.pn -o stats.cup   # or stats.zig
 make shared                                      # or: grappa build --shared
+make cups                                        # or: grappa build-cup --shared
 ```
 
 `build --shared` makes a small executable that uses `libgrappa.so`, the runtime, one per Grappa version. The library is looked for in `lib/` in Grappa's home folder, then in `${XDG_DATA_HOME:-~/.local/share}/grappa/`; when neither holds a current one it is built at first use, in the home folder's `lib/` if that folder exists and is writable (it is never created), otherwise in the data folder. The home folder is `GRAPPA_HOME` when that is set and not empty, and it must then be an existing folder. Otherwise it is found from where `grappa` is: the folder above it when `grappa` is in a folder named `bin`, else its own folder. The program looks for it in the folder it was linked against, then in its own folder. Without it the system loader reports that `libgrappa.so` cannot be opened; with a library of another version the program asks to be rebuilt before running any of its code.
@@ -243,7 +248,9 @@ Compiled cups use the same cup rules as source cups: `load "stats" as stats` bin
 
 When that search finds neither `NAME.cup` nor `NAME.pn`, or finds the `NAME.pn` in the home's own `cups/`, a plain name (no `/`) is looked for in Grappa's home folder, the one described under `--shared` above. `load "NAME"` takes `lib/NAME.cup`, made by `build-cup --shared`, while the sources it was built from are unchanged, or when the home has no source for the name. The source is `cups/NAME.pn`, else `ext/NAME.zig`, else `core/cups/NAME.zig`. When the compiled cup is missing or out of date, a `.pn` source is loaded instead. A Zig source cannot be interpreted: an out-of-date `lib/NAME.cup` is used with a warning to run `make` in the home folder, and without one the load is an error. `NAME.cup` means `lib/NAME.cup` and `NAME.pn` means `cups/NAME.pn`. A cup from `cups/` behaves as a compiled one does: a bare `load` runs it as a cup and then merges what it publishes.
 
-A standalone `build` or `emit` does not depend on `lib/`: it compiles the `.pn` source in and links the Zig source as `--ext` does (an `--ext` of the same name wins). It uses `lib/NAME.cup` only when the home has no source for the name, or when it is asked for as `NAME.cup`.
+`build-cup --shared` with no SOURCE compiles every cup of the home into its `lib/`, which must be a writable folder: what `make` does. The Zig cups go first, then each `.pn` cup after the home cups it loads, up to four at a time. A cup that is current is not compiled again, and each one compiled is named. When one fails, its old `lib/NAME.cup` stays, the cups that load it are skipped, the others still finish, and the exit status is 1. Two sources of one name are refused before anything is compiled. A `lib/*.cup` without a source is reported and left alone.
+
+`check` reads the home's `.pn` sources, not `lib/`. A standalone `build` or `emit` does not depend on `lib/` either: it compiles the `.pn` source in and links the Zig source as `--ext` does (an `--ext` of the same name wins). It uses `lib/NAME.cup` only when the home has no source for the name, or when it is asked for as `NAME.cup`.
 
 With `stats.cup` beside `report.pn`, both `grappa run report.pn -- 4 8 15 16 oops 42` and `grappa run-native report.pn -- 4 8 15 16 oops 42` load the compiled cup and print `(skipping oops)` then `(mean: 17, spread: 176)`. `grappa check` on a script whose literal load resolves a compiled cup succeeds: the library is opaque to the checker, so there is no source to bind-validate.
 

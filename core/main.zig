@@ -9,6 +9,7 @@ const host_api = @import("host_api.zig");
 const repl = @import("repl.zig");
 const shared_build = @import("shared_build.zig");
 const home = @import("home.zig");
+const cups_build = @import("cups_build.zig");
 const cup_library = runtime.cup_library;
 
 extern "c" fn isatty(fd: c_int) c_int;
@@ -50,7 +51,9 @@ const usage =
     \\  -I, --inspect  print the returned value
     \\  -e SOURCE      read source from the command line
     \\  -o PATH        output path for build (default: a.out) or build-cup (default: SOURCE.cup)
-    \\  --shared       build or build-cup against libgrappa.so (no SOURCE: build just that)
+    \\  --shared       build or build-cup against libgrappa.so; with no SOURCE, build
+    \\                 just that library, or build-cup every cup of Grappa's home
+    \\                 into its lib/
     \\  --ext SPEC     link a Zig extension (PATH or name=PATH; repeatable; build, run-native, emit)
     \\  --tui          run in the built-in terminal UI
     \\  -c, --compile  compile a standalone native executable
@@ -157,6 +160,10 @@ fn run(init: std.process.Init) !u8 {
     if (shared and mode != .build and mode != .@"build-cup") return invalid("--shared is only valid for build and build-cup");
     if (file == null and input == null) {
         if (shared and mode == .build) return shared_build.runtimeOnly(a, io, init.environ_map);
+        if (shared and mode == .@"build-cup") {
+            if (output != null or ext_specs.items.len != 0) return invalid("build-cup --shared without a source takes no -o or --ext");
+            return homeCups(a, io, init.environ_map);
+        }
         return invalid("missing source file");
     }
     var script_args: []const [:0]const u8 = undefined;
@@ -203,7 +210,7 @@ fn run(init: std.process.Init) !u8 {
         return report(path, err, diagnostic);
     };
     var source_loader = try SourceLoader.init(a, io, home_folder);
-    source_loader.standalone = !shared and (mode == .build or mode == .emit);
+    source_loader.standalone = mode == .check or (!shared and (mode == .build or mode == .emit));
     const loader = source_loader.loader();
     if (mode == .run or mode == .check) {
         var interpreter_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -307,6 +314,15 @@ fn run(init: std.process.Init) !u8 {
     return runLoaded(a, io, template, executable, script_args, init.minimal.environ, inspect_result, tui);
 }
 
+fn homeCups(a: std.mem.Allocator, io: std.Io, variables: *const std.process.Environ.Map) !u8 {
+    const home_folder = try home.require(a, io, variables) orelse return 1;
+    var source_loader = try SourceLoader.init(a, io, home_folder);
+    source_loader.root = home_folder;
+    var loaded: std.ArrayList([]const u8) = .empty;
+    source_loader.loaded = &loaded;
+    return cups_build.run(a, io, variables, home_folder, source_loader.loader(), &loaded);
+}
+
 fn interact(a: std.mem.Allocator, io: std.Io, environment: std.process.Environ, variables: *const std.process.Environ.Map) !u8 {
     const home_folder = try home.require(a, io, variables) orelse return 1;
     var source_loader = try SourceLoader.init(a, io, home_folder);
@@ -356,10 +372,14 @@ const SourceLoader = struct {
     home: []const u8,
     /// `cups/` in the home.
     cups: []const u8,
-    /// `build` and `emit`: the program must not depend on the home's `lib/`.
+    /// `build` and `emit`, whose program must not depend on the home's `lib/`,
+    /// and `check`, which reads sources.
     standalone: bool = false,
     /// The compiled cups already reported as older than their source.
     warned: std.StringHashMapUnmanaged(void) = .empty,
+    /// Set to order the builds of the home's cups: the name of each home cup
+    /// asked for is added here, and its load is left to the library.
+    loaded: ?*std.ArrayList([]const u8) = null,
 
     /// The home's source of a cup.
     const HomeSource = struct { path: []const u8, zig: bool };
@@ -409,6 +429,10 @@ const SourceLoader = struct {
         const extension = std.fs.path.extension(name);
         const explicit = std.mem.eql(u8, extension, ".cup");
         if (!explicit and extension.len != 0) return null;
+        if (source.loaded) |loaded| if (try source.homeName(a, origin, name)) |found| {
+            try loaded.append(a, found);
+            return try std.fmt.allocPrint(a, "{s}/lib/{s}.cup", .{ source.home, found });
+        };
         const filename = if (explicit) name else try std.mem.concat(a, u8, &.{ name, ".cup" });
         if (std.fs.path.isAbsolute(filename)) {
             const path = try std.fs.path.resolve(a, &.{filename});
@@ -424,6 +448,18 @@ const SourceLoader = struct {
         if (try source.search(a, origin, try std.mem.concat(a, u8, &.{ name, ".pn" }))) |found|
             if (!std.mem.eql(u8, std.fs.path.dirname(found) orelse "", source.cups)) return null;
         return if (try source.homeCup(a, name)) |path| source.real(a, path) else null;
+    }
+
+    /// The cup of the home that `load name` in `origin` takes, if it takes
+    /// one: `name` is extensionless or ends in `.cup`.
+    fn homeName(source: *SourceLoader, a: std.mem.Allocator, origin: []const u8, name: []const u8) frontend.Error!?[]const u8 {
+        if (!plain(name)) return null;
+        const explicit = std.mem.eql(u8, std.fs.path.extension(name), ".cup");
+        const stem = if (explicit) name[0 .. name.len - ".cup".len] else name;
+        if (try source.search(a, origin, try std.mem.concat(a, u8, &.{ stem, ".cup" })) != null) return null;
+        if (!explicit) if (try source.search(a, origin, try std.mem.concat(a, u8, &.{ stem, ".pn" }))) |found|
+            if (!std.mem.eql(u8, std.fs.path.dirname(found) orelse "", source.cups)) return null;
+        return if (try source.homeSource(a, stem) != null) try a.dupe(u8, stem) else null;
     }
 
     /// The first file called `filename` upward from `origin`, or in the start
