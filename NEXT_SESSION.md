@@ -12,8 +12,8 @@ idioms.
 ## Start here (state at the end of 28 Dec 2026)
 
 Everything below under "Done: 28 Dec 2026" is committed; no work is in
-flight and no worker is running. The full suite passed on `2c2f3fb`: 41 of 41
-fixtures, unit tests, editors, book and terminal, in 12 minutes. The sections "In flight" further down are
+flight and no worker is running. The full suite passed on
+`28cc599`: 44 of 44 fixtures, unit tests, editors, book and terminal. The sections "In flight" further down are
 older records, already settled.
 
 **Done: the source layout** (`plans/layout.md`). `core/` was `src/`;
@@ -27,7 +27,7 @@ unchanged. `make` compiles every cup of `cups/`, `ext/` and `core/cups/` into
 
 **Next, once the maintainer says to start: `grappa install`** (`plans/install.md`). Its step 1 is covered by
 the layout's step 2, except for the project's `cups/` and the user folder.
-Only the address of the cup collection is open, which step 4 there needs.
+The cup collection has no default address yet: the user sets one.
 
 **Small things left open**
 
