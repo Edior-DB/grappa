@@ -352,6 +352,9 @@ pub const Context = struct {
     pending: ?*Object = null,
     count: usize = 0,
     threshold: usize = 512,
+    /// Collect at every checkpoint (`GRAPPA_GC_STRESS=1`), so that a value
+    /// somebody forgot to root fails at once and not once in a while.
+    stress: bool = false,
     depth: usize = 0,
     pull_depth: usize = 0,
     /// The interpreter's nesting counters.
@@ -632,7 +635,7 @@ pub const Context = struct {
                 ctx.count -= 1;
             }
         }
-        ctx.threshold = @max(512, ctx.count *| 2);
+        ctx.threshold = if (ctx.stress) 0 else @max(512, ctx.count *| 2);
     }
 
     fn destroy(ctx: *Context, item: *Object) void {
@@ -3358,6 +3361,10 @@ const Job = struct {
         for (job.environment.block.view().slice) |variable| {
             const bytes = std.mem.span(variable);
             const separator = std.mem.indexOfScalar(u8, bytes, '=') orelse continue;
+            if (eql(u8, bytes, "GRAPPA_GC_STRESS=1")) {
+                ctx.stress = true;
+                ctx.threshold = 0;
+            }
             try put(ctx, env, .{ .string = bytes[0..separator] }, .{ .string = bytes[separator + 1 ..] }, true);
         }
         try ctx.globals.put(ctx.a, "Env", env);
@@ -3963,6 +3970,22 @@ test "an instance's native part marks while it lives and is destroyed once" {
     }
     try testing.expectEqual(@as(usize, 1), swept.destroyed);
     try testing.expectEqual(@as(usize, 1), kept.destroyed);
+}
+
+test "stress mode collects at every checkpoint" {
+    var ctx: Context = .{ .a = testing.allocator };
+    try ctx.init();
+    defer ctx.deinit();
+    ctx.collect();
+    const before = ctx.count;
+    _ = try list(&ctx);
+    try ctx.checkpoint();
+    try testing.expectEqual(before + 1, ctx.count);
+    ctx.stress = true;
+    ctx.collect();
+    _ = try list(&ctx);
+    try ctx.checkpoint();
+    try testing.expectEqual(before, ctx.count);
 }
 
 test "pollMany batches by children, not by descriptors" {

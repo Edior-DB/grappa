@@ -39,6 +39,8 @@ time or drive a terminal always run alone, after the others. Use
 
 `run-native` compiles a temporary native executable and launches it. `build` saves a native executable, and `emit` prints the generated Zig. Set `GRAPPA_ZIG` to use a different compiler path for `run-native` and `build`.
 
+Set `GRAPPA_GC_STRESS=1` to collect garbage at every opportunity, in both modes. It changes no result; use it when testing a cup or a runtime change, because a value that native code forgot to root then fails at once.
+
 Both modes share classes, metaclasses, messages, object paths, closures, collections, file I/O, object pipelines, and the garbage collector. In the interpreter, `eval` accepts computed strings and `load` accepts computed `.pn` paths. Native compilation embeds literal source imports and literal string `eval`. Open compatibility work is continuations (parked; see `NEXT_SESSION.md`); two library differences are frozen by decision — collections compare by identity and a table keeps its keys in insertion order.
 
 Set `ORIGINAL_POTION` to the absolute path of the original executable when running the tests to compare shared fixtures.
