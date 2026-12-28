@@ -315,6 +315,7 @@ const Map = std.StringHashMapUnmanaged(Value);
 /// (`Context.saveEvaluation`). Each field is the `Context` field of the same
 /// name, so new per-evaluation state only has to be listed here.
 pub const Evaluation = struct {
+    evaluation: u64,
     globals: *Map,
     home: ?*Object,
     depth: usize,
@@ -357,6 +358,9 @@ pub const Context = struct {
     stress: bool = false,
     depth: usize = 0,
     pull_depth: usize = 0,
+    /// Which evaluation is running: 0 is the script's own, and a scheduler
+    /// numbers the others. A process remembers the one that started it.
+    evaluation: u64 = 0,
     /// The interpreter's nesting counters.
     expression_depth: usize = 0,
     eval_depth: usize = 0,

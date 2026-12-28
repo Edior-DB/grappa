@@ -2627,6 +2627,30 @@ r = (await(t)) catch (e): e /message string.
 u = async f
 (r, await(u))
 """
+    # Cancelling a task stops what it started and still runs, awaited or not;
+    # a process it was given, and one that has finished, are left alone.
+    cancel_process = """load "async"
+sh = "/bin/sh"
+box = (nil, nil, nil)
+start = (script): shell start(Command(sh, ("-c", script))).
+work = (given):
+  box put(0, start("/bin/sleep 47.3; echo late"))
+  box put(1, start("/bin/sleep 47.3"))
+  box put(2, start("echo done"))
+  await(box at 2)
+  await(given, box at 0)
+.
+given = start("/bin/sleep 0.4; echo given")
+job = async(work, given)
+await(pause(150))
+cancel(job)
+why = (await(job)) catch (e): e /message string.
+awaited = await(box at 0)
+other = await(box at 1)
+finished = await(box at 2)
+kept = await given
+(why, awaited /signal, other /signal, finished /exitCode, box at(2) /stdout lines | collect, kept /exitCode)
+"""
     batches = """load "async"
 work = (n): await(pause(0)), ("v" + n string, (n, n)).
 total = 0
@@ -2657,6 +2681,7 @@ while (i < 50):
         ("shared_as", shared_as, "loading\n(1, 1)"),
         ("shared_script", shared_script, "loading\n(1, 1)"),
         ("cancel_load", cancel_load, "begin\nbegin\n(task cancelled, 7)"),
+        ("cancel_process", cancel_process, "(task cancelled, 9, 9, 0, (done), 0)"),
         ("batches", batches, "(5000, (v4999, (4999, 4999)))"),
     )
     built = []

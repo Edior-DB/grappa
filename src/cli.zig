@@ -148,6 +148,8 @@ pub const Invocation = struct {
     /// `no such process` after reaping; the field itself is identity.
     process: Value = .nil,
     format: ?Format = null,
+    /// The evaluation that started the child (`Context.evaluation`).
+    starter: u64 = 0,
 
     pub fn get(invocation: *const Invocation, name: []const u8) Value {
         if (eql(u8, name, "pid")) return .{ .integer = invocation.child.id };
@@ -192,6 +194,18 @@ pub fn finished(invocation: *const Invocation) bool {
     const child = &invocation.child;
     if (child.fault != null) return true;
     return child.status != null and child.fds[1] < 0 and child.fds[2] < 0;
+}
+
+/// Stop every child the evaluation `starter` started and that still runs. One
+/// that has finished keeps its result and its unread output.
+pub fn stopStarted(ctx: *Context, starter: u64) void {
+    var next = ctx.objects;
+    while (next) |object| : (next = object.next) {
+        if (object.payload != .process) continue;
+        const invocation = object.payload.process.controlled orelse continue;
+        if (invocation.starter != starter or invocation.result != .nil or finished(invocation)) continue;
+        invocation.cancel(ctx.a);
+    }
 }
 
 /// Service every child in one poll(2) (`os.pollManyIsolated`): one child's
@@ -748,7 +762,7 @@ fn launch(ctx: *Context, receiver: Value, owner: Value, program: []const u8, arg
         child.cancel(ctx.a);
         return err;
     };
-    invocation_state.* = .{ .child = child, .format = format };
+    invocation_state.* = .{ .child = child, .format = format, .starter = ctx.evaluation };
     const object = ctx.object(.{ .process = .{ .pid = invocation_state.child.id, .start = null, .controlled = invocation_state } }) catch |err| {
         invocation_state.cancel(ctx.a);
         ctx.a.destroy(invocation_state);

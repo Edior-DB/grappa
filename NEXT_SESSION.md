@@ -52,10 +52,14 @@ Landed on top of it:
   every checkpoint (`GRAPPA_GC_STRESS=1`). Full suite with 12 jobs: 14
   minutes, from 29. Of those the 15 serial fixtures take 8: next would be
   to compile their programs during the concurrent phase.
+- **`cancel(job)` stops what the task started.** Its running processes end
+  with it; those it was given or that finished do not (R.9).
 
-Open for the cup: `cancel` leaving a process the task started, `first(...)` and
-`timeout(ms, job)`, a `pause` without its own stack. A failed direct
-`p wait` is not recorded on the process, as an awaited one is.
+Open for the cup: `first(...)` and `timeout(ms, job)`, a `pause` without
+its own stack, a book chapter. A failed direct `p wait` is not recorded
+on the process, as an awaited one is. `make test-changed` took 9 minutes
+for a change to the runtime, the processes and the cup: nearly all of it
+is native compiles, which a shared runtime should remove.
 
 Testing: a native compile costs about 15 s against 2 ms interpreted, and
 nothing reuses it. Give every probe a hard limit, count compiles, and run

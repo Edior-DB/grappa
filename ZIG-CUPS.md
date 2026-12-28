@@ -86,7 +86,9 @@ collector sweeps the instance or the context is torn down. A failed
 A cup that switches stacks saves and restores what belongs to one
 evaluation as a whole: `ctx.saveEvaluation()` and
 `ctx.restoreEvaluation(saved)`. A new stack starts from
-`ctx.saveEvaluation().fresh()`. It also installs `ctx.load_wait`, which
+`ctx.saveEvaluation().fresh()` with an `evaluation` number of its own:
+a process remembers the number it was started under, and
+`cli.stopStarted(ctx, number)` stops those still running. It also installs `ctx.load_wait`, which
 a load calls while another evaluation is loading the same file. To
 finish work the script started, it installs `ctx.at_end`, which is
 called once after the main body has returned normally, outside a TUI

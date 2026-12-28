@@ -127,6 +127,7 @@ const Scheduler = struct {
     roots: rt.Roots = .{}, // .values = &kept; linked for the process lifetime
     ctx: ?*rt.Context = null,
     walk: u64 = 0,
+    evaluations: u64 = 0, // the last number given to a task's evaluation
     reports: std.ArrayListUnmanaged(*Report) = .empty, // in order of failure
     unlisted: usize = 0,
 };
@@ -375,6 +376,8 @@ fn spawnTask(ctx: *rt.Context, timer: bool, values: []rt.Value, args_len: usize,
     task.rooted = true;
     errdefer task.roots.pop(ctx);
     task.saved = ctx.saveEvaluation().fresh();
+    sched.evaluations += 1;
+    task.saved.evaluation = sched.evaluations;
 
     const mapping = try takeStack(ctx);
     task.map = mapping;
@@ -537,6 +540,8 @@ fn enter(ctx: *rt.Context, task: *Task) rt.Failure!void {
 
 fn publish(ctx: *rt.Context, task: *Task) rt.Failure!void {
     const handle = task.values[1];
+    // Nobody is left to use what a cancelled task started.
+    if (task.state == .cancelled) cli.stopStarted(ctx, task.saved.evaluation);
     if (task.state == .failed) task.unreported = record(task.source, task.line, task.column, task.message);
     // The callable and its arguments are done with; the result stays.
     task.values[0] = .nil;
