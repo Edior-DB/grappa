@@ -35,7 +35,9 @@ folder. There is no default collection address: `default_address` in
 **Done: the cups `regex`, `text` and `fs`**, the start of the collection, in
 `~/sources/grappa-cups`: a plain folder, not a Git repository yet. The
 collection must not live under Edior-DB. Each has a README and a `test.pn`.
-Positions in `regex` and `text` count characters, as `slice` does.
+Positions in `regex` and `text` count characters, as `slice` does. `fs` adds
+its messages to `Path` and `Directory` and publishes no names:
+`Path "a" copy to "b"`, `Directory temporary (d): ... .`.
 
 **Decided: a named argument always counts**, also past the number of arguments
 given, where classic Potion drops it.
@@ -47,7 +49,8 @@ become tutorial material. Proposed: a port of `tests/book.py`, then the cups
 
 **Ideas of the maintainer's in the plans, not started:** `grappa project`
 (`plans/project.md`), `grappa install --source` (`plans/install.md`), mixins
-that never collide silently (`plans/mixins.md`).
+that never collide silently (`plans/mixins.md`), a warning, a hook and then an
+error for unknown messages (`plans/message-resolution.md`).
 
 **Small things left open**
 
@@ -65,7 +68,7 @@ that never collide silently (`plans/mixins.md`).
 - The API for Zig cups lacks an accessor for the contents of `Bytes`, a way to
   raise an `Io` failure with a long message, and a hook at exit; `fs` works
   around all three (`value.object.payload.bytes` is not API).
-- `load "text"` silently replaces a program's own `String trim` and the like
+- `load "text"` and `load "fs"` silently replace a program's own `String trim` and the like
   (`plans/mixins.md`).
 - `grappa install` was not tested over ssh or https, only with `file://` and
   local folders; nor were Git's credential questions.
