@@ -1,7 +1,13 @@
 // Async — a hand-written Grappa extension cup (plans/fibers-async.md R.2,
 // R.4). Fibers on mmap'ed stacks, switched through std.Io.fiber.contextSwitch;
 // the script's own stack is the scheduler's home, and the scheduler runs only
-// inside await/cancel, never in a thread and never with an Io implementation.
+// inside await/cancel and once after the script's last statement
+// (`Context.at_end`), never in a thread and never with an Io implementation.
+//
+// Unfinished tasks run to completion before the script ends; a `pause` that no
+// task awaits does not keep it open. A task that failed and was never awaited
+// is then reported on stderr and the exit status is 1. A TUI session has no
+// such end: there tasks go on only while something awaits.
 //
 // Two build routes:
 //
@@ -31,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const rt = @import("runtime.zig");
 const cli = @import("cli.zig");
+const terminal = @import("terminal.zig");
 
 comptime {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux)
@@ -44,6 +51,7 @@ const page = std.heap.pageSize();
 const stack_bytes: usize = 16 << 20;
 const never: i128 = std.math.maxInt(i128);
 const ms: i128 = std.time.ns_per_ms;
+const max_reports = 20;
 
 pub export fn grappa_cup_abi() c_int {
     return @bitCast(rt.abi_token);
@@ -67,6 +75,21 @@ const Wait = union(enum) {
 };
 const Wake = enum { event, cancelled };
 
+/// A failure nobody has awaited, in copies that outlive the task's handle.
+const Report = struct {
+    message: []const u8,
+    source: ?[]const u8,
+    line: usize,
+    column: usize,
+};
+
+/// Where a task's failure stands until an await takes it.
+const Unreported = union(enum) {
+    none,
+    listed: *Report,
+    counted, // beyond the first `max_reports`
+};
+
 const Task = struct {
     ctx: fiber.Context = undefined, // std.Io.fiber.Context
     map: []align(page) u8 = &.{}, // the whole mapping: guard page, then the stack
@@ -89,6 +112,7 @@ const Task = struct {
     column: usize = 0,
     source: ?[]const u8 = null,
     next: ?*Task = null, // ready-queue link
+    unreported: Unreported = .none,
 };
 
 const Scheduler = struct {
@@ -103,6 +127,8 @@ const Scheduler = struct {
     roots: rt.Roots = .{}, // .values = &kept; linked for the process lifetime
     ctx: ?*rt.Context = null,
     walk: u64 = 0,
+    reports: std.ArrayListUnmanaged(*Report) = .empty, // in order of failure
+    unlisted: usize = 0,
 };
 
 var sched: Scheduler = .{};
@@ -144,6 +170,7 @@ fn register(ctx: *rt.Context) rt.Failure!void {
     try rt.define(ctx, ctx.lobby, "cancel", try rt.makeClosure(ctx, .{ .external = cancelBody }, env, &cancel_params));
     try rt.define(ctx, ctx.lobby, "pause", try rt.makeClosure(ctx, .{ .external = pauseBody }, env, &pause_params));
     ctx.load_wait = loadWait;
+    ctx.at_end = atEnd;
     sched.ctx = ctx;
 }
 
@@ -186,6 +213,72 @@ fn pauseBody(ctx: *rt.Context, _: ?*rt.Env, _: *const rt.Value, args_ptr: [*]con
 fn loadWait(ctx: *rt.Context, path: [*]const u8, len: usize) callconv(.c) c_int {
     waitOn(ctx, &.{.{ .load = path[0..len] }}) catch |err| return rt.status(err);
     return 0;
+}
+
+/// `Context.at_end`: finish what the script started, then report what failed
+/// with nobody to tell.
+fn atEnd(ctx: *rt.Context, path: [*]const u8, len: usize) callconv(.c) c_int {
+    tick(ctx, null) catch |err| return rt.status(err);
+    reportFailures(ctx, path[0..len]) catch |err| return rt.status(err);
+    return 0;
+}
+
+// ---- Unreported failures ----
+
+fn record(source: ?[]const u8, line: usize, column: usize, message: []const u8) Unreported {
+    if (sched.reports.items.len < max_reports) {
+        if (copyReport(source, line, column, message)) |report| return .{ .listed = report } else |_| {}
+    }
+    sched.unlisted += 1;
+    return .counted;
+}
+
+fn copyReport(source: ?[]const u8, line: usize, column: usize, message: []const u8) !*Report {
+    try sched.reports.ensureUnusedCapacity(heap, 1);
+    const report = try heap.create(Report);
+    errdefer heap.destroy(report);
+    const text = try heap.dupe(u8, message);
+    errdefer heap.free(text);
+    report.* = .{ .message = text, .source = if (source) |name| try heap.dupe(u8, name) else null, .line = line, .column = column };
+    sched.reports.appendAssumeCapacity(report);
+    return report;
+}
+
+fn freeReport(report: *Report) void {
+    heap.free(report.message);
+    if (report.source) |name| heap.free(name);
+    heap.destroy(report);
+}
+
+/// An await has the task's outcome now, so its failure is not ours to report.
+fn observe(task: *Task) void {
+    switch (task.unreported) {
+        .none => {},
+        .listed => |report| {
+            const index = std.mem.indexOfScalar(*Report, sched.reports.items, report).?;
+            _ = sched.reports.orderedRemove(index);
+            freeReport(report);
+        },
+        .counted => sched.unlisted -= 1,
+    }
+    task.unreported = .none;
+}
+
+fn reportFailures(ctx: *rt.Context, path: []const u8) rt.Failure!void {
+    if (sched.reports.items.len == 0 and sched.unlisted == 0) return;
+    ctx.exit_status = 1;
+    for (sched.reports.items) |report| {
+        const line = try std.fmt.allocPrint(heap, "{s}:{d}:{d}: {s}\n", .{ report.source orelse path, report.line, report.column, report.message });
+        defer heap.free(line);
+        try terminal.writeAll(2, line);
+    }
+    if (sched.unlisted != 0) {
+        var buffer: [64]u8 = undefined;
+        try terminal.writeAll(2, std.fmt.bufPrint(&buffer, "and {d} more failed tasks\n", .{sched.unlisted}) catch unreachable);
+    }
+    for (sched.reports.items) |report| freeReport(report);
+    sched.reports.clearRetainingCapacity();
+    sched.unlisted = 0;
 }
 
 // ---- The handle's native part ----
@@ -444,6 +537,7 @@ fn enter(ctx: *rt.Context, task: *Task) rt.Failure!void {
 
 fn publish(ctx: *rt.Context, task: *Task) rt.Failure!void {
     const handle = task.values[1];
+    if (task.state == .failed) task.unreported = record(task.source, task.line, task.column, task.message);
     // The callable and its arguments are done with; the result stays.
     task.values[0] = .nil;
     @memset(task.values[4..], .nil);
@@ -588,6 +682,10 @@ fn awaitValues(ctx: *rt.Context, items: []const rt.Value) rt.Failure!rt.Value {
         waits[index] = waitOf(item) orelse return ctx.fail("await expects a task or a controlled process");
     }
     while (!allWaitsSettled(waits)) try waitOn(ctx, waits);
+    for (waits) |wait| switch (wait) {
+        .task => |task| observe(task),
+        .process, .load => {},
+    };
     if (items.len == 1) return resolveWait(ctx, waits[0]);
     const out = try rt.list(ctx);
     var kept = [_]rt.Value{out};
@@ -640,12 +738,32 @@ fn addUnique(batch: *[128]*cli.Invocation, count: *usize, overflow: *std.ArrayLi
     try overflow.append(heap, invocation);
 }
 
-/// Run tasks until `goal` is settled, on the script's stack.
-fn tick(ctx: *rt.Context, goal: []const Wait) rt.Failure!void {
+/// A parked task other than a bare timer: work the script still owes.
+fn unfinished() ?*Task {
+    for (sched.parked.items) |task| if (task.kind == .call) return task;
+    return null;
+}
+
+/// The first deadline among the timers a parked task awaits.
+fn awaitedDeadline() i128 {
+    var nearest: i128 = never;
+    for (sched.parked.items) |task| {
+        for (task.waiting.items) |wait| if (wait == .task and !taskSettled(wait.task)) {
+            nearest = @min(nearest, wait.task.deadline); // `never` unless a timer
+        };
+    }
+    return nearest;
+}
+
+/// Run tasks until `goal` is settled, or with no goal until only timers that
+/// nobody awaits are left, on the script's stack.
+fn tick(ctx: *rt.Context, goal: ?[]const Wait) rt.Failure!void {
     while (true) {
         try ctx.checkpoint();
         while (dequeue()) |task| try enter(ctx, task);
-        if (allWaitsSettled(goal)) return;
+        if (goal) |waits| {
+            if (allWaitsSettled(waits)) return;
+        } else if (unfinished() == null) return;
         const now = nowNs();
         var nearest: i128 = never;
         var index: usize = 0;
@@ -663,12 +781,14 @@ fn tick(ctx: *rt.Context, goal: []const Wait) rt.Failure!void {
             index += 1;
         }
         if (sched.ready_head != null) continue;
+        // At the end a timer nobody awaits is not worth sleeping for.
+        if (goal == null) nearest = awaitedDeadline();
 
         var batch: [128]*cli.Invocation = undefined;
         var process_count: usize = 0;
         var overflow: std.ArrayListUnmanaged(*cli.Invocation) = .empty;
         defer overflow.deinit(heap);
-        for (goal) |wait| switch (wait) {
+        for (goal orelse &.{}) |wait| switch (wait) {
             .process => |invocation| if (!processSettled(invocation))
                 try addUnique(&batch, &process_count, &overflow, invocation),
             .task, .load => {},
@@ -682,7 +802,12 @@ fn tick(ctx: *rt.Context, goal: []const Wait) rt.Failure!void {
         }
         const processes: []const *cli.Invocation = if (overflow.items.len != 0) overflow.items else batch[0..process_count];
         // No task can run, no timer or child can wake one: sleeping would be forever.
-        if (processes.len == 0 and nearest == never) return ctx.fail(never_finishes);
+        if (processes.len == 0 and nearest == never) {
+            if (goal != null) return ctx.fail(never_finishes);
+            const stuck = unfinished().?.saved;
+            _ = record(stuck.source, stuck.line, stuck.column, never_finishes);
+            return;
+        }
         const wait_ms: i32 = if (nearest == never) 25 else @intCast(@max(@min(@divTrunc(nearest - now, ms), 25), 1));
         if (processes.len != 0) {
             try cli.pollMany(processes, ctx, wait_ms);

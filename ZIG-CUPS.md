@@ -87,7 +87,10 @@ A cup that switches stacks saves and restores what belongs to one
 evaluation as a whole: `ctx.saveEvaluation()` and
 `ctx.restoreEvaluation(saved)`. A new stack starts from
 `ctx.saveEvaluation().fresh()`. It also installs `ctx.load_wait`, which
-a load calls while another evaluation is loading the same file.
+a load calls while another evaluation is loading the same file. To
+finish work the script started, it installs `ctx.at_end`, which is
+called once after the main body has returned normally, outside a TUI
+session; setting `ctx.exit_status` there fails the run.
 
 ## Registering names
 

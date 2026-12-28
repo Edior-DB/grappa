@@ -377,6 +377,12 @@ pub const Context = struct {
     /// Installed by a cup that runs several evaluations: return once the other
     /// one may have finished loading the path. A C-ABI status, like a callback.
     load_wait: ?*const fn (*Context, [*]const u8, usize) callconv(.c) c_int = null,
+    /// Installed by a cup that owes the script work: called once after the
+    /// main body has returned, outside a TUI session, with the script's path
+    /// (the site of a diagnostic that has no other). A C-ABI status.
+    at_end: ?*const fn (*Context, [*]const u8, usize) callconv(.c) c_int = null,
+    /// The status of a run that did not fail itself; `at_end` may set it.
+    exit_status: u8 = 0,
     /// Startup snapshot of the program map that seeds every fresh cup map.
     seed: ?*std.StringHashMapUnmanaged(Value) = null,
     modules: std.StringHashMapUnmanaged(Value) = .empty,
@@ -3370,6 +3376,14 @@ const Job = struct {
         try ctx.globals.put(ctx.a, "Env", env);
         try ctx.snapshot();
         const result = try job.body.run(ctx, null, ctx.lobby, &.{});
+        var kept = [_]Value{result};
+        var roots: Roots = .{ .values = &kept };
+        roots.push(ctx);
+        defer roots.pop(ctx);
+        if (ctx.ui == null) if (ctx.at_end) |finish| {
+            try ctx.fromStatus(finish(ctx, job.source.ptr, job.source.len));
+            job.status = ctx.exit_status;
+        };
         if (job.inspect_result) {
             const bytes = try formatOwned(ctx, result);
             defer ctx.a.free(bytes);
@@ -4107,4 +4121,36 @@ test "mergeCup publishes what a send to the cup answers" {
     // own redefinitions of `say` and `shell` survive both merges.
     try testing.expectEqual(@as(Value, .{ .integer = 5 }), try send(&ctx, ctx.lobby, "say", null));
     try testing.expectEqual(@as(Value, .{ .integer = 6 }), try send(&ctx, ctx.lobby, "shell", null));
+}
+
+var at_end_calls: usize = 0;
+
+fn countingAtEnd(ctx: *Context, path: [*]const u8, len: usize) callconv(.c) c_int {
+    at_end_calls += 1;
+    ctx.exit_status = if (eql(u8, path[0..len], "end.pn")) 3 else 4;
+    return 0;
+}
+
+fn atEndBody(ctx: *Context, parent: ?*Env, self: Value, args: []const Value) Failure!Value {
+    _ = parent;
+    _ = self;
+    _ = args;
+    ctx.at_end = countingAtEnd;
+    return .nil;
+}
+
+fn failingAtEndBody(ctx: *Context, parent: ?*Env, self: Value, args: []const Value) Failure!Value {
+    _ = try atEndBody(ctx, parent, self, args);
+    return ctx.fail("boom");
+}
+
+test "at_end runs once after a body that returned, and not after one that failed" {
+    var job: Job = .{ .body = .{ .native = atEndBody }, .source = "end.pn", .inspect_result = false, .arguments = &.{}, .environment = .empty };
+    Job.perform(&job, null);
+    try testing.expectEqual(@as(usize, 1), at_end_calls);
+    try testing.expectEqual(@as(u8, 3), job.status);
+    job = .{ .body = .{ .native = failingAtEndBody }, .source = "end.pn", .inspect_result = false, .arguments = &.{}, .environment = .empty };
+    Job.perform(&job, null);
+    try testing.expectEqual(@as(usize, 1), at_end_calls);
+    try testing.expectEqual(@as(u8, 1), job.status);
 }

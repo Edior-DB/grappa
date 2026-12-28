@@ -48,7 +48,8 @@ SERIAL_FIXTURES = frozenset({
     "test_cli", "test_command_dispatch", "test_bash_context",
     "test_bash_exit_read", "test_cli_streaming", "test_grandchild_reaping",
     "test_git_status", "test_cli_pipelines", "test_errors",
-    "test_shell_objects", "test_async_cup", "test_async_faults", "test_process_pool",
+    "test_shell_objects", "test_async_cup", "test_async_faults", "test_async_end",
+    "test_process_pool",
     "test_process_sweep",
 })
 
@@ -2700,6 +2701,110 @@ r say
     check(invoke("-I", held), f"{stuck}\nend")
 
 
+def test_async_end(root):
+    """A script finishes its tasks before it ends (plans/fibers-async.md
+    R.8) and reports the failures nobody awaited."""
+    import re
+
+    build_async_cup(root)
+
+    # Everything here ends well: unfinished tasks run after the script's own
+    # output, a stray pause is not waited for, and caught or cancelled
+    # failures are silent.
+    runs = """load "async"
+inner = (): "inner" say.
+outer = ():
+  await(pause(20))
+  async(inner)
+  "outer" say
+.
+waiter = (p): await(p), "process done" say.
+bad = (): raise "handled".
+sleeper = (): await(pause(100000)), "must not run" say.
+p = shell start(Command("/bin/sh", ("-c", "/bin/sleep 0.3; echo hi")))
+async(waiter, p)
+async(outer)
+one = async bad
+two = async bad
+three = async bad
+s = async sleeper
+await(pause(1))
+cancel(s)
+x = (await(one)) catch (e): e /message string.
+y = (await(two, three)) catch (e): e /message string.
+pause(100000)
+"script" say
+(x, y)
+"""
+    ending = root / "end_runs.pn"
+    ending.write_text(runs)
+
+    # Failures nobody awaited, from a loaded file first: reported in order at
+    # the end, after the other tasks ran, although the handles were dropped
+    # and collected. Twenty are listed.
+    lib = root / "end_lib.pn"
+    lib.write_text("""load "async"
+broken = (): raise "lib broke".
+Start = (): async(broken).
+""")
+    reports = """load "async"
+load "end_lib"
+late = (): await(pause(50)), "still ran" say.
+boom = (): raise "first".
+divide = (): 1 / 0.
+Start()
+async late
+async boom
+async divide
+i = 0
+while (i < 19): async boom, i = i + 1.
+await(pause(1))
+i = 0
+while (i < 20000): junk = ("junk" + i string, i), i = i + 1.
+"script"
+"""
+    # A script that fails runs nothing more and reports only its own error.
+    failing = """load "async"
+boom = (): raise "task failed first".
+pending = (): "must not run" say.
+async boom
+await(pause(1))
+async pending
+raise "script failed"
+"""
+    script = root / "end_reports.pn"
+    script.write_text(reports)
+    failing_script = root / "end_failing.pn"
+    failing_script.write_text(failing)
+    native_failing, = prebuild(("-I", ending), ("-I", script), direct=[(("-I", failing_script), None)])
+
+    for run in (invoke, native):
+        started = time.monotonic()
+        result = run("-I", ending)
+        elapsed = time.monotonic() - started
+        check(result, "script\nouter\ninner\nprocess done\n(handled, handled)")
+        assert result.stderr == "", result.stderr
+        assert elapsed < 5, elapsed
+
+    listed = [(lib, 2, "lib broke"), (script, 4, "first"), (script, 5, "division by zero")]
+    listed += [(script, 4, "first")] * 17
+    for run in (invoke, native):
+        result = run("-I", script)
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        assert result.stdout == "still ran\nscript\n", result.stdout
+        lines = result.stderr.splitlines()
+        assert len(lines) == 21 and lines[-1] == "and 2 more failed tasks", lines
+        for line, (path, number, message) in zip(lines, listed):
+            pattern = rf"{re.escape(str(path))}:{number}:\d+: {message}"
+            assert re.fullmatch(pattern, line), (pattern, line)
+
+    for result in (invoke("-I", failing_script), native_failing):
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        assert result.stdout == "", result.stdout
+        pattern = rf"{re.escape(str(failing_script))}:7:\d+: script failed\n"
+        assert re.fullmatch(pattern, result.stderr), result.stderr
+
+
 # Shell objects (plans/shell-objects.md). Expected strings are normative
 # examples from that spec's §11 table plus its exact failure strings.
 
@@ -3674,6 +3779,7 @@ FIXTURES = (
     test_bare_cup_load,
     test_async_cup,
     test_async_faults,
+    test_async_end,
     test_shell_objects,
     test_csv_and_process,
     test_compat_delete_at,
@@ -3812,7 +3918,7 @@ AFFECTS = (
     ("src/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
     ("src/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("src/terminal*.zig src/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
-    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults")),
+    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end")),
     ("examples/extensions/*", ("test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
     ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
