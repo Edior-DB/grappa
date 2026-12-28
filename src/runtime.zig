@@ -240,29 +240,22 @@ pub const Roots = struct {
     arguments: []const Argument = &.{},
     parameters: []const Parameter = &.{},
     next: ?*Roots = null,
+    link: *?*Roots = undefined, // what points to this node, once pushed
 
     pub fn push(root: *Roots, ctx: *Context) void {
         root.next = ctx.roots;
+        root.link = &ctx.roots;
+        if (root.next) |below| below.link = &root.next;
         ctx.roots = root;
     }
 
-    /// Removes `root` from the chain. The top is the fast path; a node that
-    /// sits lower is unlinked where it is, because a parked fiber's roots
+    /// Removes `root` from the chain, wherever it sits: a parked fiber's roots
     /// stay linked while the evaluation that started them unwinds past them
     /// (plans/fibers-async.md R.2, change 2).
-    pub fn pop(root: *Roots, ctx: *Context) void {
-        if (ctx.roots == root) {
-            ctx.roots = root.next;
-            return;
-        }
-        var cursor = ctx.roots;
-        while (cursor) |node| : (cursor = node.next) {
-            if (node.next == root) {
-                node.next = root.next;
-                return;
-            }
-        }
-        std.debug.assert(false); // not on the chain: a programming error
+    pub fn pop(root: *Roots, _: *Context) void {
+        std.debug.assert(root.link.* == root); // else a programming error
+        root.link.* = root.next;
+        if (root.next) |below| below.link = root.link;
     }
 };
 
@@ -271,6 +264,7 @@ pub const Frame = struct {
     self: Value,
     temps: []const Value,
     next: ?*Frame = null,
+    link: *?*Frame = undefined, // what points to this frame, once pushed
 
     pub fn prepare(ctx: *Context, parent: ?*Env, self: Value, locals: usize, temps: []Value) Failure!Frame {
         const a = ctx.ownAllocator();
@@ -294,26 +288,16 @@ pub const Frame = struct {
 
     pub fn push(frame: *Frame, ctx: *Context) void {
         frame.next = ctx.frames;
+        frame.link = &ctx.frames;
+        if (frame.next) |below| below.link = &frame.next;
         ctx.frames = frame;
     }
 
-    /// Removes `frame` from the chain. The top is the fast path; a frame that
-    /// sits lower is unlinked where it is, because a parked fiber's frame
-    /// stays linked while the evaluation that started it unwinds past it
-    /// (plans/fibers-async.md R.2, change 2).
-    pub fn pop(frame: *Frame, ctx: *Context) void {
-        if (ctx.frames == frame) {
-            ctx.frames = frame.next;
-            return;
-        }
-        var cursor = ctx.frames;
-        while (cursor) |node| : (cursor = node.next) {
-            if (node.next == frame) {
-                node.next = frame.next;
-                return;
-            }
-        }
-        std.debug.assert(false); // not on the chain: a programming error
+    /// Removes `frame` from the chain, wherever it sits, as `Roots.pop` does.
+    pub fn pop(frame: *Frame, _: *Context) void {
+        std.debug.assert(frame.link.* == frame); // else a programming error
+        frame.link.* = frame.next;
+        if (frame.next) |below| below.link = frame.link;
     }
 };
 
