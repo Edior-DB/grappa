@@ -9,6 +9,35 @@ What is left are the standing library tracks. The session histories now
 live in `reports/session-log.md`; this memo keeps state, protocol, and
 idioms.
 
+## Start here (state at the end of 28 Dec 2026)
+
+Everything below under "Done: 28 Dec 2026" is committed; no work is in
+flight and no worker is running. The full suite passed on `2c2f3fb`: 41 of 41
+fixtures, unit tests, editors, book and terminal, in 12 minutes. The sections "In flight" further down are
+older records, already settled.
+
+**Next, once the maintainer says to start: `grappa install`.** The plan is
+`plans/install.md`; every point is decided except the address of the cup
+collection, which only step 4 needs. Begin with step 1 (`load` also looks
+in `cups/` and in the user folder).
+
+**Small things left open**
+
+- The REPL's behaviour under Ctrl-Z and `fg`, after an abort signal, and on
+  Ctrl-C against a command that ignores it was never tested. The test needs
+  the maintainer's approval: it signals a REPL that it starts itself.
+- `editors/vscode` was never seen in a running VS Code, only its colours and
+  its code were tested. Vim was tested as Neovim 0.13, not Vim 8.
+- `site/cups/escape.pn`: `Html("<a&b>")` answers nil, because each line of
+  its indented chain is a statement of its own. Nothing seems to load the
+  file: repair or delete it.
+- `build --shared` is Linux only. A `,` or `:` in the path of the folder
+  holding `libgrappa.so` is untested and probably breaks the run path.
+- `.cup` files made before 28 Dec must be rebuilt (the ABI token changed).
+- Ideas offered, not requested: an async chapter in the book, `pause`
+  without a stack of its own, `cancel` also ending the tasks a job started,
+  a language server and a Tree-sitter grammar.
+
 ## Done: 28 Dec 2026
 
 The full gate owed by the 27 Dec units (async cup, bare-load merge,
@@ -82,8 +111,6 @@ Landed on top of it:
   `else` on a line of its own comes too late: write `. else:`. Not checked:
   Ctrl-Z and `fg`, the terminal after an abort, Ctrl-C against a command
   that ignores it.
-
-Next: `grappa install` (planned, not started).
 
 Open for the cup: a `pause` without its own stack, a book chapter. A failed direct `p wait` is not recorded
 on the process, as an awaited one is. The full
@@ -339,7 +366,8 @@ monitor reports live in `/tmp/opencode/tb-a/` and are ephemeral.
       original-only gaps, and several harness artifacts — including that
       the original's own `-B`/`-X` backends disagree and its lexer
       poisons a file after one syntax error.
-- [ ] **Continuations / async** — **paused by the maintainer on 26 Dec
+- [x] **Continuations / async** — **the cup is done (28 Dec, see above);
+      only its documentation, U3, is open. The older record:** **paused by the maintainer on 26 Dec
       after the first gate: U1a and U1b are landed, the cup (U2) is not
       started; see "In flight" above and `plans/fibers-async.md` §R.**
       The 25 Dec plan, kept for context: async/await as ONE importable Zig cup
