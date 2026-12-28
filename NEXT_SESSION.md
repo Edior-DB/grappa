@@ -55,8 +55,13 @@ Landed on top of it:
 - **`cancel(job)` stops what the task started.** Its running processes end
   with it; those it was given or that finished do not (R.9).
 
-Open for the cup: `first(...)` and `timeout(ms, job)`, a `pause` without
-its own stack, a book chapter. A failed direct `p wait` is not recorded
+- **`first(...)` and `timeout(ms, job)`.** Handles, so they combine under
+  `await`. `first` only watches; `timeout` cancels its job (R.10).
+
+Open for the cup: a `pause` without its own stack, a book chapter, and
+`Roots.pop`/`Frame.pop` in the runtime, which search their chain for a
+parked task's entry: 2,000 tasks awaiting each other take 3 s, 4,000 over
+10 s. A back link in both would make it constant. A failed direct `p wait` is not recorded
 on the process, as an awaited one is. `make test-changed` took 9 minutes
 for a change to the runtime, the processes and the cup: nearly all of it
 is native compiles, which a shared runtime should remove.

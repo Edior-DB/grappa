@@ -49,6 +49,7 @@ SERIAL_FIXTURES = frozenset({
     "test_bash_exit_read", "test_cli_streaming", "test_grandchild_reaping",
     "test_git_status", "test_cli_pipelines", "test_errors",
     "test_shell_objects", "test_async_cup", "test_async_faults", "test_async_end",
+    "test_async_first",
     "test_process_pool",
     "test_process_sweep",
 })
@@ -2726,6 +2727,288 @@ r say
     check(invoke("-I", held), f"{stuck}\nend")
 
 
+# One program, so that the native route costs one compile.
+ASYNC_FIRST = r"""load "async"
+load "first_lib"
+sh = "/bin/sh"
+start = (script): shell start(Command(sh, ("-c", script))).
+nap = (value, duration): await(pause(duration)), value.
+boom = (duration): await(pause(duration)), raise("boom" + "!").
+
+slow = async(nap, "slow", 120)
+quick = async(nap, "qui" + "ck", 20)
+a = await(first(slow, quick))
+b = await(first((slow, quick)))
+c = (await(slow), await(quick))
+d = await(first(slow, quick))
+e = await(first(quick, slow))
+(a, b, c, d, e) say
+
+bad = async(boom, 10)
+direct = (await(bad)) catch (x): (x /message string, x /value string, x /line, x /column, x /source).
+watched = (await(first(bad, pause(500)))) catch (x): (x /message string, x /value string, x /line, x /column, x /source).
+timed = (await(timeout(500, bad))) catch (x): (x /message string, x /value string, x /line, x /column, x /source).
+(direct, watched, timed) say
+
+broken = Broken()
+l1 = (await(broken)) catch (x): (x /message string, x /source string, x /line).
+l2 = (await(timeout(500, first(broken)))) catch (x): (x /message string, x /source string, x /line).
+(l1, l2) say
+flood = shell start(Command(sh, ("-c", "/usr/bin/head -c 80000000 /dev/zero")))
+e1 = (await(first(flood))) catch (x): x /message string.
+e2 = (await(timeout(5000, flood))) catch (x): x /message string.
+(e1, e2) say
+
+gone = async(nap, 1, 500)
+cancel(gone)
+g1 = (await(first(gone))) catch (x): x /message string.
+g2 = (await(timeout(500, gone))) catch (x): x /message string.
+kept = async(nap, "kept", 40)
+f = first(kept)
+cancel(f)
+g3 = (await(f)) catch (x): x /message string.
+(g1, g2, g3, await(kept), f /done, f /error string) say
+
+n1 = (first()) catch (x): x /message string.
+n2 = (first(1)) catch (x): x /message string.
+n3 = (first(quick, 1)) catch (x): x /message string.
+n4 = (first(())) catch (x): x /message string.
+t1 = (timeout()) catch (x): x /message string.
+t2 = (timeout("5", quick)) catch (x): x /message string.
+t3 = (timeout(0 - 1, quick)) catch (x): x /message string.
+t4 = (timeout(5)) catch (x): x /message string.
+t5 = (timeout(5, 1)) catch (x): x /message string.
+t6 = (timeout(5, (quick, slow))) catch (x): x /message string.
+(n1, n2, n3, n4) say
+(t1, t2, t3, t4, t5, t6) say
+
+lost = async(nap, 1, 400)
+late = timeout(30, lost)
+w1 = (await(late)) catch (x): (x /message string, x /kind string, x /line).
+w2 = (await(lost)) catch (x): x /message string.
+w3 = (await(timeout(2.5, pause(400)))) catch (x): x /message string.
+w4 = await(timeout(0, quick))
+w5 = await(timeout(1000, async(nap, "in time", 10)))
+(w1, w2, w3, w4, w5, late /error string) say
+o1 = (await(timeout(30, first(pause(400), pause(500))))) catch (x): x /message string.
+o2 = await(timeout(500, first(pause(400), async(nap, "won", 10))))
+o3 = (await(timeout(30, timeout(1000, pause(400))))) catch (x): x /message string.
+(o1, o2, o3) say
+
+box = (nil, nil, nil, nil)
+unwound = ():
+  box put(0, start("/bin/sleep 46.1; echo late"))
+  got = (await(pause(100000))) catch (x): "caught".
+  got
+.
+u = async unwound
+r1 = (await(timeout(100, u))) catch (x): x /message string.
+r2 = u /done
+o = await(box at 0)
+r3 = o /signal
+r4 = (await(u)) catch (x): x /message string.
+(r1, r2, r3, r4) say
+
+p = start("/bin/sleep 46.2; echo late")
+r5 = (await(timeout(50, p))) catch (x): x /message string.
+o = await(p)
+r6 = o /signal
+(r5, r6) say
+done = start("echo done")
+await(pause(200))
+r7 = await(timeout(0, done))
+p2 = start("echo two")
+r8 = await(first(pause(2000), p2))
+(r7 /exitCode, r8 /exitCode, done /stdout lines | collect) say
+
+inner = async(nap, 1, 400)
+w = timeout(1000, inner)
+p3 = start("/bin/sleep 46.3")
+w6 = timeout(1000, p3)
+deep = async(nap, 1, 400)
+nested = timeout(1000, timeout(1000, deep))
+cancel(w)
+cancel(w6)
+cancel(nested)
+c1 = (await(w)) catch (x): x /message string.
+c2 = (await(inner)) catch (x): x /message string.
+o = await(p3)
+c3 = o /signal
+c4 = (await(deep)) catch (x): x /message string.
+(c1, c2, c3, c4) say
+
+me = (): (await(first(box at 0))) catch (x): x /message string..
+box put(0, async me)
+m1 = await(box at 0)
+alt = (): await(first(box at 0, pause(20))), "went on".
+box put(0, async alt)
+m2 = await(box at 0)
+limit = ():
+  box put(1, timeout(50, box at 0))
+  await(box at 1)
+.
+box put(0, async limit)
+m3 = (await(box at 0)) catch (x): x /message string.
+m4 = (await(box at 1)) catch (x): x /message string.
+(m1, m2, m3, m4) say
+
+ta = (): await(first(box at 3)).
+tb = (): (await(first(box at 2))) catch (x): "b: " + (x /message string)..
+box put(2, async ta)
+box put(3, async tb)
+m5 = await(box at 2)
+ha = (): await(box at 3).
+hb = ():
+  box put(1, first(box at 2))
+  await(box at 1)
+.
+box put(2, async ha)
+box put(3, async hb)
+m6 = (await(box at 2)) catch (x): x /message string.
+m9 = (await(box at 1)) catch (x): x /message string.
+(m5, m6, m9) say
+
+x1 = (): await(box at 0).
+x2 = (): await(pause(30)), (await(box at 0)) catch (x): "x2: " + (x /message string)..
+x0 = (): await(first(box at 1, box at 2)).
+box put(0, async x0)
+box put(1, async x1)
+box put(2, async x2)
+m7 = await(box at 0)
+m7 say
+y0 = ():
+  box put(1, first(box at 0))
+  (await(box at 1)) catch (x): "y: " + (x /message string).
+.
+box put(0, async y0)
+m8 = await(box at 0)
+m8 say
+
+link = (next, i): if (i == 0): await(pause(200)), 0. else: await(first(next)) + 1..
+prev = async(link, nil, 0)
+i = 1
+while (i < 1000): prev = async(link, prev, i), i = i + 1.
+(await(prev)) say
+
+ring = ()
+step = (next):
+  (await(first(ring at(next)))) catch (x): x /message string.
+.
+i = 0
+while (i < 999): ring push(async(step, i + 1)), i = i + 1.
+ring push(async(step, 0))
+(await(ring at 0)) say
+async(boom, 5)
+loser = async(boom, 60)
+won = first(async(nap, 1, 1), loser)
+await(won)
+lone = first(pause(100000), pause(5))
+doomed = async(nap, 1, 10000)
+timeout(40, doomed)
+later = ():
+  await(pause(100))
+  "held by a timeout" say
+.
+timeout(5000, async later)
+held = first(start("/bin/sleep 0.6; echo x > MARKER"), pause(100000))
+failed = first(async(boom, 2), pause(100000))
+abroad = first(Broken(), pause(100000))
+"script" say
+"""
+
+
+def test_async_first(root):
+    """`first` and `timeout` of the async cup: whose outcome they pass on, what
+    they cancel, the circles only they can close or break, and what of them
+    holds the script open at its end."""
+    import re
+
+    build_async_cup(root)
+    async_zig = root / "async.zig"
+    shutil.copy("examples/extensions/async.zig", async_zig)
+    (root / "first_lib.pn").write_text("""load "async"
+broken = (): raise "lib broke".
+Broken = (): async(broken).
+""")
+    marker = root / "held.marker"
+    text = ASYNC_FIRST.replace("MARKER", str(marker))
+    script = root / "first.pn"
+    script.write_text(text)
+
+    def line_of(start):
+        return next(number for number, line in enumerate(text.splitlines(), 1) if line.startswith(start))
+
+    def sleepers():
+        found = []
+        for entry in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                if re.search(rb"sleep\x0046\.[123]\x00", entry.read_bytes()):
+                    found.append(entry.parent.name)
+        return found
+
+    boom = f"(boom!, boom!, {line_of('boom = ')}, 44, nil)"
+    wrong = "first expects a task or a controlled process"
+    bad_time = "timeout expects a number of milliseconds"
+    bad_job = "timeout expects a task or a controlled process"
+    never = "await would never finish"
+    limit = "unread command stream limit exceeded"
+    expired = "timed out after 30 ms"
+
+    def tupled(*items):
+        return "(" + ", ".join(items) + ")"
+
+    lines = (
+        "(quick, quick, (slow, quick), slow, quick)",
+        tupled(boom, boom, boom),
+        tupled("(lib broke, nil, 2)", "(lib broke, nil, 2)"),
+        tupled(limit, limit),
+        "(task cancelled, task cancelled, task cancelled, kept, true, task cancelled)",
+        tupled(wrong, wrong, wrong, wrong),
+        tupled(bad_time, bad_time, bad_time, bad_job, bad_job, bad_job),
+        tupled(f"({expired}, Runtime, {line_of('late = timeout')})", "task cancelled",
+               "timed out after 2.5 ms", "quick", "in time", expired),
+        tupled(expired, "won", expired),
+        "(timed out after 100 ms, true, 9, task cancelled)",
+        "(timed out after 50 ms, 9)",
+        "(0, 0, (done))",
+        "(task cancelled, task cancelled, 9, task cancelled)",
+        tupled(never, "went on", "task cancelled", "timed out after 50 ms"),
+        tupled(f"b: {never}", never, never),
+        f"x2: {never}",
+        f"y: {never}",
+        "(999)",
+        f"({never})",
+        "script",
+        "held by a timeout",
+    )
+
+    for run in (invoke, native):
+        if run is native:
+            prebuild(("-I", script, "--ext", async_zig))
+        marker.unlink(missing_ok=True)
+        args = ("-I", script) if run is invoke else ("-I", script, "--ext", async_zig)
+        started = time.monotonic()
+        result = run(*args)
+        assert time.monotonic() - started < 30
+        # An unawaited `first` of a process held the script until it ended.
+        assert marker.exists(), result.stderr
+        assert sleepers() == []
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        output = result.stdout.strip().splitlines()
+        assert len(output) == len(lines), (result.stdout, result.stderr)
+        for got, expected in zip(output, lines):
+            assert got == expected, (got, expected, result.stdout)
+        # Only what nobody took: a task, the loser and the winner of two
+        # `first`s, and one expired timeout. No cancelled job.
+        # A failure passed on keeps the file it came from.
+        abroad = [line for line in result.stderr.splitlines() if line.startswith(f"{root / 'first_lib.pn'}:2:")]
+        assert len(abroad) == 1 and abroad[0].endswith(" lib broke"), result.stderr
+        reports = sorted(line.removeprefix(f"{script}:").split(":", 2)[::2]
+                         for line in result.stderr.splitlines() if line not in abroad)
+        boom_line = str(line_of("boom = "))
+        assert reports == sorted([[boom_line, " boom!"]] * 3 + [[str(line_of("timeout(40")), " timed out after 40 ms"]]), result.stderr
+
+
 def test_async_end(root):
     """A script finishes its tasks before it ends (plans/fibers-async.md
     R.8) and reports the failures nobody awaited."""
@@ -3804,6 +4087,7 @@ FIXTURES = (
     test_bare_cup_load,
     test_async_cup,
     test_async_faults,
+    test_async_first,
     test_async_end,
     test_shell_objects,
     test_csv_and_process,
@@ -3943,7 +4227,7 @@ AFFECTS = (
     ("src/pipeline.zig", ("check_core", "test_cli_pipelines", "test_csv_and_process")),
     ("src/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("src/terminal*.zig src/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
-    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end")),
+    ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first")),
     ("examples/extensions/*", ("test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
     ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
