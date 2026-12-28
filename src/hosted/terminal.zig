@@ -9,7 +9,7 @@ pub const Key = host.Key;
 pub const Event = host.Event;
 pub const Session = host.Session;
 
-pub const run = @compileError("terminal.run is not available to an extension under run-native; use grappa build");
+pub const run = @compileError("terminal.run is not available to an extension under run-native or --shared; use grappa build");
 
 comptime {
     for (@typeInfo(host).@"struct".decl_names) |name| {

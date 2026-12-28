@@ -12,6 +12,8 @@ const directory = @import("directory.zig");
 const pathmod = @import("path.zig");
 pub const process = @import("process.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const cup_library = @import("cup_library.zig");
+pub const loadLibrary = cup_library.load;
 const Allocator = std.mem.Allocator;
 const List = std.ArrayList;
 const eql = std.mem.eql;
@@ -38,6 +40,8 @@ fn computeAbiToken() u32 {
     inline for (.{
         "runtime.zig",
         "host_api.zig",
+        "host.zig",
+        "cup_library.zig",
         "terminal.zig",
         "ncurses.zig",
         "relalg.zig",
@@ -1089,6 +1093,7 @@ pub fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
     if (ctx.load_depth == ctx.loading.len) return ctx.fail("source load nesting is too deep");
     if (ctx.isLoading(path) or ctx.in_flight.contains(path)) return ctx.fail("cyclic source load");
 
+    try cup_library.check(ctx, path, null);
     const terminated = try ctx.a.dupeSentinel(u8, path, 0);
     defer ctx.a.free(terminated);
     // RTLD_LOCAL is the implicit zero of `RTLD`; RTLD_NOW resolves eagerly.
@@ -1101,6 +1106,8 @@ pub fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
             if (detail) |message| std.mem.span(message) else "unknown dynamic loader error",
         });
     };
+    // A `build-cup --shared` cup gets this runtime's table first.
+    _ = cup_library.bind(handle);
     const abi_symbol = std.c.dlsym(handle, "grappa_cup_abi") orelse
         return ctx.failFmt("cup '{s}' does not export grappa_cup_abi", .{path});
     const abi_function: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(abi_symbol));
@@ -3453,22 +3460,15 @@ const Job = struct {
 };
 
 pub fn entry(init: std.process.Init.Minimal, body: Body, source: []const u8) u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const args = init.args.toSlice(arena.allocator()) catch return 1;
-    var tui = false;
-    var inspect_result = false;
-    var index: usize = 1;
-    while (index < args.len) : (index += 1) {
-        if (eql(u8, args[index], "--tui")) tui = true else if (eql(u8, args[index], "-I") or eql(u8, args[index], "--inspect")) inspect_result = true else if (eql(u8, args[index], "--")) {
-            index += 1;
-            break;
-        } else break;
-    }
-    return run(.{ .native = body }, source, args[index..], init.environ, inspect_result, tui, null);
+    return entryCode(init, .{ .native = body }, source, null);
 }
 
 pub fn entryStatic(init: std.process.Init.Minimal, body: Body, source: []const u8, statics: []const StaticCup) u8 {
+    return entryCode(init, .{ .native = body }, source, statics);
+}
+
+/// What a compiled program does with its command line.
+pub fn entryCode(init: std.process.Init.Minimal, body: Code, source: []const u8, statics: ?[]const StaticCup) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const args = init.args.toSlice(arena.allocator()) catch return 1;
@@ -3481,7 +3481,7 @@ pub fn entryStatic(init: std.process.Init.Minimal, body: Body, source: []const u
             break;
         } else break;
     }
-    return runStatic(.{ .native = body }, source, args[index..], init.environ, inspect_result, tui, null, statics);
+    return runStatic(body, source, args[index..], init.environ, inspect_result, tui, null, statics);
 }
 
 pub fn run(body: Code, source: []const u8, args: []const [:0]const u8, environment: std.process.Environ, inspect: bool, tui: bool, actions: ?SourceActions) u8 {

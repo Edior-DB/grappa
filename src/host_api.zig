@@ -17,7 +17,7 @@ pub const Op = enum {
     list, lick, put, push, at, call, unary, binary, send, sendCommandWords,
     globalCli, usesCommandFallback, hasMessage, class, makeClosure, define,
     setPath, getPath, runBare, runCup, loadCompiledCup, loadStaticCup, mergeCup,
-    recover, step, panic,
+    recover, step, panic, loadLibrary,
     // extensions
     makeEnv, installMethod, cupSetLocals, cupRestrictExports, wrapCup, isLoaded,
     copyText, copyBytes, ownBytes, setNative, supportsName, fileInfo,

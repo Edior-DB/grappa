@@ -529,11 +529,11 @@ def test_startup_failure_unknown_term(root):
     assert b"Error opening terminal" not in (result.stdout + result.stderr), result.stdout + result.stderr
 
 
-def build_native(root, source):
+def build_native(root, source, *options):
     # Each source gets its own binary name; `make test-quick` builds the
     # interpreted run only.
-    binary = root / f"{source.stem}-native"
-    build = subprocess.run([GRAPPA, "build", str(source), "-o", str(binary)], text=True, capture_output=True, timeout=90)
+    binary = root / f"{source.stem}{''.join(options)}-native"
+    build = subprocess.run([GRAPPA, "build", *options, str(source), "-o", str(binary)], text=True, capture_output=True, timeout=90)
     assert build.returncode == 0, build.stderr
     return binary
 
@@ -543,6 +543,8 @@ def main():
     env = interpreted_environment()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        # Nothing of a test goes into the user's data folder.
+        os.environ["XDG_DATA_HOME"] = env["XDG_DATA_HOME"] = str(root / "data")
         source = root / "wide.pn"
         source.write_text(WIDE)
         # Interpreted, native-built, and run-native execution all exercise the
@@ -550,6 +552,7 @@ def main():
         test_wide([GRAPPA, "--tui", source], env)
         if not QUICK:
             test_wide([build_native(root, source), "--tui"], {**os.environ})
+            test_wide([build_native(root, source, "--shared"), "--tui"], {**os.environ})
             test_wide([GRAPPA, "run-native", "--tui", source], {**os.environ}, startup=180, live_threads=None)
         test_resize(root, env)
         test_startup_failure(root, env)
@@ -563,6 +566,7 @@ def main():
         test_keys([GRAPPA, "--tui", keys], xterm)
         if not QUICK:
             test_keys([build_native(root, keys), "--tui"], {**os.environ, "TERM": "xterm"})
+            test_keys([build_native(root, keys, "--shared"), "--tui"], {**os.environ, "TERM": "xterm"})
             test_keys([GRAPPA, "run-native", "--tui", keys], {**os.environ, "TERM": "xterm"}, startup=180, live_threads=None)
 
         styles = root / "styles.pn"

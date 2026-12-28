@@ -7,6 +7,7 @@ const terminal = @import("terminal.zig");
 const host = @import("host.zig");
 const host_api = @import("host_api.zig");
 const repl = @import("repl.zig");
+const shared_build = @import("shared_build.zig");
 
 extern "c" fn isatty(fd: c_int) c_int;
 const version = "0.1.0";
@@ -47,6 +48,7 @@ const usage =
     \\  -I, --inspect  print the returned value
     \\  -e SOURCE      read source from the command line
     \\  -o PATH        output path for build (default: a.out) or build-cup (default: SOURCE.cup)
+    \\  --shared       build or build-cup against libgrappa.so (no SOURCE: build just that)
     \\  --ext SPEC     link a Zig extension (PATH or name=PATH; repeatable; build, run-native, emit)
     \\  --tui          run in the built-in terminal UI
     \\  -c, --compile  compile a standalone native executable
@@ -87,6 +89,7 @@ fn run(init: std.process.Init) !u8 {
     var mode: Command = .run;
     var inspect_result = false;
     var tui = false;
+    var shared = false;
     var input: ?[]const u8 = null;
     var file: ?[]const u8 = null;
     var output: ?[]const u8 = null;
@@ -128,6 +131,8 @@ fn run(init: std.process.Init) !u8 {
             mode = .emit;
         } else if (same(u8, word, "-I") or same(u8, word, "--inspect")) {
             inspect_result = true;
+        } else if (same(u8, word, "--shared")) {
+            shared = true;
         } else if (same(u8, word, "--tui")) {
             tui = true;
         } else if (same(u8, word, "-e") or same(u8, word, "-o")) {
@@ -148,7 +153,11 @@ fn run(init: std.process.Init) !u8 {
         } else return invalid("unknown option");
     }
 
-    if (file == null and input == null) return invalid("missing source file");
+    if (shared and mode != .build and mode != .@"build-cup") return invalid("--shared is only valid for build and build-cup");
+    if (file == null and input == null) {
+        if (shared and mode == .build) return shared_build.runtimeOnly(a, io, init.environ_map);
+        return invalid("missing source file");
+    }
     var script_args: []const [:0]const u8 = undefined;
     if (mode == .@"run-native" and cursor < args.len and !std.mem.eql(u8, args[cursor], "--")) {
         // run-native also accepts --ext after SOURCE; other words stay script
@@ -185,8 +194,10 @@ fn run(init: std.process.Init) !u8 {
         try extensions.append(a, .{ .name = spec.name, .source = ext_source });
         try ext_names.append(a, spec.name);
     }
+    // A hand-written cup has no Grappa source to parse.
+    const zig_cup = shared and mode == .@"build-cup" and std.mem.eql(u8, std.fs.path.extension(path), ".zig");
     var diagnostic: frontend.Diagnostic = .{};
-    const tree = frontend.parse(a, source, &diagnostic) catch |err| {
+    const tree = frontend.parse(a, if (zig_cup) "" else source, &diagnostic) catch |err| {
         return report(path, err, diagnostic);
     };
     var source_loader: SourceLoader = .{ .io = io, .root = try std.process.currentPathAlloc(io, a) };
@@ -201,6 +212,26 @@ fn run(init: std.process.Init) !u8 {
             return 0;
         }
         return runtime.run(code, path, script_args, init.minimal.environ, inspect_result, tui, state.actions());
+    }
+
+    if (shared) {
+        var parts: std.ArrayList(shared_build.Extension) = .empty;
+        for (extensions.items, ext_specs.items) |extension, spec|
+            try parts.append(a, .{ .name = extension.name, .source = extension.source, .path = spec.path });
+        return shared_build.build(a, io, init.environ_map, .{
+            .cup = mode == .@"build-cup",
+            .path = path,
+            .zig_source = if (zig_cup) source else null,
+            .tree = tree,
+            .diagnostic = &diagnostic,
+            .loader = loader,
+            .extensions = parts.items,
+            .output = output,
+        }) catch |err| switch (err) {
+            error.Syntax => return report(path, error.Syntax, diagnostic),
+            error.Refused => 1,
+            else => |other| return other,
+        };
     }
 
     const generated = if (mode == .@"run-native")
@@ -237,7 +268,7 @@ fn run(init: std.process.Init) !u8 {
             try cwd.writeFile(io, .{ .sub_path = module_path, .data = @embedFile("hosted/" ++ module) });
         }
     }
-    inline for (.{ "runtime.zig", "host_api.zig", "terminal.zig", "ncurses.zig", "relalg.zig", "mixin.zig", "pipeline.zig", "directory.zig", "cli.zig", "cli_linux.zig", "git_status.zig", "command_pipeline.zig", "path.zig", "process.zig", "command_pool.zig" }) |module| {
+    inline for (.{ "runtime.zig", "host_api.zig", "host.zig", "cup_library.zig", "terminal.zig", "ncurses.zig", "relalg.zig", "mixin.zig", "pipeline.zig", "directory.zig", "cli.zig", "cli_linux.zig", "git_status.zig", "command_pipeline.zig", "path.zig", "process.zig", "command_pool.zig" }) |module| {
         const module_path = try std.fs.path.join(a, &.{ sources, module });
         try cwd.writeFile(io, .{ .sub_path = module_path, .data = @embedFile(module) });
     }

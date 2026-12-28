@@ -5,11 +5,16 @@ JOBS ?= 4
 SOURCES := $(wildcard src/*.zig src/hosted/*.zig)
 # Fixtures that compile or build (run-native, build, build-cup) and dominate
 # the suite's wall time; `make test-quick` leaves them out.
-COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted
+COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted test_shared
 QUICK := $(foreach fixture,$(COMPILED_FIXTURES),-k not $(fixture)) -k not run-native
 
 .PHONY: all test test-quick test-changed site site-preview
 all: $(BUILD_DIR)/grappa
+
+# The runtime of `build --shared`, which grappa otherwise builds at first use.
+.PHONY: shared
+shared: $(BUILD_DIR)/grappa
+	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" $(BUILD_DIR)/grappa build --shared
 
 $(BUILD_DIR)/grappa: $(SOURCES) Makefile
 	mkdir -p "$(BUILD_DIR)"

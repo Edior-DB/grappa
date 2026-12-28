@@ -72,6 +72,7 @@ both:
 | `grappa script.pn`, `grappa run script.pn`, `grappa -e '…'` | Interpreted, in this process. No Zig needed at runtime. |
 | `grappa run-native script.pn` | Compiles the script and runs it inside `grappa` (uses `zig` or `GRAPPA_ZIG`). |
 | `grappa build script.pn -o ./tool` | Saves a native executable; `./tool -I` prints like the interpreter. |
+| `grappa build --shared script.pn -o ./tool` | A small executable that uses `libgrappa.so`; its cups go to `grappa-cups/`. |
 | `grappa emit script.pn` | Prints the generated Zig for inspection. |
 | `grappa check script.pn` | Parses and binds only; catches syntax and name errors without running. |
 
@@ -994,6 +995,14 @@ For trusted bundled extensions there is a static route: `grappa build
 driver.pn --ext counter.zig -o driver` links the extension into the
 generated executable instead of loading a `.cup`. Both routes are in
 [ZIG-CUPS.md](ZIG-CUPS.md), the authoring guide.
+
+`grappa build --shared tool.pn -o tool` makes a small executable that uses
+`libgrappa.so`, the runtime built once for each Grappa version. Every cup it
+loads is then a library of its own in `grappa-cups/` beside it, compiled
+again only when it changes; move the two together. `grappa build-cup
+--shared` makes a single cup, from Grappa or Zig source, that uses the
+runtime of whatever loads it. The language behaves the same as under
+`build`.
 
 A cup file may also be run directly, or checked on its own: a top-level
 `export` there publishes nothing, but the file is pre-bound as a cup is, so

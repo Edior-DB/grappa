@@ -54,7 +54,7 @@ SERIAL_FIXTURES = frozenset({
     "test_shell_objects", "test_async_cup", "test_async_faults", "test_async_end",
     "test_async_first",
     "test_process_pool",
-    "test_process_sweep",
+    "test_process_sweep", "test_shared",
     "test_repl",
 })
 
@@ -4769,6 +4769,292 @@ def test_repl(root):
     check_session_interrupt(root)
 
 
+SHARED_OTHER_ZIG = """#!/bin/sh
+for word in "$@"; do
+  case $word in */program.zig) echo 'pub const value: c_int = 1;' > "${word%program.zig}token.zig";; esac
+done
+exec zig "$@"
+"""
+
+# Programs that must answer alike interpreted and shared (other fixtures
+# compare the interpreter with standalone programs): the
+# source cups each loads, the program, and its arguments.
+SHARED_PROGRAMS = {
+    "values": ({}, 'Box = Class (v):\n  /v = v.\nBox show = (): "box " + /v string.\n'
+                   'n = 0\nbump = (by:=1): n = n + by.\nbump()\nbump(by=4)\n'
+                   '(n, Box(3) show, (1, 2, 3) map((x): x * x.), ARGV, "a-b" split("-"))\n', ("-I",), ("one", "two words")),
+    "located": ({}, 'a = 1\nf = (x): x nothing(2).\nf(a)\n', (), ()),
+    "in-cup": ({"deep.pn": 'export Break\nBreak = (x):\n  raise("broke " + x string).\n'},
+               'load "deep" as d\n"before" say\nd Break(4)\n', (), ()),
+    "nested": ({"inner.pn": 'export Twice\n"inner runs" say\nTwice = (x): x * 2.\n',
+                "outer.pn": 'load "inner" as i\nexport Four, calls\ncalls = 0\n'
+                            'Four = (x):\n  calls = calls + 1\n  i Twice(i Twice(x))\n.\n'},
+               'load "outer" as o\nload "inner" as i\nload "outer" as again\n'
+               '(o Four(5), i Twice(1), again calls, o calls, o ?Twice, o Hidden)\n', ("-I",), ()),
+    "bare": ({"tools.pn": 'export Shout\n"tools run" say\nShout = (s): s + "!".\nQuiet = 1\n'},
+             'load "tools"\nload "tools"\nload "tools" as t\n(Shout("x"), t Shout("y"), Quiet, t Quiet)\n', ("-I",), ()),
+    "cycle": ({"ca.pn": 'load "cb" as b\n', "cb.pn": 'load "ca" as a\n'}, 'load "ca" as a\n', (), ()),
+    "caught": ({"bad.pn": '"loading" say\nraise("bad cup")\n'},
+               't = (load "bad" as b) catch (e): "caught " + e message.\nt say\nr = (): r().\nx = r() catch (e): e message.\nx\n', ("-I",), ()),
+    "evaluated": ({"lib.pn": 'export N\nN = (): 7.\n'},
+                  'x = "load \'lib\' as l\\nl N()" eval\nx say\nshell printf("p\\n") say\n'.replace("'", "\\\""), (), ()),
+}
+
+
+def test_shared(root):
+    """`build --shared` and `build-cup --shared`: one runtime library, every
+    cup a library of its own."""
+    def put(folder, files):
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, source in files.items():
+            (folder / name).write_text(source)
+
+    def build(*args, ok=True, env=None, mode="build"):
+        result = invoke(mode, "--shared", *args, env=env)
+        assert (result.returncode == 0) == ok, (args, result.returncode, result.stderr)
+        return result
+
+    def run(*command, env=None, **how):
+        return execute(list(command), env=env, text=True, **how)
+
+    def answer(result):
+        return result.returncode, result.stdout, result.stderr
+
+    def stamps(folder):
+        return {path.name: (path.stat().st_ino, path.stat().st_mtime_ns) for path in folder.iterdir()}
+
+    def says(result, expected, status=0):
+        assert result.returncode == status and result.stdout == expected, result
+
+    def fails(program, *pieces):
+        result = run(program)
+        assert result.returncode == 1 and all(piece in result.stderr for piece in pieces), result
+
+    # The first build of the run makes the runtime library, beside grappa.
+    put(root / "first", {"one.pn": '"one" say\n'})
+    build(root / "first/one.pn", "-o", root / "first/one")
+    library = GRAPPA.parent / "libgrappa.so"
+    assert library.exists(), library
+    made = library.stat().st_mtime_ns
+    says(run(root / "first/one"), "one\n")
+    assert (root / "first/one").stat().st_size < 1_000_000 and not (root / "first/grappa-cups").exists()
+
+    for name, (cups, program, flags, words) in SHARED_PROGRAMS.items():
+        folder = root / "programs" / name
+        put(folder, {**cups, "main.pn": program})
+        source = folder / "main.pn"
+        expected = invoke(*flags, source, "--", *words)
+        shared = invoke("build", "--shared", source, "-o", folder / "shared")
+        if name == "cycle":
+            alone = invoke("build", source, "-o", folder / "alone")
+            assert alone.returncode == shared.returncode == 1 and alone.stderr == shared.stderr, (alone, shared)
+            assert "cyclic" in shared.stderr and not (folder / "grappa-cups").exists(), shared
+            continue
+        assert shared.returncode == 0, (name, shared.stderr)
+        result = run(folder / "shared", *flags, "--", *words)
+        assert answer(result) == answer(expected), (name, expected, result)
+        stressed = run(folder / "shared", *flags, "--", *words, env={**os.environ, "GRAPPA_GC_STRESS": "1"})
+        assert answer(stressed) == answer(expected), (name, stressed)
+        if cups:
+            assert sorted(p.suffix for p in (folder / "grappa-cups").iterdir()) == [".cup"] * len(cups), name
+    assert library.stat().st_mtime_ns == made
+
+    # Only what changed is compiled again; two programs share a cup.
+    app = root / "app"
+    put(app, {"shared.pn": 'export V\nV = (): 1.\n', "other.pn": 'export W\nW = (): 2.\n',
+              "a.pn": 'load "shared" as s\nload "other" as o\n(s V(), o W()) say\n',
+              "b.pn": 'load "shared" as s\ns V() say\n'})
+    cups = app / "out/grappa-cups"
+    (app / "out").mkdir()
+    build(app / "a.pn", "-o", app / "out/a")
+    before = stamps(cups)
+    build(app / "b.pn", "-o", app / "out/b")
+    build(app / "a.pn", "-o", app / "out/a")
+    assert stamps(cups) == before, (before, stamps(cups))
+    (app / "other.pn").write_text('export W\nW = (): 3.\n')
+    build(app / "a.pn", "-o", app / "out/a")
+    after = stamps(cups)
+    assert after["shared.cup"] == before["shared.cup"] and after["other.cup"] != before["other.cup"], (before, after)
+    says(run(app / "out/a"), "(1, 3)\n")
+    says(run(app / "out/b"), "1\n")
+
+    # Moved, and reached through a symlink.
+    moved = app / "moved"
+    (app / "out").rename(moved)
+    says(run(moved / "a"), "(1, 3)\n")
+    (app / "link").symlink_to(moved / "a")
+    says(run(app / "link"), "(1, 3)\n")
+
+    # A cup that is missing, damaged, foreign or of another version stops the
+    # program with its location, before the cup's code runs.
+    cup = moved / "grappa-cups/shared.cup"
+    good = cup.read_bytes()
+    size = int.from_bytes(good[-16:-12], "little")
+    fields = good[-16 - size:-16].split(b"\0")
+    old = good[:-16 - size] + b"\0".join([fields[0][:16] + b"1", *fields[1:]])
+    old += len(b"\0".join([fields[0][:16] + b"1", *fields[1:]])).to_bytes(4, "little") + good[-12:]
+    for data, word in ((None, "is missing"), (good[:5000], "damaged"), (b"not a library", "damaged"),
+                       (good[:200] + bytes([good[200] ^ 1]) + good[201:], "damaged"), (old, "another Grappa version")):
+        cup.unlink(missing_ok=True)
+        if data is not None:
+            cup.write_bytes(data)
+        fails(moved / "b", "b.pn:1:", "shared.cup", word)
+        # The next build replaces it, unless nothing says that --shared made it.
+        if data in (good[:5000], b"not a library"):
+            refused = build(app / "b.pn", "-o", moved / "b", ok=False).stderr
+            assert "shared.cup was not made by --shared" in refused and cup.read_bytes() == data, refused
+            cup.unlink()
+        build(app / "b.pn", "-o", moved / "b")
+        says(run(moved / "b"), "1\n")
+
+    # Names: another source in the same folder, one that moved, two in a build.
+    put(root / "clash", {"shared.pn": 'export V\nV = (): 9.\n', "c.pn": 'load "shared" as s\ns V() say\n'})
+    held = stamps(moved / "grappa-cups")
+    refused = build(root / "clash/c.pn", "-o", moved / "c", ok=False).stderr
+    assert str(app / "shared.pn") in refused and str(root / "clash/shared.pn") in refused, refused
+    assert "-o" in refused and "delete" in refused, refused
+    assert stamps(moved / "grappa-cups") == held and not (moved / "c").exists()
+    put(root / "twice/x", {"same.pn": "A = 1\n"})
+    put(root / "twice/y", {"same.pn": "A = 2\n"})
+    put(root / "twice", {"main.pn": 'load "x/same" as a\nload "y/same" as b\n'})
+    refused = build(root / "twice/main.pn", "-o", root / "twice/main", ok=False).stderr
+    assert "x/same.pn" in refused and "y/same.pn" in refused, refused
+    assert not (root / "twice/grappa-cups").exists()
+
+    # Two builds at once, into one folder.
+    both = root / "both"
+    put(both, {"part.pn": 'export P\nP = (): 5.\n', "l.pn": 'load "part" as p\np P() say\n',
+               "r.pn": 'load "part" as p\n(p P() + 1) say\n'})
+    for result in together([functools.partial(invoke, "build", "--shared", both / f"{n}.pn", "-o", both / n) for n in "lr"]):
+        assert result.returncode == 0, result.stderr
+    says(run(both / "l"), "5\n")
+    says(run(both / "r"), "(6)\n")
+    assert [p.name for p in (both / "grappa-cups").iterdir()] == ["part.cup"]
+    assert not list(both.glob(".*")), list(both.glob(".*"))
+
+    # `--ext`, and `build-cup --shared` for a Zig cup, in every host.
+    ext = root / "ext"
+    ext.mkdir()
+    answers = {}
+    for name in ("counter.zig", "async.zig", "driver.pn", "jobs.pn"):
+        shutil.copy(f"examples/extensions/{name}", ext / name)
+    for script, extension, name in (("driver.pn", "counter.zig", "counter"), ("jobs.pn", "async.zig", "async")):
+        out = root / f"ext-{name}"
+        out.mkdir()
+        flags = ("-I",)
+        build("--ext", ext / extension, ext / script, "-o", out / "shared")
+        expected = invoke("run-native", "--ext", ext / extension, *flags, ext / script)
+        assert expected.returncode == 0, expected.stderr
+        answers[name] = answer(expected)
+        for stress in ("0", "1"):
+            got = run(out / "shared", *flags, env={**os.environ, "GRAPPA_GC_STRESS": stress})
+            assert answer(got) == answer(expected), (got, expected)
+        assert [p.name for p in (out / "grappa-cups").iterdir()] == [f"{name}.cup"]
+    hosts = root / "hosts"
+    hosts.mkdir()
+    for script, name in (("driver.pn", "counter"), ("jobs.pn", "async")):
+        shutil.copy(ext / script, hosts / script)
+        build(ext / f"{name}.zig", "-o", hosts / f"{name}.cup", mode="build-cup")
+        assert (hosts / f"{name}.cup").stat().st_size < 1_000_000
+        assert answer(invoke("-I", hosts / script)) == answers[name], name
+        assert answer(invoke("run-native", "-I", hosts / script)) == answers[name], name
+        (hosts / name).mkdir()
+        build(hosts / script, "-o", hosts / name / "shared")
+        kinds = ["shared"]
+        if name == "async":
+            result = invoke("build", hosts / script, "-o", hosts / name / "alone")
+            assert result.returncode == 0, result.stderr
+            kinds.append("alone")
+        for kind in kinds:
+            assert answer(run(hosts / name / kind, "-I")) == answers[name], (name, kind)
+
+    # A compiled cup made from source finds the cups it loads, in every host,
+    # and takes them along into a program.
+    made_cups = root / "made"
+    put(made_cups / "src", {"core.pn": 'export Two\nTwo = 2\n',
+                            "inner.pn": 'load "core" as c\nexport Twice\nTwice = (x): x * c Two.\n',
+                            "outer.pn": 'load "inner" as i\nexport Four\nFour = (x): i Twice(i Twice(x)).\n'})
+    put(made_cups / "use", {"main.pn": 'load "outer" as o\no Four(5) say\n'})
+    build(made_cups / "src/outer.pn", "-o", made_cups / "use/outer.cup", mode="build-cup")
+    main = made_cups / "use/main.pn"
+    says(invoke(main), "20\n")
+    says(invoke("run-native", main), "20\n")
+    (made_cups / "out").mkdir()
+    build(main, "-o", made_cups / "out/shared")
+    result = invoke("build", main, "-o", made_cups / "out/alone")
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in (made_cups / "out/grappa-cups").iterdir()) == ["core.cup", "inner.cup", "outer.cup"]
+    says(run(made_cups / "out/alone"), "20\n")
+    (made_cups / "use").rename(made_cups / "gone")
+    says(run(made_cups / "out/shared"), "20\n")
+
+    # An ordinary compiled cup carries a runtime of its own.
+    put(root / "own", {"m.pn": 'export M\nM = 1\n', "main.pn": 'load "m" as m\n'})
+    result = invoke("build-cup", root / "own/m.pn", "-o", root / "own/m.cup")
+    assert result.returncode == 0, result.stderr
+    assert "build-cup --shared" in build(root / "own/main.pn", "-o", root / "own/main", ok=False).stderr
+
+    # A program and a library of different versions.
+    other = root / "other-zig"
+    other.write_text(SHARED_OTHER_ZIG)
+    other.chmod(0o700)
+    build(root / "first/one.pn", "-o", root / "first/stale", env={**os.environ, "GRAPPA_ZIG": str(other)})
+    result = run(root / "first/stale")
+    assert result.returncode == 1 and result.stdout == "" and "rebuild" in result.stderr, result
+
+    # A folder of grappa that cannot be written: the library goes to the
+    # user's data folder, and the program finds it there.
+    closed = root / "closed"
+    closed.mkdir()
+    shutil.copy(GRAPPA, closed / "grappa")
+    closed.chmod(0o500)
+    data = root / "data"
+    env = {**os.environ, "XDG_DATA_HOME": str(data)}
+    try:
+        result = run(closed / "grappa", "build", "--shared", root / "first/one.pn", "-o", root / "first/closed",
+                     env=env, timeout=COMPILE_LIMIT)
+        assert result.returncode == 0 and "building" in result.stderr, result
+        says(run(root / "first/closed"), "one\n")
+        (data / "grappa/libgrappa.so").rename(data / "grappa/away")
+        result = run(root / "first/closed")
+        assert result.returncode != 0 and "libgrappa.so" in result.stderr, result
+    finally:
+        closed.chmod(0o700)
+
+    # A closed pipe ends the program by signal, and Ctrl-C reaches it and the
+    # command it waits for.
+    signals = root / "signals"
+    put(signals, {"lines.pn": HOSTED_LINES, "waits.pn": '"ready" say\nshell sleep("60")\n'})
+    build(signals / "lines.pn", "-o", signals / "lines")
+    build(signals / "waits.pn", "-o", signals / "waits")
+    with subprocess.Popen([signals / "lines"], stdout=subprocess.PIPE) as proc:
+        try:
+            wait_for_output(proc, proc.stdout.fileno(), b"line\n")
+            proc.stdout.close()
+            assert proc.wait(timeout=20) == -signal.SIGPIPE, proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    with subprocess.Popen([signals / "waits"], stdout=subprocess.PIPE, process_group=0) as proc:
+        try:
+            wait_for_output(proc, proc.stdout.fileno(), b"ready\n")
+            children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+            deadline = time.monotonic() + 8
+            while not children.read_text().split():
+                assert time.monotonic() < deadline, "the command did not start"
+                time.sleep(0.02)
+            child = int(children.read_text().split()[0])
+            os.killpg(proc.pid, signal.SIGINT)
+            assert proc.wait(timeout=8) == -signal.SIGINT, proc.returncode
+            deadline = time.monotonic() + 8
+            while Path(f"/proc/{child}/cmdline").exists() and Path(f"/proc/{child}/cmdline").read_bytes():
+                assert time.monotonic() < deadline, "the command outlived the program"
+                time.sleep(0.02)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -4810,6 +5096,7 @@ FIXTURES = (
     test_process_sweep,
     test_hosted,
     test_repl,
+    test_shared,
 )
 
 
@@ -4914,7 +5201,7 @@ def interrupted(signum, frame):
 # `--changed`: which fixtures a change to a file can affect. The first matching
 # pattern wins; a source file that none matches runs the core set. A `check_`
 # name is one of the shared checks, "book" and "tui" their scripts.
-CORE_SET = ("check_core", "test_hosted", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process",
+CORE_SET = ("check_core", "test_hosted", "test_shared", "test_errors", "test_cups", "test_compat_delete_at", "test_csv_and_process",
             "test_repl")
 PROCESSES = ("test_cli", "test_cli_streaming", "test_cli_pipelines", "test_command_dispatch",
              "test_bash_context", "test_bash_exit_read", "test_process_pool", "test_multi_poll",
@@ -4926,7 +5213,8 @@ AFFECTS = (
     ("tests/book.py", ("book",)),
     ("tests/tui_ncurses.py", ("tui",)),
     ("src/host.zig src/host_api.zig src/hosted/* src/emitter.zig",
-     ("check_core", "test_hosted", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
+     ("check_core", "test_hosted", "test_shared", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
+    ("src/shared_build.zig src/shared_lib.zig src/cup_library.zig", ("check_core", "test_shared", "test_compiled_cups", "tui")),
     ("src/runtime.zig src/interpreter.zig src/frontend.zig src/binder.zig src/main.zig", CORE_SET),
     ("src/repl.zig src/line_editor.zig src/show.zig", ("test_repl",)),
     ("src/relalg.zig src/mixin.zig", ("check_core", "test_mixins")),
@@ -4937,7 +5225,7 @@ AFFECTS = (
     ("src/git_status.zig", ("test_git_status", "test_cli_pipelines")),
     ("src/terminal*.zig src/ncurses.zig", ("check_tui_build", "tui", "test_cli", "test_errors")),
     ("examples/extensions/async.zig examples/extensions/jobs.pn", ("test_async_cup", "test_async_faults", "test_async_end", "test_async_first", "test_repl")),
-    ("examples/extensions/*", ("test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
+    ("examples/extensions/*", ("test_shared", "test_compiled_cups", "test_static_extensions", "test_bare_cup_load")),
     ("examples/cups/*", ("test_cups", "test_compiled_cups", "test_examples")),
     ("examples/*", ("test_examples",)),
     ("site/*", ("test_site", "test_site_generator")),
@@ -4945,7 +5233,7 @@ AFFECTS = (
 # Which of the two Zig test roots a source file belongs to; any other source
 # is part of the runtime.
 BINDER_SOURCES = ("src/binder.zig", "src/frontend.zig", "src/syntax.zig")
-NOT_UNIT_TESTED = ("src/main.zig", "src/host.zig", "src/host_api.zig", "src/hosted/runtime.zig",
+NOT_UNIT_TESTED = ("src/main.zig", "src/shared_build.zig", "src/shared_lib.zig", "src/host.zig", "src/host_api.zig", "src/hosted/runtime.zig",
                    "src/hosted/cli.zig", "src/hosted/terminal.zig", "src/emitter.zig", "src/interpreter.zig", "src/repl.zig")
 # Source files with unit tests of their own.
 OWN_TESTS = ("src/line_editor.zig", "src/show.zig")
@@ -5040,8 +5328,10 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="grappa-tests.") as directory:
         os.environ["GRAPPA_TEST_RUN"] = directory
-        for name in ("core", "main", "cache", "tmp"):
+        for name in ("core", "main", "cache", "tmp", "data"):
             (Path(directory) / name).mkdir()
+        # Nothing of a test goes into the user's data folder.
+        os.environ["XDG_DATA_HOME"] = str(Path(directory) / "data")
         parts = [part for part in FILTER.split(",") if part]
         selected = [fixture for fixture in FIXTURES
                     if (not parts or any(part in fixture.__name__ for part in parts))

@@ -58,6 +58,15 @@ Landed on top of it:
 - **`first(...)` and `timeout(ms, job)`.** Handles, so they combine under
   `await`. `first` only watches; `timeout` cancels its job (R.10).
 
+- **`build --shared` and `build-cup --shared`.** A small executable over
+  `libgrappa.so`, with every cup a library in `grappa-cups/`; standalone
+  `build` stays the default. `src/shared_build.zig` (steps),
+  `src/cup_library.zig` (trailer, checks, loading), `src/shared_lib.zig`.
+  Fixture `test_shared`. Linux only so far.
+- **Editors.** `editors/vscode` and `editors/vim`, plain folders;
+  `make test-editors` compares their colours with the lexer. It is not part
+  of `make test`.
+
 - **`run-native` compiles only the script** (`src/host.zig`,
   `src/host_api.zig`, `src/hosted/`): the library is loaded into the running
   `grappa`, which is its runtime. A one-line script takes 0.3 s instead of
@@ -74,8 +83,7 @@ Landed on top of it:
   Ctrl-Z and `fg`, the terminal after an abort, Ctrl-C against a command
   that ignores it.
 
-Next: `build --shared` with cups as separate libraries, the editor folders,
-then `grappa install`.
+Next: `grappa install` (planned, not started).
 
 Open for the cup: a `pause` without its own stack, a book chapter. A failed direct `p wait` is not recorded
 on the process, as an awaited one is. The full

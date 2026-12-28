@@ -6,6 +6,8 @@ const core = @import("host/runtime.zig");
 const host_cli = @import("host/cli.zig");
 const api = @import("host/host_api.zig");
 
+pub const cup_library = core.cup_library;
+pub const Library = cup_library.Library;
 pub const Context = core.Context;
 pub const Env = core.Env;
 pub const Frame = core.Frame;
@@ -197,6 +199,14 @@ pub inline fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
 pub inline fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
     return forward(.loadStaticCup, .{ ctx, name });
 }
+pub inline fn loadLibrary(ctx: *Context, anchor: ?*const anyopaque, file: []const u8, key: []const u8, how: cup_library.How) Failure!Value {
+    return forward(.loadLibrary, .{ ctx, anchor, file, key, how });
+}
+/// A `--shared` load: the library is looked for from the image this is in.
+pub inline fn loadCup(ctx: *Context, file: []const u8, key: []const u8, how: cup_library.How) Failure!Value {
+    const executable = @hasDecl(@import("root"), "grappa_executable");
+    return loadLibrary(ctx, if (executable) null else @ptrCast(&table), file, key, how);
+}
 pub inline fn mergeCup(ctx: *Context, cup: Value) Failure!void {
     return forward(.mergeCup, .{ ctx, cup });
 }
@@ -244,7 +254,7 @@ pub inline fn commandResult(ctx: *Context, pid: std.posix.pid_t, exit_code: ?u8,
 }
 
 fn unavailable(comptime name: []const u8) noreturn {
-    @compileError("rt." ++ name ++ " is not available under run-native; use grappa build");
+    @compileError("rt." ++ name ++ " is not available under run-native or --shared; use grappa build");
 }
 pub const entry = unavailable("entry");
 pub const entryCode = unavailable("entryCode");

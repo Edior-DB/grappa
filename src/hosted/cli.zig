@@ -26,7 +26,7 @@ pub inline fn stopStarted(ctx: *rt.Context, starter: u64) void {
 }
 
 fn unavailable(comptime name: []const u8) noreturn {
-    @compileError("cli." ++ name ++ " is not available to an extension under run-native; use grappa build");
+    @compileError("cli." ++ name ++ " is not available to an extension under run-native or --shared; use grappa build");
 }
 pub const newClient = unavailable("newClient");
 pub const extend = unavailable("extend");

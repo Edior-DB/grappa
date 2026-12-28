@@ -12,7 +12,8 @@ gate.
 
 | Route | Built by | Loaded by | Boundary |
 | --- | --- | --- | --- |
-| **dynamic** | `grappa build-cup counter.zig -o counter.cup` | `load "counter" as c` | `dlopen`; the cup exports `grappa_cup_abi` and `grappa_cup_init` |
+| **shared** | `grappa build-cup --shared counter.zig -o counter.cup` | `load "counter" as c` | `dlopen`; the host's runtime is handed to the cup |
+| **dynamic** | `zig build-lib`, see Building | `load "counter" as c` | `dlopen`; the cup exports `grappa_cup_abi` and `grappa_cup_init` |
 | **static** | `grappa build driver.pn --ext counter.zig -o driver` | linked into the executable | in-process; the cup exports `grappa_ext_register` |
 
 The dynamic route is a real ELF shared object (`-dynamic` is mandatory:
@@ -29,6 +30,16 @@ other runtime sources only `runtime.zig`, `cli.zig` and `terminal.zig`
 (without `run`) can be imported. A `Code` given to `makeClosure`, `runBare`
 or `runCup` must be known at compile time. Using what is missing is a compile
 error that names it; `build` has all of it.
+
+## The shared route
+
+`build-cup --shared X.zig` compiles the cup against the runtime of whatever
+loads it, so it is a few tens of kilobytes and holds no second runtime. It
+loads in the interpreter, `run-native`, `--shared` programs and standalone
+programs. The source is one file, exporting `grappa_cup_abi` and
+`grappa_cup_init`; it may import `runtime.zig`, `cli.zig` and `terminal.zig`
+only, with the limits described above for `run-native`. `build --shared --ext`
+makes the same kind of library from `grappa_ext_register`.
 
 ## The ABI token
 
@@ -158,8 +169,8 @@ Not API: `Object.Payload` internals beyond those helpers,
 ## Building
 
 ```sh
-# dynamic: the cup carries the runtime's ABI token
-build/grappa build-cup examples/extensions/counter.zig -o counter.cup
+# shared: the cup uses its host's runtime
+build/grappa build-cup --shared examples/extensions/counter.zig -o counter.cup
 
 # static: linked into one executable
 build/grappa build examples/extensions/driver.pn \

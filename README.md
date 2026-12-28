@@ -57,6 +57,26 @@ suite: run `make test` before a push.
 
 `run-native` compiles only the script, as a temporary library, and runs it inside `grappa`, which is its runtime. `build` saves a native executable, and `emit` prints the generated Zig. Set `GRAPPA_ZIG` to use a different compiler path for `run-native` and `build`; for `run-native` it must be the Zig version that built `grappa`.
 
+### Small executables with a shared runtime
+
+`build` makes a standalone executable and is unaffected by what follows.
+
+```sh
+grappa build --shared report.pn -o report
+grappa build-cup --shared stats.pn -o stats.cup   # or stats.zig
+make shared                                      # or: grappa build --shared
+```
+
+`build --shared` makes a small executable that uses `libgrappa.so`, the runtime, one per Grappa version. The library is looked for beside `grappa`, then in `${XDG_DATA_HOME:-~/.local/share}/grappa/`; when neither is current it is built at first use (beside `grappa` if that folder is writable). The program looks for it in the folder it was linked against, then in its own folder. Without it the system loader reports that `libgrappa.so` cannot be opened; with a library of another version the program asks to be rebuilt before running any of its code.
+
+Every cup the program loads by a literal name, directly or through another cup, is a library of its own in `grappa-cups/` beside the program (`NAME.cup`, or `NAME.bare.cup` when first loaded bare). The program finds that folder from its real location, so both may be moved together and the program may be symlinked. `--ext` extensions become cups there too. A rebuild compiles only the cups that changed, and programs built into one folder share them.
+
+- A build refuses to replace a cup made from a different source, or to use one name for two. Build into another folder with `-o`; if the source merely moved, delete the old library.
+- A program uses the cup it finds: it does not check source files. A missing, damaged or other-version cup is an error at the `load` that needs it.
+- Cups are shared by name and source, not by program: rebuilding one program updates the cup for every program in the folder.
+- A cup made by plain `build-cup` carries a runtime of its own, so a `--shared` build refuses it. A `build-cup --shared` cup loads in the interpreter, `run-native`, `--shared` and standalone programs, each of which hands it its own runtime. The cups it loads are written to `grappa-cups/` beside it, and a `--shared` build takes them along.
+- The restrictions on extensions under `run-native` apply (see [ZIG-CUPS.md](ZIG-CUPS.md)).
+
 Set `GRAPPA_GC_STRESS=1` to collect garbage at every opportunity, in both modes. It changes no result; use it when testing a cup or a runtime change, because a value that native code forgot to root then fails at once.
 
 Both modes share classes, metaclasses, messages, object paths, closures, collections, file I/O, object pipelines, and the garbage collector. In the interpreter, `eval` accepts computed strings and `load` accepts computed `.pn` paths. Native compilation embeds literal source imports and literal string `eval`. Open compatibility work is continuations (parked; see `NEXT_SESSION.md`); two library differences are frozen by decision — collections compare by identity and a table keeps its keys in insertion order.

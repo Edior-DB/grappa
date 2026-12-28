@@ -118,6 +118,84 @@ pub fn generateHosted(a: Allocator, tree: *Node, path: []const u8, diagnostic: *
     return program.out.bytes.items;
 }
 
+/// One source cup of a `--shared` build, to be compiled into a library.
+pub const Unit = struct {
+    file: []const u8,
+    source: []const u8,
+    bare: bool,
+    text: []const u8 = "",
+    deps: []const []const u8 = &.{},
+};
+
+/// What `--shared` builds besides the root: a unit for every source cup, and
+/// the compiled cups found on disk.
+pub const Shared = struct {
+    units: std.ArrayList(Unit) = .empty,
+    prebuilt: std.ArrayList([]const u8) = .empty,
+    /// The files the unit now being emitted loads.
+    deps: std.ArrayList([]const u8) = .empty,
+    /// Source path to library file; the first load's kind holds, as elsewhere.
+    files: std.StringHashMapUnmanaged([]const u8) = .empty,
+};
+
+const shared_header = "const std = @import(\"std\");\nconst rt = @import(\"runtime.zig\");\npub const panic = rt.panic;\npub const grappa_hosted = true;\n";
+
+fn writeLibrary(program: *Program, body: []const u8, meta: []const u8, register: []const u8) front.Error!void {
+    try program.out.print(
+        "const grappa_meta: rt.UnitMeta = {s};\n" ++
+            "const grappa_value: rt.Library = .{{ .abi = rt.abi_token, .compiler = @import(\"builtin\").zig_version_string, .layout = rt.layout, .bind = rt.bind, .body = {s}, .meta = &grappa_meta, .register = {s} }};\n" ++
+            "export fn grappa_library() *const rt.Library {{\nreturn &grappa_value;\n}}\n",
+        .{ meta, body, register },
+    );
+}
+
+/// The library root for an extension's source, imported as `ext_{index}.zig`:
+/// an `--ext` one registers itself, a `build-cup` one has its own exports.
+pub fn generateExtension(a: Allocator, index: usize, name: []const u8, compiled: bool) front.Error![]const u8 {
+    var program: Program = .{ .a = a, .out = .{ .a = a }, .diagnostic = undefined, .loader = undefined, .path = "" };
+    try program.out.append(shared_header);
+    try program.out.print("const ext = @import(\"ext_{d}.zig\");\n", .{index});
+    if (compiled) {
+        try program.out.append("comptime { _ = &ext.grappa_cup_abi; _ = &ext.grappa_cup_init; }\n");
+        try writeLibrary(&program, "null", ".{}", "null");
+    } else {
+        try program.out.append("const registered = rt.staticCup(");
+        try program.out.string(name);
+        try program.out.append(", ext.grappa_ext_register);\n");
+        try writeLibrary(&program, "null", ".{}", "registered.register");
+    }
+    return program.out.bytes.items;
+}
+
+/// Emit the root of `build --shared` (a C `main` over `libgrappa.so`) or of
+/// `build-cup --shared` (a cup any runtime can load), collecting in `shared`
+/// what the root loads.
+pub fn generateShared(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader, statics: []const []const u8, cup: bool, shared: *Shared) front.Error![]const u8 {
+    var program: Program = .{ .a = a, .out = .{ .a = a }, .diagnostic = diagnostic, .loader = loader, .path = path, .statics = statics, .shared = shared };
+    try program.out.append(shared_header);
+    const root_unit = try binder.bind(a, path, tree, if (cup) .cup else .program, diagnostic, null);
+    const entry = try program.function(&root_unit, root_unit.root);
+    if (cup) {
+        try program.cupExports(&root_unit, entry);
+        try writeLibrary(&program, "null", ".{}", "null");
+    } else {
+        try program.out.append("pub const grappa_executable = true;\nconst grappa_source = ");
+        try program.out.string(path);
+        try program.out.print(
+            ";\nconst grappa_value: rt.Program = .{{ .abi = rt.abi_token, .compiler = @import(\"builtin\").zig_version_string, .layout = rt.layout, .bind = rt.bind, .body = rt.external(fn_{d}), .source = grappa_source, .source_len = grappa_source.len, .cups = &.{{}}, .cup_count = 0 }};\n",
+            .{entry},
+        );
+        try program.out.append(
+            \\extern fn grappa_main(*const rt.Program, c_int, [*][*:0]u8, [*:null]?[*:0]u8) c_int;
+            \\export fn main(argc: c_int, argv: [*][*:0]u8, envp: [*:null]?[*:0]u8) c_int {
+            \\    return grappa_main(&grappa_value, argc, argv, envp);
+            \\}
+            \\
+        );
+    }
+    return program.out.bytes.items;
+}
+
 /// Emit a compiled cup: the same function shapes as `generate` with the root
 /// unit bound as a cup, plus the two C-ABI exports the loader requires.
 pub fn generateCup(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader) front.Error![]const u8 {
@@ -125,25 +203,7 @@ pub fn generateCup(a: Allocator, tree: *Node, path: []const u8, diagnostic: *fro
     try program.out.append("const std = @import(\"std\");\nconst rt = @import(\"runtime.zig\");\n");
     const root_unit = try binder.bind(a, path, tree, .cup, diagnostic, null);
     const entry = try program.function(&root_unit, root_unit.root);
-    try program.out.append("pub export fn grappa_cup_abi() c_int { return @bitCast(rt.abi_token); }\n");
-    try program.out.append("pub export fn grappa_cup_init(ctx: *rt.Context) c_int {\n");
-    try program.out.append("    cupInit(ctx) catch |err| return rt.status(err);\n");
-    try program.out.append("    return 0;\n");
-    try program.out.append("}\n");
-    try program.out.append("fn cupInit(ctx: *rt.Context) rt.Failure!void {\n");
-    if (root_unit.top_locals.count() != 0) {
-        try program.out.append("    try rt.cupSetLocals(ctx, ");
-        try program.writeLocals(&program.out, &root_unit);
-        try program.out.append(");\n");
-    }
-    try program.out.print("    const result = try fn_{d}(ctx, null, ctx.lobby, &.{{}});\n", .{entry});
-    try program.out.append("    rt.discard(result);\n");
-    if (root_unit.exports) |names| {
-        try program.out.append("    try rt.cupRestrictExports(ctx, ");
-        try program.writeNames(&program.out, names);
-        try program.out.append(");\n");
-    }
-    try program.out.append("}\n");
+    try program.cupExports(&root_unit, entry);
     return program.out.bytes.items;
 }
 
@@ -154,11 +214,35 @@ const Program = struct {
     loader: front.Loader,
     path: []const u8,
     statics: []const []const u8 = &.{},
+    shared: ?*Shared = null,
     modules: std.StringHashMapUnmanaged(usize) = .empty,
     metas: std.StringHashMapUnmanaged([]const u8) = .empty,
     functions: usize = 0,
     eval_depth: usize = 0,
     module_depth: usize = 0,
+
+    /// The exports the compiled-cup loader requires.
+    fn cupExports(p: *Program, root_unit: *const binder.BoundUnit, entry: usize) front.Error!void {
+        try p.out.append("pub export fn grappa_cup_abi() c_int { return @bitCast(rt.abi_token); }\n");
+        try p.out.append("pub export fn grappa_cup_init(ctx: *rt.Context) c_int {\n");
+        try p.out.append("    cupInit(ctx) catch |err| return rt.status(err);\n");
+        try p.out.append("    return 0;\n");
+        try p.out.append("}\n");
+        try p.out.append("fn cupInit(ctx: *rt.Context) rt.Failure!void {\n");
+        if (root_unit.top_locals.count() != 0) {
+            try p.out.append("    try rt.cupSetLocals(ctx, ");
+            try p.writeLocals(&p.out, root_unit);
+            try p.out.append(");\n");
+        }
+        try p.out.print("    const result = try fn_{d}(ctx, null, ctx.lobby, &.{{}});\n", .{entry});
+        try p.out.append("    rt.discard(result);\n");
+        if (root_unit.exports) |names| {
+            try p.out.append("    try rt.cupRestrictExports(ctx, ");
+            try p.writeNames(&p.out, names);
+            try p.out.append(");\n");
+        }
+        try p.out.append("}\n");
+    }
 
     fn fail(p: *Program, node: *Node, message: []const u8) front.Error {
         p.diagnostic.* = .{ .loc = node.loc, .message = message, .source = p.path };
@@ -223,8 +307,28 @@ const Program = struct {
             return err;
         };
         const sub_unit = try binder.bind(p.a, src.path, tree, kind, p.diagnostic, null);
+        // Under `--shared` the unit's functions go to a text of its own.
+        const outer_out = p.out;
+        const outer_functions = p.functions;
+        var outer_deps: std.ArrayList([]const u8) = .empty;
+        if (p.shared) |shared| {
+            p.out = .{ .a = p.a };
+            p.functions = 0;
+            outer_deps = shared.deps;
+            shared.deps = .empty;
+            try p.out.append(shared_header);
+        }
         const id = try p.function(&sub_unit, sub_unit.root);
         const meta = try p.unitMeta(&sub_unit);
+        if (p.shared) |shared| {
+            const file = try std.fmt.allocPrint(p.a, "{s}{s}.cup", .{ std.fs.path.stem(src.path), if (kind == .bare_load) ".bare" else "" });
+            try writeLibrary(p, try std.fmt.allocPrint(p.a, "rt.external(fn_{d})", .{id}), meta, "null");
+            try shared.units.append(p.a, .{ .file = file, .source = src.path, .bare = kind == .bare_load, .text = p.out.bytes.items, .deps = shared.deps.items });
+            try shared.files.put(p.a, src.path, file);
+            p.out = outer_out;
+            p.functions = outer_functions;
+            shared.deps = outer_deps;
+        }
         try p.modules.put(p.a, src.path, id);
         try p.metas.put(p.a, src.path, meta);
         return .{ .id = id, .meta = meta };
@@ -686,9 +790,7 @@ const Function = struct {
                 if (item.path.data == .string and isStaticName(f.program.statics, item.path.data.string)) {
                     // Static registry wins over every file-based resolution.
                     try f.site(node);
-                    try f.out.print("r[{d}] = try rt.loadStaticCup(ctx, ", .{result});
-                    try f.out.string(item.path.data.string);
-                    try f.out.append(");\n");
+                    try f.staticLoad(result, item.path.data.string);
                 } else if (blk: {
                     const path = if (loader.cup) |cup|
                         try cup(loader.context, f.program.a, f.program.path, item.path.data.string)
@@ -697,17 +799,11 @@ const Function = struct {
                     break :blk path;
                 }) |path| {
                     try f.site(node);
-                    try f.out.print("r[{d}] = try rt.loadCompiledCup(ctx, ", .{result});
-                    try f.out.string(path);
-                    try f.out.append(");\n");
+                    try f.compiledLoad(result, path);
                 } else if (try loader.load(loader.context, f.program.a, f.program.path, item.path.data.string)) |source| {
                     const module = try f.program.module(source, node, .cup);
                     try f.site(node);
-                    try f.out.print("r[{d}] = try rt.runCup(ctx, .{{ .native = fn_{d} }}, ", .{ result, module.id });
-                    try f.out.string(source.path);
-                    try f.out.append(", ");
-                    try f.out.append(module.meta);
-                    try f.out.append(");\n");
+                    try f.sourceLoad(result, source, module, "cup");
                 } else {
                     // An unresolved literal path behaves like a bare load the
                     // compiler cannot embed: the runtime `load` send produces
@@ -727,6 +823,44 @@ const Function = struct {
             .@"export" => try out.print("r[{d}] = .nil;\n", .{result}),
         }
         return result;
+    }
+
+    /// `--shared`: the load of the library `file`.
+    fn sharedLoad(f: *Function, result: usize, file: []const u8, key: []const u8, how: []const u8) front.Error!void {
+        try f.program.shared.?.deps.append(f.program.a, file);
+        try f.out.print("r[{d}] = try rt.loadCup(ctx, ", .{result});
+        try f.out.string(file);
+        try f.out.append(", ");
+        try f.out.string(key);
+        try f.out.print(", .{s});\n", .{how});
+    }
+
+    fn staticLoad(f: *Function, result: usize, name: []const u8) front.Error!void {
+        if (f.program.shared != null)
+            return f.sharedLoad(result, try std.mem.concat(f.program.a, u8, &.{ name, ".cup" }), name, "extension");
+        try f.out.print("r[{d}] = try rt.loadStaticCup(ctx, ", .{result});
+        try f.out.string(name);
+        try f.out.append(");\n");
+    }
+
+    fn compiledLoad(f: *Function, result: usize, path: []const u8) front.Error!void {
+        if (f.program.shared) |shared| {
+            try shared.prebuilt.append(f.program.a, path);
+            return f.sharedLoad(result, std.fs.path.basename(path), "", "compiled");
+        }
+        try f.out.print("r[{d}] = try rt.loadCompiledCup(ctx, ", .{result});
+        try f.out.string(path);
+        try f.out.append(");\n");
+    }
+
+    /// The load of a source unit, `bare` or `as` by the site.
+    fn sourceLoad(f: *Function, result: usize, source: front.Source, module: ModuleRef, how: []const u8) front.Error!void {
+        if (f.program.shared) |shared| return f.sharedLoad(result, shared.files.get(source.path).?, source.path, how);
+        try f.out.print("r[{d}] = try rt.run{s}(ctx, .{{ .native = fn_{d} }}, ", .{ result, if (std.mem.eql(u8, how, "bare")) "Bare" else "Cup", module.id });
+        try f.out.string(source.path);
+        try f.out.append(", ");
+        try f.out.append(module.meta);
+        try f.out.append(");\n");
     }
 
     fn operatorOperand(f: *Function, node: *Node) front.Error!usize {
@@ -810,9 +944,7 @@ const Function = struct {
                 if (isStaticName(f.program.statics, args[0].data.string)) {
                     // Static registry wins over every file-based resolution.
                     try f.site(node);
-                    try f.out.print("r[{d}] = try rt.loadStaticCup(ctx, ", .{result});
-                    try f.out.string(args[0].data.string);
-                    try f.out.append(");\n");
+                    try f.staticLoad(result, args[0].data.string);
                     // A bare load keeps the classic merge-into-lobby behavior
                     // (BOOK.md §17); the `load ... as` form above merges nothing.
                     try f.out.print("try rt.mergeCup(ctx, r[{d}]);\n", .{result});
@@ -822,9 +954,7 @@ const Function = struct {
                 if (loader.cup) |cup| {
                     if (try cup(loader.context, f.program.a, f.program.path, args[0].data.string)) |path| {
                         try f.site(node);
-                        try f.out.print("r[{d}] = try rt.loadCompiledCup(ctx, ", .{result});
-                        try f.out.string(path);
-                        try f.out.append(");\n");
+                        try f.compiledLoad(result, path);
                         try f.out.print("try rt.mergeCup(ctx, r[{d}]);\n", .{result});
                         return;
                     }
@@ -832,11 +962,7 @@ const Function = struct {
                 if (try loader.load(loader.context, f.program.a, f.program.path, args[0].data.string)) |source| {
                     const module = try f.program.module(source, node, .bare_load);
                     try f.site(node);
-                    try f.out.print("r[{d}] = try rt.runBare(ctx, .{{ .native = fn_{d} }}, ", .{ result, module.id });
-                    try f.out.string(source.path);
-                    try f.out.append(", ");
-                    try f.out.append(module.meta);
-                    try f.out.append(");\n");
+                    try f.sourceLoad(result, source, module, "bare");
                     return;
                 }
             };

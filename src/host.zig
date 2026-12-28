@@ -42,7 +42,7 @@ fn entryFor(comptime op: api.Op) api.Entry {
     }.run;
 }
 
-const table: api.Table = blk: {
+pub const table: api.Table = blk: {
     var entries: api.Table = undefined;
     for (std.enums.values(api.Op)) |op| entries[@backingInt(op)] = entryFor(op);
     break :blk entries;
