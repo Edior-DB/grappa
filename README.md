@@ -68,6 +68,10 @@ This prints `((region=north, total=12), (region=south, total=2))`. A single tabl
 
 Relation results carry `relalg` so they can be used in another operation. On an extended receiver, `filter`, `join`, and `count` use their relational meanings. Filtering, projection, and joins preserve duplicates. Joins emit left rows in input order and matching right rows in right input order. Grouped results follow first-seen key order. The first implementation materializes rows and uses pairwise comparisons for joins and set membership.
 
+## Mixins
+
+`Mixin(requires=("area", "label"))` makes a mixin. Define methods on it as on a class, and apply it with `Square extend Describable`. `extend` first checks that the class answers every required message and otherwise fails, naming the missing ones and changing nothing. The check looks at names only, not arities, and happens when `extend` runs. Methods resolve from the class's own members, then its mixins latest first, then its parent. A class's own method also wins over a `relalg` operation on its instances. See [the Book](BOOK.md#8-classes) and [plans/mixins.md](plans/mixins.md).
+
 ## Object pipelines
 
 `|` connects a value or cursor to left-to-right stages. `where(block)` passes through the original object on a true result. `map(block)` emits one value per input, including `nil`. `flatmap(block)` emits the values from a cursor returned by the block. `take(n)` stops after at most `n` values. `collect` returns a tuple and `count` returns the number of values. Both consume the cursor.

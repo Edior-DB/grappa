@@ -425,6 +425,57 @@ is `7`. User-defined classes opt into relational methods with
 `extend relalg` ([§10](#10-relational-algebra)); mixins like `systemCLI`
 attach whole interfaces ([§15](#15-running-commands)).
 
+### Mixins
+
+`Mixin` makes a set of methods that any class can take on with `extend`.
+`requires` names the messages the class must already answer:
+
+```grappa
+Describable = Mixin(requires=("area", "label"))
+Describable describe = (): (self label) + ": " + (self area string).
+Square = Class (side): /side = side.
+Square area = (): /side * /side.
+Square label = (): "square".
+Square extend Describable
+Square(3) describe
+```
+
+is `square: 9`. A class that lacks a required message is refused and left
+as it was, and the failure names everything that is missing:
+
+```grappa
+Describable = Mixin(requires=("area", "label"))
+Point = Class (x): /x = x.
+(Point extend Describable) catch (err): err /message string.
+```
+
+is `Describable requires: area, label`. A requirement is met by a method of
+the class or of a parent, by a mixin applied earlier, by a relational
+operation on a `relalg` class, or by a builtin that instances support;
+globals never count. Only names are checked, not arities, and only at the
+moment `extend` runs.
+
+A class's own method wins over a mixin's, a later mixin over an earlier
+one, and a class's mixins over its parent. This also holds against
+`relalg`: a `count` defined by a class answers for its instances, while
+`count` on a tuple stays relational. Instances made before `extend` see the
+new methods, as do methods added to the mixin afterwards:
+
+```grappa
+Greets = Mixin()
+Greets greet = (): "mixin".
+Polite = Mixin()
+Polite greet = (): "later mixin".
+Guest = Class (name): /name = name.
+early = Guest("ann")
+Guest extend Greets
+Guest extend Polite
+(early greet, early is(Greets))
+```
+
+is `(later mixin, true)`. Only a class made with `Class` can take a mixin,
+and a mixin can be neither called nor used as a parent.
+
 ## 9. Object pipelines
 
 `|` connects a source to left-to-right stages over real objects:

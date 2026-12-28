@@ -19,14 +19,14 @@ const methods = std.StaticStringMap(Operation).initComptime(.{
 pub fn canExtend(ctx: *Context, value: Value) bool {
     if (rt.is(value, .collection)) return true;
     if (rt.is(value, .instance)) return !rt.equal(value, ctx.lobby);
-    if (!rt.is(value, .class) or value.object.payload.class.is_meta) return false;
+    if (!rt.is(value, .class) or value.object.payload.class.is_meta or rt.isMixin(value)) return false;
     for (ctx.kinds) |builtin| if (rt.equal(value, builtin)) return false;
     return true;
 }
 
 pub fn extend(ctx: *Context, value: Value, args: []const rt.Argument) Failure!Value {
     if (args.len != 1 or args[0].name != null or !rt.is(args[0].value, .relational_mixin))
-        return ctx.fail("extend expects the relalg mixin");
+        return ctx.fail("extend expects a mixin");
     if (!canExtend(ctx, value)) return ctx.fail("relalg requires a record, a tuple of records, or a record declaration");
     if (!rt.is(value, .class)) {
         var arena = std.heap.ArenaAllocator.init(ctx.a);

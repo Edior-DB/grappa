@@ -3,6 +3,7 @@ const std = @import("std");
 const terminal = @import("terminal.zig");
 const relalg = @import("relalg.zig");
 const cli = @import("cli.zig");
+const mixins = @import("mixin.zig");
 const command_pool = @import("command_pool.zig");
 const git_status = @import("git_status.zig");
 const directory = @import("directory.zig");
@@ -37,6 +38,7 @@ fn computeAbiToken() u32 {
         "terminal.zig",
         "ncurses.zig",
         "relalg.zig",
+        "mixin.zig",
         "pipeline.zig",
         "directory.zig",
         "cli.zig",
@@ -142,6 +144,10 @@ const Klass = struct {
     is_meta: bool = false,
     members: std.StringHashMapUnmanaged(Value) = .empty,
     owned_names: List([]u8) = .empty,
+    /// Mixins applied by `extend`, oldest first (plans/mixins.md).
+    mixins: List(Value) = .empty,
+    /// Non-null marks this object as a mixin.
+    requires: ?[]Value = null,
 };
 const Instance = struct { type: Value, fields: std.StringHashMapUnmanaged(Value) = .empty };
 const Closure = struct { code: Code, parent: *Env, params: []Parameter };
@@ -509,6 +515,8 @@ pub const Context = struct {
                     ctx.mark(k.constructor);
                     ctx.mark(k.meta);
                     ctx.markMap(&k.members);
+                    for (k.mixins.items) |item_| ctx.mark(item_);
+                    if (k.requires) |names| for (names) |name| ctx.mark(name);
                 },
                 .instance => |*instance| {
                     ctx.mark(instance.type);
@@ -577,6 +585,8 @@ pub const Context = struct {
                 k.members.deinit(ctx.a);
                 for (k.owned_names.items) |name| ctx.a.free(name);
                 k.owned_names.deinit(ctx.a);
+                k.mixins.deinit(ctx.a);
+                if (k.requires) |names| ctx.a.free(names);
             },
             .instance => |*inst| inst.fields.deinit(ctx.a),
             // A cup owns its globals map unless it wraps a bare load, in which
@@ -1161,6 +1171,7 @@ pub fn makeClosure(ctx: *Context, code: Code, env: *Env, params: []const Paramet
 }
 
 pub fn class(ctx: *Context, parent: Value, constructor: Value) Failure!Value {
+    if (isMixin(parent)) return ctx.fail("a mixin cannot be a parent class");
     // A parentless class takes the `Class` kind's own object, so the
     // identifier `Class` and `Class …` yield the same class and
     // `x is(Class)` compares like with like.
@@ -1171,6 +1182,10 @@ pub fn class(ctx: *Context, parent: Value, constructor: Value) Failure!Value {
 
 pub fn is(value: Value, comptime tag: std.meta.Tag(Object.Payload)) bool {
     return value == .object and value.object.payload == tag;
+}
+
+pub fn isMixin(value: Value) bool {
+    return is(value, .class) and value.object.payload.class.requires != null;
 }
 
 pub fn text(value: Value) ?[]const u8 {
@@ -1222,7 +1237,7 @@ fn kindOf(value: Value) Kind {
             .cursor => .Cursor,
             .collection => |c| if (c.table) .Table else .Tuple,
             .closure, .bound => .Function,
-            .class => .Class,
+            .class => |k| if (k.requires == null) .Class else .Mixin,
             .instance, .cup => .Object,
             .lick => .Lick,
             .tui => .TUI,
@@ -1913,13 +1928,28 @@ pub fn binary(ctx: *Context, op: Op, a: Value, b: Value) Failure!Value {
 
 fn lookupMethod(ctx: *Context, receiver: Value, name: []const u8) ?Value {
     if (name.len == 0) return null;
-    var current = if (is(receiver, .class)) blk: {
+    const current = if (is(receiver, .class)) blk: {
         const info = &receiver.object.payload.class;
-        break :blk if (info.meta != .nil) info.meta else ctx.kinds[@backingInt(Kind.VTable)];
+        const fallback: Kind = if (info.requires == null) .VTable else .Mixin;
+        break :blk if (info.meta != .nil) info.meta else ctx.kinds[@backingInt(fallback)];
     } else kindValue(ctx, receiver);
+    return chainMethod(current, name, null);
+}
+
+/// The member `name` of a class chain: each class's own members, then its
+/// mixins latest first, then its parent. `skip` leaves one mixin out.
+pub fn chainMethod(start: Value, name: []const u8, skip: ?*Object) ?Value {
+    var current = start;
     while (is(current, .class)) {
         const info = &current.object.payload.class;
         if (info.members.get(name)) |method| return method;
+        var index = info.mixins.items.len;
+        while (index > 0) {
+            index -= 1;
+            const mixin = info.mixins.items[index].object;
+            if (mixin == skip) continue;
+            if (mixin.payload.class.members.get(name)) |method| return method;
+        }
         current = info.parent;
     }
     return null;
@@ -1935,6 +1965,8 @@ pub fn call(ctx: *Context, callable: Value, receiver: Value, arguments: []const 
         return call(ctx, bound.callable, bound.receiver, arguments);
     }
     if (is(callable, .class)) {
+        if (isMixin(callable)) return ctx.fail("a mixin cannot be instantiated");
+        if (equal(callable, ctx.kinds[@backingInt(Kind.Mixin)])) return mixins.create(ctx, arguments);
         if (equal(callable, ctx.kinds[@backingInt(Kind.File)])) return openFile(ctx, arguments);
         if (equal(callable, ctx.kinds[@backingInt(Kind.CLI)])) return cli.newClient(ctx, arguments);
         if (equal(callable, ctx.kinds[@backingInt(Kind.Command)])) return cli.newCommand(ctx, arguments);
@@ -2202,6 +2234,11 @@ fn supports(ctx: *Context, receiver: Value, op: Builtin) bool {
     };
 }
 
+/// Whether `name` is a builtin that `receiver` itself supports.
+pub fn supportsName(ctx: *Context, receiver: Value, name: []const u8) bool {
+    return if (builtin_names.get(name)) |op| supports(ctx, receiver, op) else false;
+}
+
 /// The outcome of one winning step of message resolution
 /// (plans/message-resolution.md §1).
 const Resolution = union(enum) {
@@ -2243,10 +2280,11 @@ fn cupValue(ctx: *Context, cup: *Object, name: []const u8) ?Value {
 /// only the CLI receiver arms of the preserved decision tree depend on.
 fn resolve(ctx: *Context, recv: Value, name: []const u8, bare: bool) Resolution {
     const cup: ?*Object = if (is(recv, .cup)) recv.object else null;
-    // 1. Relational algebra.
-    if (relalg.method(recv, name)) |operation| return .{ .relalg = operation };
+    // 1. Relational algebra; on an instance, class methods come before it.
+    if (!is(recv, .instance)) if (relalg.method(recv, name)) |operation| return .{ .relalg = operation };
     // 2. Method lookup.
     if (lookupMethod(ctx, recv, name)) |value| return .{ .method = value };
+    if (relalg.method(recv, name)) |operation| return .{ .relalg = operation };
     // 3a. The lobby reads the active globals map.
     if (equal(recv, ctx.lobby)) if (ctx.globals.get(name)) |value| return .{ .scope = value };
     // 3b. A cup reads its exports view.
@@ -2693,10 +2731,7 @@ fn poolSpawn(ctx: *Context, recv: Value, args: []const Argument) Failure!Value {
 fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Failure!Value {
     const input = arg(args, 0, "value", .nil);
     switch (op) {
-        .extend => return if (is(recv, .cli) or (args.len == 1 and is(args[0].value, .cli_mixin)))
-            cli.extend(ctx, recv, args)
-        else
-            relalg.extend(ctx, recv, args),
+        .extend => return mixins.extend(ctx, recv, args),
         .run_command, .start_command => return cli.launchCommand(ctx, recv, args, op == .start_command),
         .pipe_command => return cli.pipe(ctx, recv, args),
         .stream_commands => {
@@ -2893,9 +2928,10 @@ fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Fail
             // A class object is an instance of the `Class` kind, whose parent
             // is `VTable`, so `Pair is(Class)` and `Pair is(VTable)` both
             // answer true, as classic's metaclass does.
-            var current = if (is(recv, .class)) ctx.kinds[@backingInt(Kind.Class)] else kindValue(ctx, recv);
+            var current = if (is(recv, .class) and !isMixin(recv)) ctx.kinds[@backingInt(Kind.Class)] else kindValue(ctx, recv);
             while (is(current, .class)) {
                 if (equal(current, input)) return .{ .boolean = true };
+                for (current.object.payload.class.mixins.items) |mixin| if (equal(mixin, input)) return .{ .boolean = true };
                 current = current.object.payload.class.parent;
             }
             return .{ .boolean = false };
@@ -3085,7 +3121,7 @@ fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Fail
             if (info.meta == .nil) {
                 info.meta = .{ .object = try ctx.object(.{ .class = .{
                     .name = "<metaclass>",
-                    .parent = ctx.kinds[@backingInt(Kind.VTable)],
+                    .parent = ctx.kinds[@backingInt(if (info.requires == null) Kind.VTable else Kind.Mixin)],
                     .is_meta = true,
                 } }) };
             }

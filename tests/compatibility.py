@@ -1310,6 +1310,238 @@ def test_message_resolution(root):
     check(invoke("run-native", "-I", script), expected)
 
 
+MIXIN_EXTEND = """Person = Class (name): /name = name.
+Kid = Person Class
+rows = ((name="a"), (name="b"))
+record = (name="c")
+ann = Person("ann")
+rows extend relalg
+record extend relalg
+ann extend relalg
+Person extend relalg
+Kid extend relalg
+(rows count, record count, ann count, Person("p") count, Kid("bo") count) say
+client = CLI(version=1)
+((client extend systemCLI) == client) at 0 say
+report = (err): err /message string say.
+(rows extend 5) catch report
+(rows extend) catch report
+(rows extend(mixin=relalg)) catch report
+(5 extend relalg) catch report
+(Lobby extend relalg) catch report
+(Tuple extend relalg) catch report
+numbers = (1, 2)
+(numbers extend relalg) catch report
+(5 extend systemCLI) catch report
+(client extend relalg) catch report
+(client extend 5) catch report
+(client extend(nil)) catch report
+(client extend(systemCLI, systemCLI)) catch report
+future = CLI(version=2)
+(future extend systemCLI) catch report
+"""
+
+MIXIN_USER = """load "mixin_cup" as shapes
+report = (err): err /message string say.
+names = ("area", "label")
+Describable = Mixin(requires=names)
+names put(index=0, value="changed")
+Describable describe = (): (self label) + ": " + (self area string).
+Square = Class (side): /side = side.
+Square area = (): /side * /side.
+Square label = (): "square".
+early = Square(2)
+(early ?describe) say
+Square extend Describable
+Square(3) describe say
+(early describe, early ?describe) say
+(((Square extend Describable) == Square) at 0, Describable kind, Describable is(Mixin), Describable is(Class),
+ early is(Describable), early is(Square)) say
+Describable later = (): "added later".
+early later say
+Square extend Describable
+Other = Class (): /x = 1.
+(Other extend Describable) catch report
+Other area = (): 1.
+(Other extend Describable) catch report
+volume = 5
+Voluminous = Mixin(("volume",))
+Voluminous pour = (): "poured".
+(Square extend Voluminous) catch report
+(early is(Voluminous), early ?pour, early pour) say
+Own = Mixin(("own",))
+Own own = (): 1.
+(Square extend Own) catch report
+(Square extend(Mixin(("nameless",)))) catch report
+Sturdy = Square Class
+Inherits = Mixin(requires=("area", "string", "kind", "describe"))
+Sturdy extend Inherits
+(Sturdy(4) describe, Sturdy(4) is(Inherits), Sturdy(4) is(Describable)) say
+Counted = Mixin(("count",))
+Bag = Class (n): /n = n.
+(Bag extend Counted) catch report
+Bag extend relalg
+Bag extend Counted
+(Bag(1) is(Counted), Bag(1) count) say
+Base = Class (): /x = 1.
+Base greet = (): "parent".
+Child = Base Class
+First = Mixin()
+First greet = (): "first".
+First one = (): "one".
+Second = Mixin(requires=("one",))
+Second greet = (): "second".
+(Child extend Second) catch report
+Child extend First
+a = Child() greet
+Child extend Second
+b = Child() greet
+Child greet = (): "own".
+(a, b, Child() greet, Base() greet) say
+Tally = Class (n): /n = n.
+Tally count = (): 99.
+Tally extend relalg
+Tuple count = (): 77.
+rows = ((name="a"), (name="b"))
+plain = (1, 2, 3)
+rows extend relalg
+(Tally(1) count, rows count, plain count) say
+(Describable()) catch report
+(Describable Class) catch report
+(Mixin(1)) catch report
+(Mixin("area")) catch report
+(Mixin(requires=(x="y"))) catch report
+(Mixin(("area", ""))) catch report
+(Mixin(("area", 2))) catch report
+(Mixin(foo=1)) catch report
+(Mixin(("a",), ("b",))) catch report
+(Describable extend Describable) catch report
+(Describable extend relalg) catch report
+(early extend Describable) catch report
+(Integer extend Describable) catch report
+(5 extend Describable) catch report
+meta = Square meta
+(meta extend Describable) catch report
+(Square extend(mixin=Describable)) catch report
+(Square extend(Describable, Describable)) catch report
+client = CLI(version=1)
+(client extend Describable) catch report
+(Mixin(nil) kind, Mixin() kind, Mixin(requires=nil) kind, Describable /requires) say
+keep = ():
+  Local = Mixin(("ar" + "ea", "la" + "bel"))
+  Local tag = (): "tag:" + (self label).
+  Square extend Local
+  Mixin(("ar" + "ea",))
+.
+pending = keep()
+i = 0
+while (i < 3000): junk = (i, " transient", (i, i), Mixin(("j" + "unk",))), i++.
+Kept = Square Class
+Kept extend pending
+(early tag, Kept(5) describe, Kept(5) is(pending)) say
+Other label = (): "other".
+(Other extend Describable) catch report
+Other() describe say
+Bare = Class (): /x = 1.
+(Bare extend pending) catch report
+Sphere = Class (r): /r = r.
+Sphere area = (): /r * 3.
+Sphere label = (): "sphere".
+Shown = shapes Shown
+Sphere extend Shown
+(Sphere(2) show_area, Sphere(2) is(Shown)) say
+Sphere extend Describable
+Sphere(1) describe say
+"""
+
+MIXIN_CUP = """export Shown
+Shown = Mixin(requires=("area", "label"))
+Shown show_area = (): (self label) + "=" + (self area string).
+"""
+
+
+RELALG_REFUSED = "relalg requires a record, a tuple of records, or a record declaration"
+
+
+def test_mixins(root):
+    """`extend` and mixins (plans/mixins.md), in both modes. The first program
+    pins the built-in mixins, `relalg` and `systemCLI`, with the diagnostics of
+    `relalg.extend` and `cli.extend`; the second covers user mixins with
+    `requires`, including one exported by a cup."""
+    script = root / "mixin_extend.pn"
+    script.write_text(MIXIN_EXTEND)
+    expected = "\n".join((
+        "(2, 1, 1, 1, 1)",
+        "true",
+        "extend expects a mixin",
+        "extend expects a mixin",
+        "extend expects a mixin",
+        RELALG_REFUSED,
+        RELALG_REFUSED,
+        RELALG_REFUSED,
+        "relalg rows must be named tables or record instances",
+        "a CLI backend extends a CLI object",
+        "extend expects a CLI backend mixin",
+        "extend expects a CLI backend mixin",
+        "extend expects a CLI backend mixin",
+        "extend expects a CLI backend mixin",
+        "CLI backend does not support the requested interface version",
+    ))
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+    # User mixins with `requires`.
+    (root / "mixin_cup.pn").write_text(MIXIN_CUP)
+    script = root / "mixin_user.pn"
+    script.write_text(MIXIN_USER)
+    refused = "Mixin requires expects a tuple of message names"
+    expected = "\n".join((
+        "(false)",
+        "square: 9",
+        "(square: 4, true)",
+        "(true, Mixin, true, false, true, true)",
+        "added later",
+        "Describable requires: area, label",
+        "Describable requires: label",
+        "Voluminous requires: volume",
+        "(false, false, nil)",
+        "Own requires: own",
+        "mixin requires: nameless",
+        "(square: 16, true, true)",
+        "Counted requires: count",
+        "(true, 1)",
+        "Second requires: one",
+        "(first, second, own, parent)",
+        "(99, 2, 77)",
+        "a mixin cannot be instantiated",
+        "a mixin cannot be a parent class",
+        refused,
+        refused,
+        refused,
+        refused,
+        refused,
+        "Mixin accepts only requires",
+        "Mixin accepts only requires",
+        "a mixin extends a class",
+        RELALG_REFUSED,
+        "a mixin extends a class",
+        "a mixin extends a class",
+        "a mixin extends a class",
+        "a mixin extends a class",
+        "extend expects a mixin",
+        "extend expects a mixin",
+        "extend expects a CLI backend mixin",
+        "(Mixin, Mixin, Mixin, nil)",
+        "(tag:square, square: 25, true)",
+        "other: 1",
+        "mixin requires: area",
+        "(sphere=6, true)",
+        "sphere: 3",
+    ))
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+
 def test_cups(root):
     """Source cups (plans/cups.md, plans/binding.md §7-8): load-as binding, the
     exports view (explicit list, default-all, live lowercase slots), privacy
@@ -2810,6 +3042,7 @@ FIXTURES = (
     test_original_parity,
     test_class_key,
     test_class_inheritance,
+    test_mixins,
     test_site,
     test_site_generator,
     test_binding_regressions,

@@ -195,7 +195,7 @@ fn run(init: std.process.Init) !u8 {
     const root = try std.fs.path.join(a, &.{ template, "program.zig" });
     const cache = try std.fs.path.join(a, &.{ template, "cache" });
     try cwd.writeFile(io, .{ .sub_path = root, .data = generated });
-    inline for (.{ "runtime.zig", "terminal.zig", "ncurses.zig", "relalg.zig", "pipeline.zig", "directory.zig", "cli.zig", "cli_linux.zig", "git_status.zig", "command_pipeline.zig", "path.zig", "process.zig", "command_pool.zig" }) |module| {
+    inline for (.{ "runtime.zig", "terminal.zig", "ncurses.zig", "relalg.zig", "mixin.zig", "pipeline.zig", "directory.zig", "cli.zig", "cli_linux.zig", "git_status.zig", "command_pipeline.zig", "path.zig", "process.zig", "command_pool.zig" }) |module| {
         const module_path = try std.fs.path.join(a, &.{ template, module });
         try cwd.writeFile(io, .{ .sub_path = module_path, .data = @embedFile(module) });
     }
