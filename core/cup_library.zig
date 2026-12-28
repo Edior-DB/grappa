@@ -12,7 +12,7 @@ extern "c" fn readlink(path: [*:0]const u8, buffer: [*]u8, size: usize) isize;
 const DlInfo = extern struct { fname: ?[*:0]const u8, fbase: ?*anyopaque, sname: ?[*:0]const u8, saddr: ?*anyopaque };
 
 pub const folder = "grappa-cups";
-const magic = "GRAPPA-CUP-1";
+const magic = "GRAPPA-CUP-2";
 
 /// How a program asks for a library: a source unit loaded bare or `as`, a
 /// cup made by `build-cup`, or an `--ext` extension.
@@ -32,6 +32,14 @@ pub const Library = extern struct {
     register: ?*const fn (*core.Context) callconv(.c) c_int = null,
 };
 
+/// A file a `build-cup` cup was made from.
+pub const Input = struct {
+    /// Relative to the folder of the cup's root source.
+    path: []const u8,
+    /// The Wyhash, seed 0, of its bytes.
+    hash: u64,
+};
+
 pub const Info = struct {
     abi: u32,
     layout: u64,
@@ -39,21 +47,29 @@ pub const Info = struct {
     kind: Kind,
     /// The real path of what the library was made from.
     source: []const u8,
-    /// The files of the cups it loads by name.
+    /// The files of the cups it loads by name; a leading `/`, which no file
+    /// name has, marks a compiled cup.
     deps: []const []const u8,
     /// Whether the bytes are still those the build wrote.
     intact: bool,
+    inputs: []const Input = &.{},
 };
 
 /// The bytes to append to a library's image.
 pub fn trailer(a: std.mem.Allocator, image: []const u8, info: Info) ![]const u8 {
     var body: std.ArrayList(u8) = .empty;
     var number: [32]u8 = undefined;
-    for ([_]u64{ info.abi, info.layout, info.digest, @backingInt(info.kind) }) |value| {
+    for ([_]u64{ info.abi, info.layout, info.digest, @backingInt(info.kind), info.inputs.len }) |value| {
         try body.appendSlice(a, try std.fmt.bufPrint(&number, "{x}", .{value}));
         try body.append(a, 0);
     }
     try body.appendSlice(a, info.source);
+    for (info.inputs) |input| {
+        try body.append(a, 0);
+        try body.appendSlice(a, try std.fmt.bufPrint(&number, "{x}", .{input.hash}));
+        try body.append(a, 0);
+        try body.appendSlice(a, input.path);
+    }
     for (info.deps) |dep| {
         try body.append(a, 0);
         try body.appendSlice(a, dep);
@@ -83,10 +99,15 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !?Info {
     hash.update(bytes[0 .. end - size]);
     hash.update(meta[16..]);
     var fields = std.mem.splitScalar(u8, meta[16..], 0);
-    var numbers: [4]u64 = undefined;
+    var numbers: [5]u64 = undefined;
     for (&numbers) |*value| value.* = std.fmt.parseInt(u64, fields.next() orelse return null, 16) catch return null;
     if (numbers[3] > @backingInt(Kind.runtime)) return null;
     const source = fields.next() orelse return null;
+    var inputs: std.ArrayList(Input) = .empty;
+    for (0..numbers[4]) |_| {
+        const value = std.fmt.parseInt(u64, fields.next() orelse return null, 16) catch return null;
+        try inputs.append(a, .{ .path = try a.dupe(u8, fields.next() orelse return null), .hash = value });
+    }
     var deps: std.ArrayList([]const u8) = .empty;
     while (fields.next()) |dep| try deps.append(a, try a.dupe(u8, dep));
     return .{
@@ -97,6 +118,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !?Info {
         .source = try a.dupe(u8, source),
         .deps = deps.items,
         .intact = hash.final() == stored,
+        .inputs = inputs.items,
     };
 }
 
@@ -143,9 +165,26 @@ pub fn check(ctx: *core.Context, path: []const u8, kind: ?Kind) core.Failure!voi
         return ctx.failFmt("cup '{s}' is damaged or was replaced by another build; delete it and rebuild", .{path});
 }
 
+/// Where the cup of folder `directory` finds `file`: in the `grappa-cups` that
+/// it is in or has beside it. A compiled cup that its build left where it lay,
+/// in the folder above that one, is taken there when `grappa-cups` has no
+/// compiled library of the name (a source unit of an earlier build may remain).
+pub fn neighbour(a: std.mem.Allocator, directory: []const u8, file: []const u8, compiled: bool) ![]const u8 {
+    const inside = std.mem.eql(u8, std.fs.path.basename(directory), folder);
+    const above = if (inside) std.fs.path.dirname(directory) orelse "." else directory;
+    const held = try std.fs.path.join(a, &.{ above, folder, file });
+    if (!compiled) return held;
+    if (try contents(a, (try a.dupeSentinel(u8, held, 0)).ptr)) |bytes| {
+        const info = try parse(a, bytes) orelse return held;
+        if (info.kind != .bare and info.kind != .cup) return held;
+    }
+    const left = try std.fs.path.join(a, &.{ above, file });
+    return if (std.c.access((try a.dupeSentinel(u8, left, 0)).ptr, 0) == 0) left else held;
+}
+
 /// Where `file` is for code in the image holding `anchor`; null stands for the
 /// executable, whose cups are in the folder beside its real location.
-fn locate(ctx: *core.Context, anchor: ?*const anyopaque, file: []const u8) core.Failure![]const u8 {
+fn locate(ctx: *core.Context, anchor: ?*const anyopaque, file: []const u8, compiled: bool) core.Failure![]const u8 {
     var buffer: [std.posix.PATH_MAX]u8 = undefined;
     var image: []const u8 = "";
     if (anchor) |address| {
@@ -158,9 +197,10 @@ fn locate(ctx: *core.Context, anchor: ?*const anyopaque, file: []const u8) core.
         if (count > 0) image = buffer[0..@intCast(count)];
     }
     const directory = std.fs.path.dirname(image) orelse return ctx.failFmt("cannot find where '{s}' is loaded from", .{file});
-    // A cup inside the folder finds its neighbours; anything else looks in it.
-    const inside = anchor != null and std.mem.eql(u8, std.fs.path.basename(directory), folder);
-    return std.fs.path.join(ctx.a, if (inside) &.{ directory, file } else &.{ directory, folder, file });
+    if (anchor == null) return std.fs.path.join(ctx.a, &.{ directory, folder, file });
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    return ctx.a.dupe(u8, try neighbour(arena.allocator(), directory, file, compiled));
 }
 
 fn cupOf(ctx: *core.Context, key: []const u8) bool {
@@ -185,7 +225,7 @@ pub fn load(ctx: *core.Context, anchor: ?*const anyopaque, file: []const u8, key
         .extension => if (cupOf(ctx, key)) return core.loadStaticCup(ctx, key),
         .compiled => {},
     }
-    const path = try locate(ctx, anchor, file);
+    const path = try locate(ctx, anchor, file, how == .compiled);
     defer ctx.a.free(path);
     if (how == .compiled) {
         try ctx.awaitLoad(path);

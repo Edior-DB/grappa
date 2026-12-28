@@ -19,8 +19,10 @@ older records, already settled.
 **In progress: the source layout** (`plans/layout.md`, five steps, one commit
 each). Step 1 is in: `core/` was `src/`, executables go to `bin/`,
 `libgrappa.so` to `lib/`, `build/` holds only caches, and `GRAPPA_HOME`, or
-grappa's own location, says where `lib/` is (`core/home.zig`). Next: `load`
-looks in the home; the cups move to `cups/`, `ext/` and `core/cups/`; `make`
+grappa's own location, says where `lib/` is (`core/home.zig`). Step 2 is in:
+`load` looks in the home after the program's own folders (`SourceLoader`), and
+a compiled cup counts only while its sources are unchanged. Next: the cups
+move to `cups/`, `ext/` and `core/cups/`; `make`
 compiles every cup into `lib/`; `grappa NAME` runs `bin/grappa-NAME`. The
 full suite is owed before the next push.
 

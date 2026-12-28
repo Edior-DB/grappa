@@ -5089,6 +5089,202 @@ def test_shared(root):
                 os.killpg(proc.pid, signal.SIGKILL)
 
 
+def test_home_cups(root):
+    """`load` of a plain name that no file upward of the program answers: the
+    cups of Grappa's home folder, from source or compiled."""
+    home, app = root / "home", root / "app"
+
+    def put(folder, files):
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, source in files.items():
+            (folder / name).write_text(source)
+
+    put(home / "cups", {
+        "words.pn": 'export Mean, count\nMean = (x): x * 2.\ncount = 7\nHidden = 5\n',
+        "dep.pn": 'export Two\nTwo = 2\n',
+        "tick.pn": '"tick loaded" say\nexport Bump\ncount = 0\nBump = ():\n  count = count + 1\n  count\n.\n',
+        "relay.pn": 'load "tick" as t\nexport Next\nNext = (): t Bump().\n',
+        "mid.pn": 'load "tick" as t\nexport Far\nFar = (): t Bump().\n',
+        "top.pn": 'load "mid" as m\nexport Deep\nDeep = (): m Far().\n',
+        "user.pn": 'load "dep" as d\nexport Four\nFour = (): d Two * 2.\n',
+        "inside.pn": 'load "counter" as c\nexport Next\nNext = (): x = c Counter(5)\n  x inc\n.\n'})
+    for folder, name in (("ext", "counter"), ("core/cups", "tally")):
+        (home / folder).mkdir(parents=True)
+        shutil.copy("examples/extensions/counter.zig", home / folder / f"{name}.zig")
+    (home / "lib").mkdir()
+    runtime = GRAPPA.parent.parent / "lib/libgrappa.so"
+    if runtime.exists():
+        shutil.copy(runtime, home / "lib/libgrappa.so")
+    put(app, {
+        "bare.pn": 'x = load "words"\n(Mean(4), Hidden, x count) say\n',
+        "as.pn": 'load "words" as w\n(w Mean(4), w count, w Hidden) say\nload "words"\n(Mean(1), Hidden) say\n',
+        "named.pn": 'load "words.cup" as w\nload "words.pn" as s\n(w Mean(1), s Mean(2)) say\n',
+        "use-user.pn": 'load "user" as u\nu Four() say\n',
+        "use-counter.pn": 'load "inside" as i\nload "counter" as c\nx = c Counter(1)\n(x inc, i Next()) say\n',
+        "use-tally.pn": 'load "tally" as t\nx = t Counter(3)\nx inc say\n',
+        "once.pn": ('load "relay" as r\nload "top" as o\nload "tick" as t\n'
+                    '(r Next(), o Deep(), t Bump(), r Next()) say\n'),
+        "both.pn": ('load "words"\nload "inside" as i\nload "counter"\n'
+                    'x = Counter(1)\n(Mean(4), Hidden, x inc, i Next()) say\n')})
+
+    def environment(at=home, base=None):
+        return {**(os.environ if base is None else base), "GRAPPA_HOME": str(at)}
+
+    def run(*args, at=home, every=False):
+        env = environment(at, {**interpreted_environment(), "LD_DEBUG": "files"})
+        result = invoke(*args, env=env)
+        # The cups of lib/ that the dynamic loader opened, and what Grappa wrote.
+        opened = {path for path in re.findall(r"file=(\S+\.cup) ", result.stderr) if every or Path(path).parent.name == "lib"}
+        said = "".join(line + "\n" for line in result.stderr.splitlines() if not re.match(r"\s*\d+:", line) and line.strip())
+        return result.returncode, result.stdout, said, opened
+
+    def says(args, expected, cups=(), at=home, warned=""):
+        status, out, said, opened = run(*args, at=at)
+        assert (status, out, said) == (0, expected, warned), (args, status, out, said)
+        assert opened == {str(at / "lib" / f"{name}.cup") for name in cups}, (args, opened)
+
+    def compile_(*args, at=home):
+        result = invoke(*args, env=environment(at))
+        assert result.returncode == 0, (args, result.stderr)
+        return result
+
+    def lib(source, name, at=home):
+        return functools.partial(compile_, "build-cup", "--shared", at / source, "-o", at / "lib" / f"{name}.cup", at=at)
+
+    def once(expected_cups, at=home):
+        status, out, said, opened = run(app / "once.pn", at=at, every=True)
+        assert (status, out, said) == (0, once_out, ""), (status, out, said)
+        assert opened == {str(at / "lib" / name) for name in expected_cups}, opened
+
+    # A home cup loads its sibling as the home's: it exists once.
+    once_out = "tick loaded\n(1, 2, 3, 4)\n"
+    once([])
+
+    # From source: a bare load is that of a cup too.
+    # A bare load after `as` in one file merges nothing in the interpreter,
+    # from source as with a compiled cup.
+    bare, aliased = "(8, nil, 7)\n", "(8, 7, nil)\n(nil, nil)\n"
+    says((app / "bare.pn",), bare)
+    says((app / "as.pn",), aliased)
+    says((app / "use-user.pn",), "4\n")
+    status, _, said, _ = run(app / "use-tally.pn")
+    missing = f"cup 'tally' is not compiled: {home / 'core/cups/tally.zig'}; run make in {home}"
+    assert status == 1 and missing in said, said
+
+    together([lib("cups/words.pn", "words"), lib("cups/user.pn", "user"),
+              lib("ext/counter.zig", "counter"), lib("core/cups/tally.zig", "tally")])
+    # Compiled, and current: the same answers.
+    says((app / "bare.pn",), bare, ["words"])
+    says((app / "as.pn",), aliased, ["words"])
+    says((app / "named.pn",), "(2, 4)\n", ["words"])
+    says((app / "use-user.pn",), "4\n", ["user"])
+    says((app / "use-tally.pn",), "4\n", ["tally"])
+    says((app / "use-counter.pn",), "(2, 6)\n", ["counter"])
+
+    # `relay` is built before its sibling has a compiled cup, which leaves a
+    # source unit in lib/grappa-cups; building it again passes that by. `top`
+    # loads the compiled cup from a unit of its own in grappa-cups.
+    lib("cups/relay.pn", "relay")()
+    assert (home / "lib/grappa-cups/tick.cup").exists()
+    lib("cups/tick.pn", "tick")()
+    together([lib("cups/relay.pn", "relay"), lib("cups/top.pn", "top")])
+    compiled_once = ["tick.cup", "relay.cup", "top.cup", "grappa-cups/mid.cup"]
+    once(compiled_once)
+
+    # An edit of the sibling alone makes the cups that load it old.
+    tick = home / "cups/tick.pn"
+    ticking = tick.read_text()
+    tick.write_text(ticking + "# edited\n")
+    once([])
+    tick.write_text(ticking)
+
+    # An edited source wins over the compiled cup, as does an edit of a cup
+    # that the cup loads.
+    words = home / "cups/words.pn"
+    original = words.read_text()
+    words.write_text(original.replace("x * 2", "x * 3"))
+    says((app / "bare.pn",), "(12, nil, 7)\n")
+    words.write_text(original + "# no code\n")
+    says((app / "bare.pn",), bare)
+    lib("cups/words.pn", "words")()
+    says((app / "bare.pn",), bare, ["words"])
+    (home / "cups/dep.pn").write_text('export Two\nTwo = 5\n')
+    says((app / "use-user.pn",), "10\n")
+    (home / "cups/dep.pn").write_text('export Two\nTwo = 2\n')
+
+    # A Zig cup cannot be interpreted: an older one is used, and said so once.
+    for folder, name, program, out in (("ext", "counter", "use-counter.pn", "(2, 6)\n"), ("core/cups", "tally", "use-tally.pn", "4\n")):
+        zig = home / folder / f"{name}.zig"
+        made_from = zig.read_text()
+        zig.write_text(made_from + "// newer\n")
+        warning = f"grappa: warning: {home / 'lib' / (name + '.cup')} is older than {zig}; run make in {home}\n"
+        says((app / program,), out, [name], warned=warning)
+        zig.write_text(made_from)
+    (home / "lib/counter.cup").rename(home / "lib/away")
+    missing = f"cup 'counter' is not compiled: {home / 'ext/counter.zig'}; run make in {home}"
+    status, _, said, _ = run(app / "use-counter.pn")
+    assert status == 1 and missing in said, said
+    result = invoke("build", "--shared", app / "use-counter.pn", "-o", app / "none", env=environment())
+    assert result.returncode == 1 and missing in result.stderr and not (app / "none").exists(), result.stderr
+    (home / "lib/away").rename(home / "lib/counter.cup")
+
+    # A home copied as a whole stays current.
+    copy = root / "copy"
+    shutil.copytree(home, copy)
+    says((app / "bare.pn",), bare, ["words"], at=copy)
+    says((app / "use-user.pn",), "4\n", ["user"], at=copy)
+    says((app / "use-counter.pn",), "(2, 6)\n", ["counter"], at=copy)
+    once(compiled_once, at=copy)
+    # Built in the copy, over a sibling built in the original: the inputs are
+    # the copy's.
+    lib("cups/relay.pn", "relay", at=copy)()
+    (copy / "cups/tick.pn").write_text(ticking + "# edited\n")
+    status, out, said, opened = run(app / "once.pn", at=copy)
+    assert (status, out, said, opened) == (0, once_out, "", set()), (status, out, said, opened)
+
+    # A file found upward of the program wins over the home.
+    put(root / "project", {"words.pn": 'Mean = (x): x.\nHidden = 1\n', "main.pn": 'load "words"\n(Mean(4), Hidden) say\n'})
+    says((root / "project/main.pn",), "(4, 1)\n")
+
+    # Every other mode. A standalone program holds what it loads from the home.
+    both = "(8, nil, 2, 6)\n"
+    says((app / "both.pn",), both, ["words", "counter"])
+    says(("check", app / "both.pn"), "")
+    emitted = run("emit", app / "both.pn")[1]
+    # Loaded twice by name, linked once.
+    assert emitted.count('@import("ext_0.zig")') == 1 and "ext_1.zig" not in emitted, emitted[:2000]
+    assert "loadStaticCup" in emitted and str(home / "lib") not in emitted
+    emitted = run("emit", "--ext", f"counter={home / 'core/cups/tally.zig'}", app / "use-counter.pn")[1]
+    assert "ext_0.zig" in emitted and "ext_1.zig" not in emitted, emitted[:2000]
+    out = root / "out"
+    out.mkdir()
+    (out / "once").mkdir()
+    together([functools.partial(compile_, "build", app / "both.pn", "-o", out / "alone"),
+              functools.partial(compile_, "build", "--shared", app / "both.pn", "-o", out / "shared"),
+              functools.partial(compile_, "build", app / "once.pn", "-o", out / "once/alone"),
+              functools.partial(compile_, "build", "--shared", app / "once.pn", "-o", out / "once/shared")])
+    for program in ("alone", "shared"):
+        result = execute([out / "once" / program], text=True)
+        assert (result.returncode, result.stdout, result.stderr) == (0, once_out, ""), (program, result)
+    assert sorted(path.name for path in (out / "once/grappa-cups").iterdir()) == ["mid.cup", "relay.cup", "tick.cup", "top.cup"]
+    assert compile_("run-native", app / "once.pn").stdout == once_out
+    result = execute([out / "shared"], text=True)
+    assert (result.returncode, result.stdout, result.stderr) == (0, both, ""), result
+    result = compile_("run-native", app / "both.pn")
+    assert result.stdout == both, result
+    home.rename(root / "away")
+    result = execute([out / "alone"], text=True)
+    assert (result.returncode, result.stdout, result.stderr) == (0, both, ""), result
+
+    # `GRAPPA_HOME` that is not a folder.
+    refusal = f"grappa: GRAPPA_HOME is not a folder: {home}\n"
+    for args in ((app / "bare.pn",), ("-e", "1"), ("check", app / "bare.pn"), ("emit", app / "bare.pn"), ("repl",)):
+        result = invoke(*args, env=environment())
+        assert (result.returncode, result.stdout, result.stderr) == (1, "", refusal), (args, result)
+    for flag in ("--help", "--version"):
+        assert invoke(flag, env=environment()).returncode == 0
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -5131,6 +5327,7 @@ FIXTURES = (
     test_hosted,
     test_repl,
     test_shared,
+    test_home_cups,
 )
 
 
@@ -5247,9 +5444,10 @@ AFFECTS = (
     ("tests/book.py", ("book",)),
     ("tests/tui_ncurses.py", ("tui",)),
     ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
-     ("check_core", "test_hosted", "test_shared", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("core/shared_build.zig core/home.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_compiled_cups", "tui")),
-    ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig core/main.zig", CORE_SET),
+     ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
+    ("core/shared_build.zig core/home.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_compiled_cups", "tui")),
+    ("core/main.zig", (*CORE_SET, "test_home_cups")),
+    ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig", CORE_SET),
     ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
     ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),
     ("core/cli*.zig core/command_pool.zig core/command_pipeline.zig", PROCESSES),

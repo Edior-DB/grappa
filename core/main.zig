@@ -8,6 +8,8 @@ const host = @import("host.zig");
 const host_api = @import("host_api.zig");
 const repl = @import("repl.zig");
 const shared_build = @import("shared_build.zig");
+const home = @import("home.zig");
+const cup_library = runtime.cup_library;
 
 extern "c" fn isatty(fd: c_int) c_int;
 const version = "0.1.0";
@@ -58,7 +60,6 @@ const usage =
 ;
 
 const ExtensionSpec = struct { name: []const u8, path: []const u8 };
-const Extension = struct { name: []const u8, source: []const u8 };
 
 fn extSpec(value: []const u8) ?ExtensionSpec {
     if (std.mem.indexOfScalar(u8, value, '=')) |at| {
@@ -98,7 +99,7 @@ fn run(init: std.process.Init) !u8 {
     const asked = args.len > 1 and std.mem.eql(u8, args[1], "repl");
     if (asked or (args.len == 1 and isatty(0) != 0 and isatty(1) != 0)) {
         if (args.len > 2) return invalid("repl takes no arguments");
-        return interact(a, io, init.minimal.environ);
+        return interact(a, io, init.minimal.environ, init.environ_map);
     }
     if (cursor < args.len) {
         if (std.meta.stringToEnum(Command, args[cursor])) |command| {
@@ -178,13 +179,14 @@ fn run(init: std.process.Init) !u8 {
     }
     if (ext_specs.items.len != 0 and mode != .build and mode != .@"run-native" and mode != .emit)
         return invalid("--ext is only valid for build, run-native, and emit");
+    const home_folder = try home.require(a, io, init.environ_map) orelse return 1;
     const path = file orelse "<command line>";
     const cwd = std.Io.Dir.cwd();
     const source = input orelse (cwd.readFileAlloc(io, path, a, .limited(16 * 1024 * 1024)) catch |err| {
         std.debug.print("grappa: {s}: {s}\n", .{ path, @errorName(err) });
         return 1;
     });
-    var extensions: std.ArrayList(Extension) = .empty;
+    var extensions: std.ArrayList(emitter.Extension) = .empty;
     var ext_names: std.ArrayList([]const u8) = .empty;
     for (ext_specs.items) |spec| {
         const ext_source = cwd.readFileAlloc(io, spec.path, a, .limited(16 * 1024 * 1024)) catch |err| {
@@ -200,8 +202,9 @@ fn run(init: std.process.Init) !u8 {
     const tree = frontend.parse(a, if (zig_cup) "" else source, &diagnostic) catch |err| {
         return report(path, err, diagnostic);
     };
-    var source_loader: SourceLoader = .{ .io = io, .root = try std.process.currentPathAlloc(io, a) };
-    const loader: frontend.Loader = .{ .context = &source_loader, .load = SourceLoader.load, .cup = SourceLoader.resolveCup };
+    var source_loader = try SourceLoader.init(a, io, home_folder);
+    source_loader.standalone = !shared and (mode == .build or mode == .emit);
+    const loader = source_loader.loader();
     if (mode == .run or mode == .check) {
         var interpreter_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer interpreter_arena.deinit();
@@ -222,6 +225,7 @@ fn run(init: std.process.Init) !u8 {
             .cup = mode == .@"build-cup",
             .path = path,
             .zig_source = if (zig_cup) source else null,
+            .text = if (input == null) source else null,
             .tree = tree,
             .diagnostic = &diagnostic,
             .loader = loader,
@@ -234,12 +238,14 @@ fn run(init: std.process.Init) !u8 {
         };
     }
 
+    var linked: std.ArrayList(emitter.Extension) = .empty;
     const generated = if (mode == .@"run-native")
         emitter.generateHosted(a, tree, path, &diagnostic, loader, ext_names.items) catch |err| return report(path, err, diagnostic)
     else if (mode == .@"build-cup")
         emitter.generateCup(a, tree, path, &diagnostic, loader) catch |err| return report(path, err, diagnostic)
     else
-        emitter.generate(a, tree, path, &diagnostic, loader, ext_names.items) catch |err| return report(path, err, diagnostic);
+        emitter.generate(a, tree, path, &diagnostic, loader, ext_names.items, &linked) catch |err| return report(path, err, diagnostic);
+    try extensions.appendSlice(a, linked.items);
     if (mode == .emit) {
         try terminal.writeAll(1, generated);
         return 0;
@@ -301,9 +307,10 @@ fn run(init: std.process.Init) !u8 {
     return runLoaded(a, io, template, executable, script_args, init.minimal.environ, inspect_result, tui);
 }
 
-fn interact(a: std.mem.Allocator, io: std.Io, environment: std.process.Environ) !u8 {
-    var source_loader: SourceLoader = .{ .io = io, .root = try std.process.currentPathAlloc(io, a) };
-    const loader: frontend.Loader = .{ .context = &source_loader, .load = SourceLoader.load, .cup = SourceLoader.resolveCup };
+fn interact(a: std.mem.Allocator, io: std.Io, environment: std.process.Environ, variables: *const std.process.Environ.Map) !u8 {
+    const home_folder = try home.require(a, io, variables) orelse return 1;
+    var source_loader = try SourceLoader.init(a, io, home_folder);
+    const loader = source_loader.loader();
     var interpreter_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer interpreter_arena.deinit();
     var state: interpreter.State = .{ .a = interpreter_arena.allocator(), .loader = loader };
@@ -340,13 +347,43 @@ fn report(path: []const u8, err: frontend.Error, diagnostic: frontend.Diagnostic
     return 1;
 }
 
+/// Finds what `load` names: by a search upward from the loading file, then in
+/// the start folder, and for a plain name that neither has, in Grappa's home.
 const SourceLoader = struct {
+    a: std.mem.Allocator,
     io: std.Io,
     root: []const u8,
+    home: []const u8,
+    /// `cups/` in the home.
+    cups: []const u8,
+    /// `build` and `emit`: the program must not depend on the home's `lib/`.
+    standalone: bool = false,
+    /// The compiled cups already reported as older than their source.
+    warned: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// The home's source of a cup.
+    const HomeSource = struct { path: []const u8, zig: bool };
+
+    fn init(a: std.mem.Allocator, io: std.Io, home_folder: []const u8) !SourceLoader {
+        return .{ .a = a, .io = io, .root = try std.process.currentPathAlloc(io, a), .home = home_folder, .cups = try std.fs.path.join(a, &.{ home_folder, "cups" }) };
+    }
+
+    fn loader(source: *SourceLoader) frontend.Loader {
+        return .{ .context = source, .load = load, .cup = resolveCup, .ext = extensionSource, .missing = missing };
+    }
+
+    fn valid(name: []const u8) bool {
+        return name.len != 0 and std.mem.indexOfScalar(u8, name, 0) == null;
+    }
+
+    /// Whether the home may be asked for `name`.
+    fn plain(name: []const u8) bool {
+        return valid(name) and std.mem.indexOfScalar(u8, name, '/') == null;
+    }
 
     fn load(context: *anyopaque, a: std.mem.Allocator, origin: []const u8, name: []const u8) frontend.Error!?frontend.Source {
         const source: *SourceLoader = @ptrCast(@alignCast(context));
-        if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return null;
+        if (!valid(name)) return null;
         const extension = std.fs.path.extension(name);
         if (extension.len != 0 and !std.mem.eql(u8, extension, ".pn")) return null;
         const filename = if (extension.len != 0) name else try std.mem.concat(a, u8, &.{ name, ".pn" });
@@ -357,15 +394,18 @@ const SourceLoader = struct {
             const path = try std.fs.path.resolve(a, &.{ dir, filename });
             if (try source.read(a, path)) |found| return found;
         }
-        return source.read(a, try std.fs.path.resolve(a, &.{ source.root, filename }));
+        if (try source.read(a, try std.fs.path.resolve(a, &.{ source.root, filename }))) |found| return found;
+        if (!plain(name)) return null;
+        return source.read(a, try std.fs.path.join(a, &.{ source.cups, filename }));
     }
 
     /// Resolve a compiled cup: extensionless names prefer a sibling
     /// `<name>.cup` in the same upward search as `load`; an explicit `.cup`
-    /// name or an absolute path loads exactly that file.
+    /// name or an absolute path loads exactly that file. The home's `lib/`
+    /// answers only when that search finds no source outside the home.
     fn resolveCup(context: *anyopaque, a: std.mem.Allocator, origin: []const u8, name: []const u8) frontend.Error!?[]const u8 {
         const source: *SourceLoader = @ptrCast(@alignCast(context));
-        if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return null;
+        if (!valid(name)) return null;
         const extension = std.fs.path.extension(name);
         const explicit = std.mem.eql(u8, extension, ".cup");
         if (!explicit and extension.len != 0) return null;
@@ -374,6 +414,21 @@ const SourceLoader = struct {
             const path = try std.fs.path.resolve(a, &.{filename});
             return if (source.exists(path)) path else null;
         }
+        if (try source.search(a, origin, filename)) |path| return path;
+        if (!plain(name)) return null;
+        if (explicit) {
+            const path = try std.fs.path.join(a, &.{ source.home, "lib", filename });
+            return if (source.exists(path)) source.real(a, path) else null;
+        }
+        // A `.pn` of the home's `cups/` is the home's, however it is found.
+        if (try source.search(a, origin, try std.mem.concat(a, u8, &.{ name, ".pn" }))) |found|
+            if (!std.mem.eql(u8, std.fs.path.dirname(found) orelse "", source.cups)) return null;
+        return if (try source.homeCup(a, name)) |path| source.real(a, path) else null;
+    }
+
+    /// The first file called `filename` upward from `origin`, or in the start
+    /// folder.
+    fn search(source: *SourceLoader, a: std.mem.Allocator, origin: []const u8, filename: []const u8) frontend.Error!?[]const u8 {
         const current = try std.fs.path.resolve(a, &.{ source.root, origin });
         var directory = std.fs.path.dirname(current);
         while (directory) |dir| : (directory = std.fs.path.dirname(dir)) {
@@ -384,6 +439,68 @@ const SourceLoader = struct {
         return if (source.exists(fallback)) fallback else null;
     }
 
+    fn homeSource(source: *SourceLoader, a: std.mem.Allocator, name: []const u8) frontend.Error!?HomeSource {
+        const path = home.source(a, source.io, source.home, name) catch return error.OutOfMemory;
+        const found = path orelse return null;
+        return .{ .path = found, .zig = std.mem.endsWith(u8, found, ".zig") };
+    }
+
+    /// The real path of a cup of `lib/`: the runtime knows a compiled cup by
+    /// its path, and a cup of `lib/` names its neighbours by theirs.
+    fn real(source: *SourceLoader, a: std.mem.Allocator, path: []const u8) []const u8 {
+        return std.Io.Dir.cwd().realPathFileAlloc(source.io, path, a) catch path;
+    }
+
+    /// `lib/NAME.cup` when it is to be loaded: when it is current or has no
+    /// source, and for a Zig source, which cannot be interpreted, whenever it
+    /// exists.
+    fn homeCup(source: *SourceLoader, a: std.mem.Allocator, name: []const u8) frontend.Error!?[]const u8 {
+        const path = try std.fs.path.join(a, &.{ source.home, "lib", try std.mem.concat(a, u8, &.{ name, ".cup" }) });
+        const made_from = try source.homeSource(a, name) orelse return if (source.exists(path)) path else null;
+        if (source.standalone) return null;
+        const bytes = try source.bytesOf(a, path, 256 * 1024 * 1024) orelse return null;
+        const info = try cup_library.parse(a, bytes);
+        const sound = if (info) |found| found.intact and found.kind == .compiled and
+            found.abi == @as(u32, @bitCast(runtime.abi_token)) and found.layout == host_api.layout else false;
+        const up_to_date = sound and try source.unchanged(a, made_from.path, info.?.inputs);
+        if (up_to_date) return path;
+        if (!made_from.zig) return null;
+        // What is wrong with an unsound file, loading it says.
+        if (sound and !source.warned.contains(path)) {
+            try source.warned.put(source.a, try source.a.dupe(u8, path), {});
+            std.debug.print("grappa: warning: {s} is older than {s}; run make in {s}\n", .{ path, made_from.path, source.home });
+        }
+        return path;
+    }
+
+    /// Whether every input of a cup built from `root_source` is as it was.
+    fn unchanged(source: *SourceLoader, a: std.mem.Allocator, root_source: []const u8, inputs: []const cup_library.Input) frontend.Error!bool {
+        const cwd = std.Io.Dir.cwd();
+        const folder = std.fs.path.dirname(root_source).?;
+        const base: []const u8 = cwd.realPathFileAlloc(source.io, folder, a) catch folder;
+        for (inputs) |input| {
+            const path = try std.fs.path.resolve(a, &.{ base, input.path });
+            const bytes = try source.bytesOf(a, path, 256 * 1024 * 1024) orelse return false;
+            if (std.hash.Wyhash.hash(0, bytes) != input.hash) return false;
+        }
+        return true;
+    }
+
+    fn extensionSource(context: *anyopaque, a: std.mem.Allocator, name: []const u8) frontend.Error!?frontend.Source {
+        const source: *SourceLoader = @ptrCast(@alignCast(context));
+        if (!source.standalone or !plain(name) or std.fs.path.extension(name).len != 0) return null;
+        const found = try source.homeSource(a, name) orelse return null;
+        return if (found.zig) source.read(a, found.path) else null;
+    }
+
+    fn missing(context: *anyopaque, a: std.mem.Allocator, name: []const u8) frontend.Error!?[]const u8 {
+        const source: *SourceLoader = @ptrCast(@alignCast(context));
+        if (source.standalone or !plain(name) or std.fs.path.extension(name).len != 0) return null;
+        const found = try source.homeSource(a, name) orelse return null;
+        if (!found.zig) return null;
+        return try std.fmt.allocPrint(a, "cup '{s}' is not compiled: {s}; run make in {s}", .{ name, found.path, source.home });
+    }
+
     /// Check that a file exists without reading it.
     fn exists(source: *SourceLoader, path: []const u8) bool {
         const file = std.Io.Dir.cwd().openFile(source.io, path, .{}) catch return false;
@@ -391,12 +508,17 @@ const SourceLoader = struct {
         return true;
     }
 
-    fn read(source: *SourceLoader, a: std.mem.Allocator, path: []const u8) frontend.Error!?frontend.Source {
-        const data = std.Io.Dir.cwd().readFileAlloc(source.io, path, a, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+    fn bytesOf(source: *SourceLoader, a: std.mem.Allocator, path: []const u8, limit: usize) frontend.Error!?[]const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(source.io, path, a, .limited(limit)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
-        return .{ .path = path, .text = data };
+    }
+
+    fn read(source: *SourceLoader, a: std.mem.Allocator, path: []const u8) frontend.Error!?frontend.Source {
+        const data = try source.bytesOf(a, path, 16 * 1024 * 1024) orelse return null;
+        const folder = std.fs.path.dirname(path) orelse "";
+        return .{ .path = path, .text = data, .home = std.mem.eql(u8, folder, source.cups) };
     }
 };
 

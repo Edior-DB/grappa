@@ -39,6 +39,8 @@ pub const Request = struct {
     path: []const u8,
     /// The source of a hand-written cup, for `build-cup --shared X.zig`.
     zig_source: ?[]const u8,
+    /// The bytes of `path`; null when the source is not a file.
+    text: ?[]const u8,
     tree: *front.Node,
     diagnostic: *front.Diagnostic,
     loader: front.Loader,
@@ -169,10 +171,7 @@ const Build = struct {
         var parts: [runtime_modules.len][]const u8 = undefined;
         inline for (runtime_modules, 0..) |module, index| parts[index] = @embedFile(module);
         const digest = digestOf(&parts);
-        const root = home.find(b.a, b.io, b.environment) catch |err| switch (err) {
-            error.NotAFolder => return refuse("GRAPPA_HOME is not a folder: {s}", .{b.environment.get("GRAPPA_HOME").?}),
-            else => |other| return other,
-        };
+        const root = try home.require(b.a, b.io, b.environment) orelse return error.Refused;
         const lib = try b.join(&.{ root, "lib" });
         const data: ?[]const u8 = if (b.environment.get("XDG_DATA_HOME")) |given|
             (if (given.len != 0) try b.join(&.{ given, "grappa" }) else null)
@@ -220,6 +219,48 @@ fn realPath(b: *Build, path: []const u8) ![]const u8 {
     return Io.Dir.cwd().realPathFileAlloc(b.io, path, b.a) catch try b.a.dupe(u8, path);
 }
 
+/// What a `build-cup` cup is made from: the root source, the source cups
+/// compiled with it, and the compiled cups it loads by name.
+fn inputsOf(b: *Build, request: Request, shared: *const emitter.Shared) ![]const cup_library.Input {
+    var inputs: std.ArrayList(cup_library.Input) = .empty;
+    const base = try realPath(b, std.fs.path.dirname(request.path) orelse ".");
+    if (request.text) |text| try addInput(b, &inputs, base, request.path, std.hash.Wyhash.hash(0, text));
+    for (shared.units.items) |unit| try addInput(b, &inputs, base, unit.source, unit.hash);
+    for (shared.prebuilt.items) |path| {
+        const bytes = try b.read(path) orelse return Build.refuse("could not read {s}", .{path});
+        try addInput(b, &inputs, base, path, std.hash.Wyhash.hash(0, bytes));
+        // What it was made from, so that an edit there makes this cup old too.
+        const info = try cup_library.parse(b.a, bytes) orelse continue;
+        const made_in = try sourceFolder(b, path, info.source);
+        for (info.inputs) |input|
+            try addInput(b, &inputs, base, try std.fs.path.resolve(b.a, &.{ made_in, input.path }), input.hash);
+    }
+    return inputs.items;
+}
+
+/// The folder of the root source of the compiled cup at `path`. For a cup of
+/// the home's `lib/` it is that of the home's source: the trailer's path is of
+/// where the home was when the cup was built.
+fn sourceFolder(b: *Build, path: []const u8, recorded: []const u8) ![]const u8 {
+    const root = try home.require(b.a, b.io, b.environment) orelse return error.Refused;
+    const lib = try realPath(b, try b.join(&.{ root, "lib" }));
+    if (std.mem.eql(u8, lib, try realPath(b, std.fs.path.dirname(path) orelse "."))) {
+        if (try home.source(b.a, b.io, root, std.fs.path.stem(path))) |found|
+            return realPath(b, std.fs.path.dirname(found).?);
+    }
+    return std.fs.path.dirname(recorded) orelse ".";
+}
+
+/// The folder is resolved and the file name kept: a loader looks for the
+/// input by its name, though it be a link.
+fn addInput(b: *Build, inputs: *std.ArrayList(cup_library.Input), base: []const u8, path: []const u8, hash: u64) !void {
+    const full = try b.join(&.{ try realPath(b, std.fs.path.dirname(path) orelse "."), std.fs.path.basename(path) });
+    const relative = try std.fs.path.relativePosix(b.a, "/", base, full);
+    // Two hashes for one path are kept: such a cup is never current.
+    for (inputs.items) |other| if (other.hash == hash and std.mem.eql(u8, other.path, relative)) return;
+    try inputs.append(b.a, .{ .path = relative, .hash = hash });
+}
+
 /// Two sources may not share a file name.
 fn addItem(b: *Build, items: *std.ArrayList(Item), item: Item) !bool {
     if (std.mem.indexOfScalar(u8, item.file, '/') != null) return Build.refuse("'{s}' cannot name a cup library", .{item.file});
@@ -235,7 +276,7 @@ fn addItem(b: *Build, items: *std.ArrayList(Item), item: Item) !bool {
 /// A cup found on disk goes beside the program with the cups it loads. One
 /// that was loaded by name is from `build-cup`; what it loads may also be a
 /// source unit.
-fn addPrebuilt(b: *Build, items: *std.ArrayList(Item), path: []const u8, dependency: bool) !void {
+fn addPrebuilt(b: *Build, items: *std.ArrayList(Item), path: []const u8, dependency: bool, stays: ?[]const u8) !void {
     const bytes = try b.read(path) orelse return Build.refuse("could not read {s}; rebuild the cup that loads it", .{path});
     const info = try cup_library.parse(b.a, bytes) orelse
         return Build.refuse("{s} carries its own runtime (or is damaged), which a --shared build cannot use; rebuild it with `grappa build-cup --shared`", .{path});
@@ -244,10 +285,14 @@ fn addPrebuilt(b: *Build, items: *std.ArrayList(Item), path: []const u8, depende
     if (info.abi != @as(u32, @bitCast(runtime.abi_token)) or info.layout != api.layout)
         return Build.refuse("{s} was built by another Grappa version; rebuild it", .{path});
     if (!info.intact) return Build.refuse("{s} is damaged; rebuild it", .{path});
-    if (!try addItem(b, items, .{ .file = std.fs.path.basename(path), .source = info.source, .kind = info.kind, .digest = info.digest, .deps = info.deps, .copy = bytes })) return;
     const dir = std.fs.path.dirname(path) orelse ".";
-    const beside = if (std.mem.eql(u8, std.fs.path.basename(dir), cup_library.folder)) dir else try b.join(&.{ dir, cup_library.folder });
-    for (info.deps) |dep| try addPrebuilt(b, items, try b.join(&.{ beside, dep }), true);
+    // A cup of the folder being built into is loaded where it lies.
+    if (stays) |folder| if (info.kind == .compiled and std.mem.eql(u8, folder, try realPath(b, dir))) return;
+    if (!try addItem(b, items, .{ .file = std.fs.path.basename(path), .source = info.source, .kind = info.kind, .digest = info.digest, .deps = info.deps, .copy = bytes })) return;
+    for (info.deps) |dep| {
+        const compiled = dep.len != 0 and dep[0] == '/';
+        try addPrebuilt(b, items, try cup_library.neighbour(b.a, dir, if (compiled) dep[1..] else dep, compiled), true, stays);
+    }
 }
 
 pub fn runtimeOnly(a: Allocator, io: Io, environment: *const Environ) !u8 {
@@ -286,6 +331,12 @@ pub fn build(a: Allocator, io: Io, environment: *const Environ, request: Request
         root.digest = Build.digestOf(&.{root_text});
         root.deps = shared.deps.items;
     }
+    var inputs: []const cup_library.Input = &.{};
+    if (request.cup) {
+        inputs = try inputsOf(&b, request, &shared);
+        // An edit that changes no generated code must still rewrite the trailer.
+        for (inputs) |used| root.digest = Build.digestOf(&.{ std.mem.asBytes(&root.digest), std.mem.asBytes(&used.hash) });
+    }
     for (request.extensions, 0..) |extension, index| {
         const file = try b.print("{s}.cup", .{extension.name});
         const text = try emitter.generateExtension(a, index, extension.name, false);
@@ -299,7 +350,9 @@ pub fn build(a: Allocator, io: Io, environment: *const Environ, request: Request
         try b.write(name, unit.text);
         _ = try addItem(&b, &items, .{ .file = unit.file, .source = try realPath(&b, unit.source), .kind = if (unit.bare) .bare else .cup, .digest = Build.digestOf(&.{unit.text}), .deps = unit.deps, .root = name });
     }
-    for (shared.prebuilt.items) |path| try addPrebuilt(&b, &items, path, false);
+    // The folder of the cup being built, above its `grappa-cups` if it is there.
+    const stays: ?[]const u8 = if (request.cup) try realPath(&b, if (inside) try b.join(&.{ output_dir, ".." }) else output_dir) else null;
+    for (shared.prebuilt.items) |path| try addPrebuilt(&b, &items, path, false, stays);
 
     // One build at a time per folder: the checks below must hold until the
     // libraries are in place.
@@ -390,7 +443,9 @@ pub fn build(a: Allocator, io: Io, environment: *const Environ, request: Request
     if (!request.cup) {
         try b.rename(built, output);
     } else if (root_needed) {
-        try b.seal(built, output, Build.describe(root.digest, .compiled, root.source, root.deps));
+        var info = Build.describe(root.digest, .compiled, root.source, root.deps);
+        info.inputs = inputs;
+        try b.seal(built, output, info);
     }
     return 0;
 }

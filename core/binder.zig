@@ -582,11 +582,12 @@ const Binder = struct {
             b.diagnostic.source = source.path;
             return err;
         };
-        var sub = try bind(b.a, source.path, tree, kind, b.diagnostic, checker);
+        const unit_kind: UnitKind = if (source.home) .cup else kind;
+        var sub = try bind(b.a, source.path, tree, unit_kind, b.diagnostic, checker);
         defer sub.deinit(b.a);
         // The export names are slices of the module source; only the list itself is the sub-unit's.
         const exports = try b.a.dupe([]const u8, sub.exports orelse &.{});
-        try checker.checked_modules.put(b.a, source.path, .{ .kind = kind, .exports = exports });
+        try checker.checked_modules.put(b.a, source.path, .{ .kind = unit_kind, .exports = exports });
     }
 
     // Cup pre-binding: a pure collection walk that registers every

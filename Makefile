@@ -7,7 +7,7 @@ JOBS ?= 4
 SOURCES := $(wildcard core/*.zig core/hosted/*.zig)
 # Fixtures that compile or build (run-native, build, build-cup) and dominate
 # the suite's wall time; `make test-quick` leaves them out.
-COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted test_shared
+COMPILED_FIXTURES := test_compiled_cups test_static_extensions test_cups test_hosted test_shared test_home_cups
 QUICK := $(foreach fixture,$(COMPILED_FIXTURES),-k not $(fixture)) -k not run-native
 
 .PHONY: all test test-quick test-changed site site-preview

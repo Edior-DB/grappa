@@ -66,15 +66,27 @@ fn isStaticName(statics: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-pub fn generate(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader, statics: []const []const u8) front.Error![]const u8 {
-    var program: Program = .{ .a = a, .out = .{ .a = a }, .diagnostic = diagnostic, .loader = loader, .path = path, .statics = statics };
+/// A Zig extension linked into a generated program.
+pub const Extension = struct { name: []const u8, source: []const u8 };
+
+/// Emit a standalone program. `statics` are the `--ext` names, imported as
+/// `ext_0.zig` and on; the home's Zig cups that the program loads are
+/// collected in `linked`, and imported under the numbers that follow.
+pub fn generate(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.Diagnostic, loader: front.Loader, statics: []const []const u8, linked: *std.ArrayList(Extension)) front.Error![]const u8 {
+    var program: Program = .{ .a = a, .out = .{ .a = a }, .diagnostic = diagnostic, .loader = loader, .path = path, .statics = statics, .linked = linked };
     try program.out.append("const std = @import(\"std\");\nconst rt = @import(\"runtime.zig\");\n");
     for (statics, 0..) |_, index| {
         try program.out.print("const ext_{d} = @import(\"ext_{d}.zig\");\n", .{ index, index });
     }
     const root_unit = try binder.bind(a, path, tree, .program, diagnostic, null);
     const entry = try program.function(&root_unit, root_unit.root);
-    if (statics.len == 0) {
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(a, statics);
+    for (linked.items, statics.len..) |extension, index| {
+        try program.out.print("const ext_{d} = @import(\"ext_{d}.zig\");\n", .{ index, index });
+        try names.append(a, extension.name);
+    }
+    if (names.items.len == 0) {
         try program.out.print("pub fn main(init: std.process.Init.Minimal) u8 {{ return rt.entry(init, fn_{d}, ", .{entry});
         try program.out.string(path);
         try program.out.append("); }\n");
@@ -82,7 +94,7 @@ pub fn generate(a: Allocator, tree: *Node, path: []const u8, diagnostic: *front.
         try program.out.print("pub fn main(init: std.process.Init.Minimal) u8 {{ return rt.entryStatic(init, fn_{d}, ", .{entry});
         try program.out.string(path);
         try program.out.append(", &.{ ");
-        for (statics, 0..) |name, index| {
+        for (names.items, 0..) |name, index| {
             try program.out.append(".{ .name = ");
             try program.out.string(name);
             try program.out.print(", .register = ext_{d}.grappa_ext_register }}, ", .{index});
@@ -123,6 +135,8 @@ pub const Unit = struct {
     file: []const u8,
     source: []const u8,
     bare: bool,
+    /// The Wyhash of the source's bytes.
+    hash: u64,
     text: []const u8 = "",
     deps: []const []const u8 = &.{},
 };
@@ -215,6 +229,7 @@ const Program = struct {
     path: []const u8,
     statics: []const []const u8 = &.{},
     shared: ?*Shared = null,
+    linked: ?*std.ArrayList(Extension) = null,
     modules: std.StringHashMapUnmanaged(usize) = .empty,
     metas: std.StringHashMapUnmanaged([]const u8) = .empty,
     functions: usize = 0,
@@ -323,7 +338,7 @@ const Program = struct {
         if (p.shared) |shared| {
             const file = try std.fmt.allocPrint(p.a, "{s}{s}.cup", .{ std.fs.path.stem(src.path), if (kind == .bare_load) ".bare" else "" });
             try writeLibrary(p, try std.fmt.allocPrint(p.a, "rt.external(fn_{d})", .{id}), meta, "null");
-            try shared.units.append(p.a, .{ .file = file, .source = src.path, .bare = kind == .bare_load, .text = p.out.bytes.items, .deps = shared.deps.items });
+            try shared.units.append(p.a, .{ .file = file, .source = src.path, .bare = kind == .bare_load, .hash = std.hash.Wyhash.hash(0, src.text), .text = p.out.bytes.items, .deps = shared.deps.items });
             try shared.files.put(p.a, src.path, file);
             p.out = outer_out;
             p.functions = outer_functions;
@@ -804,7 +819,7 @@ const Function = struct {
                     const module = try f.program.module(source, node, .cup);
                     try f.site(node);
                     try f.sourceLoad(result, source, module, "cup");
-                } else {
+                } else if (!try f.homeLoad(node, result, item.path.data.string)) {
                     // An unresolved literal path behaves like a bare load the
                     // compiler cannot embed: the runtime `load` send produces
                     // the diagnostic instead of silently binding nil.
@@ -825,9 +840,27 @@ const Function = struct {
         return result;
     }
 
+    /// The load of a name that no file answers: the home's Zig cup, linked in
+    /// like an `--ext` one, or the reason it cannot be loaded.
+    fn homeLoad(f: *Function, node: *Node, result: usize, name: []const u8) front.Error!bool {
+        const loader = f.program.loader;
+        if (f.program.linked) |linked| if (loader.ext) |ext| if (try ext(loader.context, f.program.a, name)) |source| {
+            if (for (linked.items) |other| {
+                if (std.mem.eql(u8, other.name, name)) break false;
+            } else true) try linked.append(f.program.a, .{ .name = name, .source = source.text });
+            try f.site(node);
+            try f.staticLoad(result, name);
+            return true;
+        };
+        if (loader.missing) |missing| if (try missing(loader.context, f.program.a, name)) |reason|
+            return f.program.fail(node, reason);
+        return false;
+    }
+
     /// `--shared`: the load of the library `file`.
     fn sharedLoad(f: *Function, result: usize, file: []const u8, key: []const u8, how: []const u8) front.Error!void {
-        try f.program.shared.?.deps.append(f.program.a, file);
+        const dep = if (std.mem.eql(u8, how, "compiled")) try std.mem.concat(f.program.a, u8, &.{ "/", file }) else file;
+        try f.program.shared.?.deps.append(f.program.a, dep);
         try f.out.print("r[{d}] = try rt.loadCup(ctx, ", .{result});
         try f.out.string(file);
         try f.out.append(", ");
@@ -960,9 +993,14 @@ const Function = struct {
                     }
                 }
                 if (try loader.load(loader.context, f.program.a, f.program.path, args[0].data.string)) |source| {
-                    const module = try f.program.module(source, node, .bare_load);
+                    const module = try f.program.module(source, node, if (source.home) .cup else .bare_load);
                     try f.site(node);
-                    try f.sourceLoad(result, source, module, "bare");
+                    try f.sourceLoad(result, source, module, if (source.home) "cup" else "bare");
+                    if (source.home) try f.out.print("try rt.mergeCup(ctx, r[{d}]);\n", .{result});
+                    return;
+                }
+                if (try f.homeLoad(node, result, args[0].data.string)) {
+                    try f.out.print("try rt.mergeCup(ctx, r[{d}]);\n", .{result});
                     return;
                 }
             };

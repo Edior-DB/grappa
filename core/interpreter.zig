@@ -19,6 +19,8 @@ pub const State = struct {
     warnings: []const binder.Warning = &.{},
     eval_cache: std.StringHashMapUnmanaged(rt.Code) = .empty,
     module_aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The home's source cups loaded so far, by path.
+    home_cups: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn prepare(s: *State, path: []const u8, tree: *Node, diagnostic: *front.Diagnostic) front.Error!rt.Code {
         return s.prepareKind(path, tree, .program, diagnostic);
@@ -110,7 +112,9 @@ pub const State = struct {
         const origin = ctx.source orelse "<load>";
         const alias = try std.mem.concat(temporary, u8, &.{ origin, "\x00", name });
         if (s.module_aliases.get(alias)) |path| {
-            if (ctx.modules.get(path)) |result| return result;
+            // A home cup answers with its cup, as a compiled one does.
+            const known = if (s.home_cups.contains(path)) ctx.cups.get(path) else ctx.modules.get(path);
+            if (known) |result| return result;
         }
         if (try s.compiledCup(temporary, ctx, origin, name, alias)) |loaded| {
             // A bare load of a compiled cup keeps the classic merge-into-lobby
@@ -119,7 +123,12 @@ pub const State = struct {
             return loaded;
         }
         const source = (s.read(temporary, origin, name) catch |err|
-            return sourceError(ctx, .{}, err)) orelse return ctx.fail("could not load Grappa source");
+            return sourceError(ctx, .{}, err)) orelse return s.notFound(temporary, ctx, name);
+        if (source.home) {
+            const cup = try s.sourceCup(temporary, ctx, source, alias);
+            try rt.mergeCup(ctx, cup);
+            return cup;
+        }
         try ctx.awaitLoad(source.path);
         if (rt.isLoaded(ctx, source.path)) {
             const cached = ctx.modules.get(source.path) orelse return ctx.fail("source is not loaded");
@@ -154,7 +163,22 @@ pub const State = struct {
         }
         if (try s.compiledCup(temporary, ctx, origin, name, alias)) |loaded| return loaded;
         const source = (s.read(temporary, origin, name) catch |err|
-            return sourceError(ctx, .{}, err)) orelse return ctx.fail("could not load Grappa source");
+            return sourceError(ctx, .{}, err)) orelse return s.notFound(temporary, ctx, name);
+        return s.sourceCup(temporary, ctx, source, alias);
+    }
+
+    fn notFound(s: *State, temporary: std.mem.Allocator, ctx: *rt.Context, name: []const u8) rt.Failure {
+        if (s.loader.missing) |missing| {
+            const reason = missing(s.loader.context, temporary, name) catch |err|
+                return sourceError(ctx, .{}, err);
+            if (reason) |message| return ctx.failFmt("{s}", .{message});
+        }
+        return ctx.fail("could not load Grappa source");
+    }
+
+    /// Run the source as a cup, or answer with the one its path already has.
+    fn sourceCup(s: *State, temporary: std.mem.Allocator, ctx: *rt.Context, source: front.Source, alias: []const u8) rt.Failure!Value {
+        if (source.home) try s.home_cups.put(s.a, try s.a.dupe(u8, source.path), {});
         try ctx.awaitLoad(source.path);
         if (rt.isLoaded(ctx, source.path)) {
             try s.module_aliases.put(s.a, try s.a.dupe(u8, alias), try s.a.dupe(u8, source.path));

@@ -20,3 +20,24 @@ pub fn find(a: Allocator, io: std.Io, environment: *const std.process.Environ.Ma
     if (!std.mem.eql(u8, std.fs.path.basename(dir), "bin")) return dir;
     return std.fs.path.dirname(dir) orelse dir;
 }
+
+/// `find` for a mode that compiles or runs: a `GRAPPA_HOME` that is not a
+/// folder is reported, and null returned.
+pub fn require(a: Allocator, io: std.Io, environment: *const std.process.Environ.Map) !?[]const u8 {
+    return find(a, io, environment) catch |err| switch (err) {
+        error.NotAFolder => {
+            std.debug.print("grappa: GRAPPA_HOME is not a folder: {s}\n", .{environment.get("GRAPPA_HOME").?});
+            return null;
+        },
+        else => |other| return other,
+    };
+}
+
+/// The source of the cup `name` in the home folder `root`.
+pub fn source(a: Allocator, io: std.Io, root: []const u8, name: []const u8) !?[]const u8 {
+    inline for (.{ .{ "cups", ".pn" }, .{ "ext", ".zig" }, .{ "core/cups", ".zig" } }) |place| {
+        const path = try std.fs.path.join(a, &.{ root, place[0], try std.mem.concat(a, u8, &.{ name, place[1] }) });
+        if (std.Io.Dir.cwd().access(io, path, .{})) |_| return path else |_| {}
+    }
+    return null;
+}
