@@ -32,17 +32,22 @@ README "Installing cups"): `core/install.zig` and `core/install_git.zig`, with
 folder. There is no default collection address: `default_address` in
 `core/install.zig` is null (TODO); `--address` or `GRAPPA_CUPS` gives one.
 
-**Done: the `regex` cup**, the first of the collection, in
+**Done: the cups `regex`, `text` and `fs`**, the start of the collection, in
 `~/sources/grappa-cups`: a plain folder, not a Git repository yet. The
-collection must not live under Edior-DB.
+collection must not live under Edior-DB. Each has a README and a `test.pn`.
+Positions in `regex` and `text` count characters, as `slice` does.
 
 **Decided: a named argument always counts**, also past the number of arguments
 given, where classic Potion drops it.
 
 **Next, not started: Grappa beside Python for our own scripts.** The Python
 suite stays as the independent check; Grappa equivalents grow beside it and
-become tutorial material. Proposed: the cups `text` and `fs`, then a port of
-`tests/book.py`, then `json`, `test` and `pty`.
+become tutorial material. Proposed: a port of `tests/book.py`, then the cups
+`json`, `test` and `pty`.
+
+**Ideas of the maintainer's in the plans, not started:** `grappa project`
+(`plans/project.md`), `grappa install --source` (`plans/install.md`), mixins
+that never collide silently (`plans/mixins.md`).
 
 **Small things left open**
 
@@ -57,6 +62,11 @@ become tutorial material. Proposed: the cups `text` and `fs`, then a port of
 - `build --shared` is Linux only. A `,` or `:` in the path of the folder
   holding `libgrappa.so` is untested and probably breaks the run path.
 - `.cup` files made before 28 Dec must be rebuilt (the ABI token changed).
+- The API for Zig cups lacks an accessor for the contents of `Bytes`, a way to
+  raise an `Io` failure with a long message, and a hook at exit; `fs` works
+  around all three (`value.object.payload.bytes` is not API).
+- `load "text"` silently replaces a program's own `String trim` and the like
+  (`plans/mixins.md`).
 - `grappa install` was not tested over ssh or https, only with `file://` and
   local folders; nor were Git's credential questions.
 - A command run as `grappa NAME` inherits the 16 MB stack limit that Zig's
