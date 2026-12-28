@@ -1015,6 +1015,20 @@ installed cups: `stats.pn` or `stats.zig`, with its compiled `stats.cup`
 beside it (`build-cup --shared` makes it). Any other `cups/` holds your own
 `stats.cup` or `stats.pn`, and a `.zig` there is not used.
 
+`grappa install` puts a cup into the `cups/` of a project, or with `--user`
+into the user's, from a folder that holds a collection or from a single
+file, with what the cup loads:
+
+```sh
+grappa install --address ~/cups regex
+grappa install tools/stats.pn
+```
+
+It shows what it is going to do and asks. `cups.lock` records where each cup
+came from and a checksum of it: commit that file, and `grappa install` alone
+restores the cups. `grappa list`, `update` and `remove` do the rest. An
+installed cup is not sandboxed: install only what you would run yourself.
+
 For a cup of the home or an installed one, the compiled file is used while
 its sources are unchanged, else the `.pn` source, which then behaves like a
 compiled cup however it is loaded. A Zig source cannot be interpreted: an

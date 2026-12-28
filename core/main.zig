@@ -10,7 +10,7 @@ const repl = @import("repl.zig");
 const shared_build = @import("shared_build.zig");
 const home = @import("home.zig");
 const cups_build = @import("cups_build.zig");
-const cup_library = runtime.cup_library;
+const install = @import("install.zig");
 
 extern "c" fn isatty(fd: c_int) c_int;
 const version = "0.1.0";
@@ -43,11 +43,20 @@ const usage =
     \\       grappa [options] -e SOURCE [-- SCRIPT_ARGS...]
     \\       grappa [repl]
     \\       grappa NAME [ARGS...]
+    \\       grappa install [--user] [--yes] [--address ADDRESS] [--as NAME] [WHAT...]
+    \\       grappa list [--user]
+    \\       grappa remove [--user] NAME...
+    \\       grappa update [--user] [--yes] [NAME...]
     \\
     \\With no arguments at a terminal, and as `repl`, grappa reads and runs
     \\entries one at a time.
     \\
     \\With no file NAME here, `grappa NAME` runs bin/grappa-NAME of Grappa's home.
+    \\
+    \\install puts cups in cups/ of the project, the nearest folder upward with a
+    \\cups.lock, else this one. WHAT is NAME[@REF] of the collection at --address
+    \\or GRAPPA_CUPS, ADDRESS[@REF]#NAME, or a .pn or .zig file; without WHAT,
+    \\install restores what cups.lock lists. An installed cup is not sandboxed.
     \\
     \\For run and run-native, put launcher options before SOURCE.
     \\Arguments after SOURCE are available to the script in ARGV.
@@ -61,6 +70,8 @@ const usage =
     \\  --ext SPEC     link a Zig extension (PATH or name=PATH; repeatable; build, run-native, emit)
     \\  --tui          run in the built-in terminal UI
     \\  -c, --compile  compile a standalone native executable
+    \\  --user         install, list, remove, update: the user's cups, not a project's
+    \\  --yes          install, update: do not ask
     \\  --check        validate source and bindings
     \\  --emit-zig     print generated Zig
     \\
@@ -103,6 +114,8 @@ fn run(init: std.process.Init) !u8 {
     var output: ?[]const u8 = null;
     var ext_specs: std.ArrayList(ExtensionSpec) = .empty;
     var cursor: usize = 1;
+    if (args.len > 1) if (std.meta.stringToEnum(install.Command, args[1])) |command|
+        return manage(a, io, init, command, args[2..]);
     if (args.len > 1 and commandName(args[1]) and !namesScript(io, args[1]))
         return external(a, io, init, args[1]);
     const asked = args.len > 1 and std.mem.eql(u8, args[1], "repl");
@@ -365,6 +378,41 @@ fn defaultSignals() void {
     const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.PIPE, &default, null);
     std.posix.sigaction(.IO, &default, null);
+}
+
+/// `install`, `list`, `remove` and `update`: the arguments after the command.
+fn manage(a: std.mem.Allocator, io: std.Io, init: std.process.Init, command: install.Command, args: []const [:0]const u8) !u8 {
+    var options: install.Options = .{ .command = command };
+    var words: std.ArrayList([]const u8) = .empty;
+    const same = std.mem.eql;
+    var cursor: usize = 0;
+    var plain = false;
+    while (cursor < args.len) : (cursor += 1) {
+        const word: []const u8 = args[cursor];
+        if (plain or word.len == 0 or word[0] != '-') {
+            try words.append(a, word);
+        } else if (same(u8, word, "--")) {
+            plain = true;
+        } else if (same(u8, word, "-h") or same(u8, word, "--help")) {
+            try terminal.writeAll(1, usage);
+            return 0;
+        } else if (same(u8, word, "--user")) {
+            options.user = true;
+        } else if (same(u8, word, "--yes") and (command == .install or command == .update)) {
+            options.yes = true;
+        } else if (command == .install and (same(u8, word, "--address") or same(u8, word, "--as"))) {
+            cursor += 1;
+            if (cursor >= args.len) return invalid("missing option argument");
+            if (same(u8, word, "--as")) options.as = args[cursor] else options.address = args[cursor];
+        } else return invalid("unknown option");
+    }
+    options.words = words.items;
+    if (command == .list and words.items.len != 0) return invalid("list takes no names");
+    if (command == .remove and words.items.len == 0) return invalid("remove needs a name");
+    if (options.as != null and words.items.len != 1) return invalid("--as needs exactly one cup to install");
+    if (options.address != null and words.items.len == 0) return invalid("--address needs a cup to install");
+    const home_folder = try home.require(a, io, init.environ_map) orelse return 1;
+    return install.run(a, io, init.environ_map, home_folder, options);
 }
 
 fn homeCups(a: std.mem.Allocator, io: std.Io, variables: *const std.process.Environ.Map) !u8 {
@@ -644,32 +692,16 @@ const SourceLoader = struct {
         const path = try set.library(a, name);
         const made_from = try source.sourceOf(a, set, name) orelse return if (source.exists(path)) path else null;
         if (source.standalone) return null;
-        const bytes = try source.bytesOf(a, path, 256 * 1024 * 1024) orelse return null;
-        const info = try cup_library.parse(a, bytes);
-        const sound = if (info) |read_info| read_info.intact and read_info.kind == .compiled and
-            read_info.abi == @as(u32, @bitCast(runtime.abi_token)) and read_info.layout == host_api.layout else false;
-        const up_to_date = sound and try source.unchanged(a, made_from, info.?.inputs);
-        if (up_to_date) return path;
+        const state = home.built(a, source.io, path, made_from) catch return error.OutOfMemory;
+        if (state == .missing) return null;
+        if (state == .current) return path;
         if (!std.mem.endsWith(u8, made_from, ".zig")) return null;
         // What is wrong with an unsound file, loading it says.
-        if (sound and !source.warned.contains(path)) {
+        if (state == .old and !source.warned.contains(path)) {
             try source.warned.put(source.a, try source.a.dupe(u8, path), {});
             std.debug.print("grappa: warning: {s} is older than {s}; {s}\n", .{ path, made_from, set.advice });
         }
         return path;
-    }
-
-    /// Whether every input of a cup built from `root_source` is as it was.
-    fn unchanged(source: *SourceLoader, a: std.mem.Allocator, root_source: []const u8, inputs: []const cup_library.Input) frontend.Error!bool {
-        const cwd = std.Io.Dir.cwd();
-        const folder = std.fs.path.dirname(root_source).?;
-        const base: []const u8 = cwd.realPathFileAlloc(source.io, folder, a) catch folder;
-        for (inputs) |input| {
-            const path = try std.fs.path.resolve(a, &.{ base, input.path });
-            const bytes = try source.bytesOf(a, path, 256 * 1024 * 1024) orelse return false;
-            if (std.hash.Wyhash.hash(0, bytes) != input.hash) return false;
-        }
-        return true;
     }
 
     /// The Zig source that answers an extensionless `name`, and its set.

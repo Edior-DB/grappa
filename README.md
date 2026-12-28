@@ -263,7 +263,7 @@ Compiled cups use the same cup rules as source cups: `load "stats" as stats` bin
 
 A `cups/` with a file `cups.lock` beside it, and the user's `cups/`, hold **installed cups**: a source `NAME.pn` or `NAME.zig`, with its compiled `NAME.cup`, made by `build-cup --shared`, beside it. In step 2, a `cups/` without `cups.lock` holds files like any of your own: `NAME.cup`, else `NAME.pn`; a `NAME.zig` there is not used. A file that step 1 finds inside the home's `cups/` or an installed-cups folder is treated as a cup of that place.
 
-For the home's cups and installed ones, the compiled cup is taken while the sources it was built from are unchanged, or when it has no source. When it is missing or out of date, a `.pn` source is loaded instead. A Zig source cannot be interpreted: an out-of-date compiled cup is used with a warning, and without one the load is an error. Either says what to run: `make` in the home folder, or `grappa install` (`grappa install --user` for the user's cups), a command that does not exist yet. A `.pn` of these places behaves as a compiled cup does: a bare `load` runs it as a cup and then merges what it publishes.
+For the home's cups and installed ones, the compiled cup is taken while the sources it was built from are unchanged, or when it has no source. When it is missing or out of date, a `.pn` source is loaded instead. A Zig source cannot be interpreted: an out-of-date compiled cup is used with a warning, and without one the load is an error. Either says what to run: `make` in the home folder, or `grappa install` (`grappa install --user` for the user's cups). A `.pn` of these places behaves as a compiled cup does: a bare `load` runs it as a cup and then merges what it publishes.
 
 `build-cup --shared` with no SOURCE compiles every cup of the home into its `lib/`, which must be a writable folder: what `make` does. The Zig cups go first, then each `.pn` cup after the home cups it loads, up to four at a time. A cup that is current is not compiled again, and each one compiled is named. When one fails, its old `lib/NAME.cup` stays, the cups that load it are skipped, the others still finish, and the exit status is 1. Two sources of one name are refused before anything is compiled. A `lib/*.cup` without a source is reported and left alone.
 
@@ -295,6 +295,46 @@ grappa build driver.pn --ext counter.zig -o driver
 ```
 
 prints the same `true`, `10`, `11`, `11`, `12`, `12` sequence. `--ext` is repeatable, accepts `name=PATH` (the default registry name is the file stem), and is valid for `build`, `run-native`, and `emit`; for example `grappa run-native driver.pn --ext counter.zig` and `grappa emit driver.pn --ext counter.zig`. The extension is copied beside the generated program as `ext_0.zig` and called through `rt.entryStatic`; a literal `load "counter"` resolves through `rt.loadStaticCup`, and the static registry wins over sibling `.cup` and `.pn` files. There is a single runtime copy, so no ABI token or C-ABI error shim is involved. Registration failures surface at the `load` site and a built executable exits nonzero with the message; a missing `--ext` file fails like a missing script (`grappa: PATH: FileNotFound`). `tests/compatibility.py::test_static_extensions` pins the built and `run-native` outputs, precedence over a decoy `.pn`, `name=PATH`, failure diagnostics, and `emit` output.
+
+## Installing cups
+
+`grappa install` puts cups into the `cups/` of a project, or with `--user` into the user's `cups/`, and records each in `cups.lock`. The project is the nearest folder upward from the current one that has a `cups.lock`, else the current folder. Grappa's home folder is not a project.
+
+```sh
+grappa install --address ~/cups regex        # cup regex of the collection in ~/cups
+grappa install ~/cups#regex                  # the same
+grappa install tools/stats.pn                # one file
+grappa install                               # restore what cups.lock lists
+grappa list                                  # what is installed
+grappa update                                # read every cup again
+grappa remove regex
+```
+
+What to install is one of:
+
+- `NAME`, a cup of the collection at `--address ADDRESS`, else at `GRAPPA_CUPS`. There is no default collection. A NAME that Grappa brings along needs no install, unless an address is given.
+- `ADDRESS#NAME`, a cup of that collection. `ADDRESS` alone will do when it holds one cup.
+- A path to a `.pn` or `.zig` file.
+
+An address is a local folder, whose files are taken as they are. Git addresses are not supported yet.
+
+A collection holds the cup NAME as `NAME/NAME.pn`, `NAME/NAME.zig`, `NAME.pn` or `NAME.zig`, only one of them. What a cup loads by a literal name, and Grappa does not bring along, is installed from the same collection; for a single file the collection is its folder. A collection may not have symbolic links, and a source may be 16 MB at most.
+
+Before it changes anything, `install` shows each cup with its address, commit and file, and asks. `--yes` skips the question, and is required when standard input is not a terminal. A `.pn` cup stays source. A `.zig` cup is compiled, as `build-cup --shared` does it, and so needs Zig. When anything fails, the files and `cups.lock` stay as they were. **An installed cup is not sandboxed: it can do whatever your own programs can, and a `.zig` cup is native code.**
+
+- A name stands for one cup: the same name from another address or file is refused. `--as OTHER` installs it under another name.
+- A file in `cups/` that `cups.lock` does not list is never overwritten or removed, unless it has the same contents. A new `cups.lock` makes a bare `load` run the `.pn` files already in `cups/` as cups.
+- An installed source that was edited is never overwritten or removed: move your version elsewhere first.
+- `remove` refuses a cup that another installed cup loads, unless both are named.
+- A `cups/` that `install` creates in a project gets a `.gitignore` for `*.cup`.
+
+Commit `cups.lock`. It has a comment line, then one line for each cup, sorted by name:
+
+```
+NAME FILE SHA256 COMMIT REF ADDRESS
+```
+
+`FILE` is the path in the collection, and `COMMIT` and `REF` are `-` for a local folder. A relative local address is relative to the folder of `cups.lock`. After a clone, or with a new Grappa, `grappa install` fetches what is missing, checks it against the `SHA256`, and compiles what is not current, without asking. `grappa list` marks a cup that is `missing`, `edited`, `not compiled` or `old`.
 
 ## Error handling
 

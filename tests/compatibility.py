@@ -4,6 +4,7 @@ import codecs
 import concurrent.futures
 import contextlib
 import fcntl
+import hashlib
 import fnmatch
 import functools
 import os
@@ -5678,6 +5679,305 @@ def test_external_commands(root):
     assert answer(grappa("plain")) == (126, b"", f"grappa: {plain}: Permission denied\n".encode())
 
 
+def tree_of(folder):
+    """Every name under `folder`, with what a file holds or where a link goes."""
+    found = {}
+    for path in sorted(folder.rglob("*")):
+        name = str(path.relative_to(folder))
+        if path.is_symlink():
+            found[name] = ("link", os.readlink(path))
+        else:
+            found[name] = path.read_bytes() if path.is_file() else None
+    return found
+
+
+def put_files(folder, files):
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+
+
+class Installer:
+    """`grappa` with a home, a data folder and no user settings of its own."""
+
+    def __init__(self, root):
+        self.home, self.data = root / "home", root / "xdg/grappa"
+        (self.home / "lib").mkdir(parents=True)
+        self.environment = {**os.environ, "GRAPPA_HOME": str(self.home), "XDG_DATA_HOME": str(self.data.parent),
+                            "TMPDIR": str(run_directory() / "tmp")}
+        self.environment.pop("GRAPPA_CUPS", None)
+
+    def __call__(self, cwd, *args, status=0, compiles=False, **environment):
+        """The messages of `grappa *args` in `cwd`; its output for `run` and `list`."""
+        with compile_slot() if compiles else contextlib.nullcontext({}) as slot:
+            result = execute([GRAPPA, *args], text=True, cwd=cwd, timeout=COMPILE_LIMIT if compiles else INTERPRETED_LIMIT,
+                             env={**self.environment, **slot, **environment})
+        assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
+        if args[0] in ("run", "list"):
+            assert status != 0 or not result.stderr, (args, result.stderr)
+            return result.stdout if status == 0 else result.stderr
+        assert not result.stdout, (args, result.stdout)
+        return result.stderr
+
+    def refused(self, project, *args, status=1, cwd=None, **how):
+        """A failure that changes nothing under `project`."""
+        before = tree_of(project)
+        said = self(cwd or project, *args, status=status, **how)
+        assert tree_of(project) == before, (args, said, sorted(tree_of(project)))
+        return said
+
+
+def test_install(root):
+    """`grappa install`, `list`, `remove` and `update` with local folders and
+    files: what goes into `cups/` and `cups.lock`, and that a refusal leaves
+    both byte for byte as they were."""
+    grappa = Installer(root)
+    coll, other, project = root / "coll", root / "other", root / "project"
+    put_files(grappa.home, {"cups/shipped.pn": 'export S\nS = (): "shipped".\n'})
+    alpha = ('load "beta" as b\nload "gamma" as g\nload "shipped" as s\nexport A\n'
+             'A = ():\n  x = g Counter(4)\n  (b B(), x inc, s S())\n.\n')
+    put_files(coll, {
+        "README.md": "a collection\n",
+        "alpha/alpha.pn": alpha, "alpha/test.pn": "1 say\n",
+        "beta.pn": 'export B\nB = (): "beta".\n',
+        "lost.pn": 'load "beta" as b\nload "nowhere"\n',
+        "slash.pn": 'load "sub/beta"\n',
+        "binary.pn": 'x = load "beta.cup"\n',
+        "syntax.pn": 'x = (\n',
+        "broken.zig": "not Zig\n",
+        "native.pn": 'load "broken" as b\n',
+        "twice.pn": "1\n", "twice/twice.pn": "1\n",
+        "delta.pn": 'export D\nD = (): "delta".\n'})
+    (coll / "gamma").mkdir()
+    shutil.copy("ext/counter.zig", coll / "gamma/gamma.zig")
+    (coll / "link.pn").symlink_to("beta.pn")
+    (coll / "linked").symlink_to("alpha")
+    (coll / "linked.pn").write_text('load "link"\n')
+    (coll / "big.pn").write_text("#" * (16 * 1024 * 1024 + 1))
+    put_files(other, {"beta.pn": 'export B\nB = (): "other".\n'})
+    put_files(project, {"main.pn": 'load "alpha" as a\na A() say\n', "sub/keep.txt": ""})
+    cups, lock = project / "cups", project / "cups.lock"
+    sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    at = lambda *words: ("install", "--yes", "--address", coll, *words)
+
+    # Where from, and what needs no install.
+    said = grappa.refused(project, "install", "--yes", "beta")
+    assert "--address" in said and "GRAPPA_CUPS" in said, said
+    grappa.refused(project, "install", "--yes", "beta", GRAPPA_CUPS="")
+    assert "comes with Grappa" in grappa(project, "install", "shipped")
+    assert not cups.exists() and not lock.exists()
+
+    # Usage.
+    for args in (("install", "--as", "x", "a", "b"), ("install", "--what"), ("remove",), ("list", "beta"),
+                 ("install", "--address", coll), ("list", "--yes")):
+        grappa.refused(project, *args, status=2)
+
+    # The question, without a terminal and on one.
+    said = grappa.refused(project, "install", "--address", coll, "beta")
+    assert "--yes" in said and "beta: new" in said, said
+    assert not cups.exists()
+    for answer in (b"n\n", b"\n", b"\x04"):
+        before = tree_of(project)
+        status, said = answered(grappa, project, answer, "install", "--address", coll, "beta")
+        assert status == 1 and b"nothing was changed" in said and tree_of(project) == before, (answer, status, said)
+    before = tree_of(project)
+    status, said = answered(grappa, project, b"\x03", "install", "--address", coll, "beta")
+    assert status == 1 and b"nothing was changed" in said and tree_of(project) == before, (status, said)
+    status, said = answered(grappa, project, b"y\n", "install", "--address", coll, "beta")
+    assert status == 0 and b"installed beta" in said, (status, said)
+    assert lock.read_text().splitlines()[1:] == [f"beta beta.pn {sha(coll / 'beta.pn')} - - {coll}"]
+    assert (cups / ".gitignore").read_text() == "*.cup\n" and (cups / "beta.pn").read_bytes() == (coll / "beta.pn").read_bytes()
+    grappa(project, "remove", "beta")
+    assert lock.read_text().count("\n") == 1 and not (cups / "beta.pn").exists()
+
+    # Every refusal, on a project that has a cup.
+    grappa(project, *at("delta"), GRAPPA_ZIG="/nonexistent/zig")
+    for words, message in (
+            (("nowhere",), "there is no cup nowhere"),
+            (("lost",), 'lost loads "nowhere"'),
+            (("slash",), 'slash loads "sub/beta"'),
+            (("binary",), 'binary loads "beta.cup"'),
+            (("syntax",), "syntax.pn:"),
+            (("twice",), "holds twice twice"),
+            (("link",), "symbolic link"),
+            (("linked",), "symbolic link"),
+            (("big",), "larger than 16 MB"),
+            (("beta@v1",), "@v1 is for Git addresses"),
+            (("beta@",), "nothing follows"),
+            (("--as", "1x", "beta"), "not a cup name")):
+        said = grappa.refused(project, *at(*words))
+        assert message in said, (words, said)
+    said = grappa.refused(project, *at("gamma"), GRAPPA_ZIG="/nonexistent/zig")
+    assert "could not compile gamma" in said, said
+    said = grappa.refused(project, *at("native"), compiles=True)
+    assert "could not compile broken" in said, said
+    for address, message in (("-x", "begin with '-'"), ("a\tb", "control character"),
+                             ("https://me:secret@example.org/cups", "password"),
+                             ("me:secret@example.org:cups", "password"),
+                             ("https://example.org/cups", "not supported yet")):
+        said = grappa.refused(project, "install", "--yes", "--address", address, "beta")
+        assert message in said and "secret" not in said, (address, said)
+    said = grappa.refused(project, "install", "--yes", coll)
+    assert "holds" in said and "alpha beta" in said, said
+    grappa.refused(project, "remove", "beta")
+    grappa.refused(project, "update", "beta")
+
+    # What a cup loads comes along; GRAPPA_CUPS gives the collection, relative
+    # to where grappa runs, and the lock records it from its own folder.
+    said = grappa(project / "sub", "install", "--yes", "alpha", GRAPPA_CUPS="../../coll", compiles=True)
+    assert all(line in said for line in ("alpha: new", "beta: new", "gamma: new", "native code")), said
+    assert [line.split(" ", 5) for line in lock.read_text().splitlines()[1:]] == [
+        [name, file, sha(coll / file), "-", "-", address] for name, file, address in (
+            ("alpha", "alpha/alpha.pn", "../coll"), ("beta", "beta.pn", "../coll"),
+            ("delta", "delta.pn", str(coll)), ("gamma", "gamma/gamma.zig", "../coll"))]
+    assert not (cups / ".grappa-install").exists() and not (cups / "shipped.pn").exists()
+    ran = "(beta, 5, shipped)\n"
+    assert grappa(project, "run", "main.pn") == ran
+    assert grappa(project / "sub", "list").splitlines() == [
+        "alpha  pn  ../coll  -", "beta  pn  ../coll  -", f"delta  pn  {coll}  -", "gamma  zig  ../coll  -"]
+    assert "unchanged" in grappa(project, *at("alpha"))
+    assert "is installed" in grappa(project, "install")
+    assert "up to date" in grappa(project, "update")
+
+    # One name, one origin.
+    said = grappa.refused(project, "install", "--yes", "--address", other, "beta")
+    assert "is installed from" in said and "--as" in said, said
+    grappa(project, "install", "--yes", "--as", "beta2", other / "beta.pn")
+    assert f"beta2 beta.pn {sha(other / 'beta.pn')} - - {other}" in lock.read_text()
+    assert "named beta" in grappa.refused(project, *at("beta", other / "beta.pn"))
+    grappa(project, "remove", "beta2")
+
+    # A file that the lock does not list stays, unless it is the same.
+    (cups / "one.pn").write_text("mine\n")
+    put_files(root / "solo", {"one.pn": "export O\nO = 1\n"})
+    assert "does not list it" in grappa.refused(project, "install", "--yes", root / "solo")
+    (cups / "one.pn").unlink()
+    (cups / "one.cup").write_text("mine\n")
+    assert "does not list it" in grappa.refused(project, "install", "--yes", root / "solo#one")
+    (cups / "one.cup").unlink()
+    shutil.copy(root / "solo/one.pn", cups / "one.pn")
+    assert "there already" in grappa(project, "install", "--yes", root / "solo")
+    grappa(project, "remove", "one")
+
+    # An edited source is neither replaced nor removed.
+    kept = (cups / "beta.pn").read_text()
+    (cups / "beta.pn").write_text(kept + "# mine\n")
+    for args in (at("beta"), ("update", "--yes"), ("remove", "alpha", "beta"), ("install",)):
+        said = grappa.refused(project, *args)
+        assert "beta.pn was edited" in said, (args, said)
+    assert "beta  pn  ../coll  -  edited\n" in grappa(project, "list")
+    (cups / "beta.pn").write_text(kept)
+
+    # A moved and a copied project.
+    project.rename(root / "moved")
+    project, cups, lock = root / "moved", root / "moved/cups", root / "moved/cups.lock"
+    assert grappa(project, "run", "main.pn") == ran
+    copy = root / "copy"
+    shutil.copytree(project, copy, ignore=shutil.ignore_patterns("*.cup", "alpha.pn", "beta.pn"))
+    listed = grappa(copy, "list")
+    assert "alpha  pn  ../coll  -  missing\n" in listed and "gamma  zig  ../coll  -  not compiled\n" in listed, listed
+    # A source that is not what the lock records changes nothing.
+    beta = coll / "beta.pn"
+    first = beta.read_text()
+    beta.write_text('load "delta" as d\nload "epsilon" as e\nexport B\nB = (): e E() + d D().\n')
+    assert "is not what cups.lock records" in grappa.refused(copy, "install")
+    beta.write_text(first)
+    # A move that fails half way is undone.
+    (copy / "cups/gamma.cup").mkdir()
+    said = grappa.refused(copy, "install", compiles=True)
+    assert "could not move" in said and "nothing was changed" in said, said
+    (copy / "cups/gamma.cup").rmdir()
+    locked = (copy / "cups.lock").read_bytes()
+    said = grappa(copy, "install", compiles=True)
+    assert "alpha: is fetched" in said and "Install?" not in said, said
+    assert (copy / "cups.lock").read_bytes() == locked and grappa(copy, "run", "main.pn") == ran
+
+    # Update takes the newest state, with what that loads.
+    beta.write_text('load "epsilon" as e\nexport B\nB = (): e E().\n')
+    (coll / "epsilon.pn").write_text('export E\nE = (): "epsilon".\n')
+    said = grappa.refused(project, "update")
+    assert "beta: replaces" in said and "epsilon: new" in said and "--yes" in said, said
+    said = grappa(project, "update", "--yes", "beta")
+    assert "installed beta" in said and "installed epsilon" in said and "alpha" not in said, said
+    assert grappa(project, "run", "main.pn") == "(epsilon, 5, shipped)\n"
+
+    # Remove: not what another installed cup loads.
+    for name, needs in (("epsilon", "beta loads epsilon"), ("beta", "alpha loads beta"), ("gamma", "alpha loads gamma")):
+        assert needs in grappa.refused(project, "remove", name)
+    grappa(project, "remove", "alpha", "gamma", "beta", "epsilon")
+    assert sorted(path.name for path in cups.iterdir()) == [".gitignore", "delta.pn"], list(cups.iterdir())
+
+    # A lock that cannot be read is named by line and left as it is.
+    text = lock.read_text()
+    for line in ("delta delta.pn", "delta ../delta.pn " + "0" * 64 + " - - .", "x x.pn " + "0" * 64 + " - - -x",
+                 text.splitlines()[1]):
+        lock.write_text(text + line + "\n")
+        for args in (at("beta"), ("install",), ("update",), ("remove", "delta"), ("list",)):
+            assert "cups.lock:3:" in grappa.refused(project, *args), (line, args)
+    lock.write_text(text)
+
+    # The user's cups, and a new lock beside cups that are there.
+    grappa(project, "install", "--user", "--yes", coll / "delta.pn")
+    users = grappa.data / "cups"
+    assert (users / "delta.pn").exists() and not (users / ".gitignore").exists()
+    put_files(root / "plain", {"cups/own.pn": "1\n", "main.pn": 'load "delta" as d\nd D() say\n'})
+    assert grappa(root / "plain", "run", "main.pn") == "delta\n"
+    assert grappa(root / "plain", "list", "--user") == f"delta  pn  {coll}  -\n"
+    said = grappa(root / "plain", *at("delta"))
+    assert "bare load" in said and "own.pn" in said, said
+    grappa(root / "plain", "remove", "--user", "delta")
+
+    # Grappa's own folder is no project.
+    assert "--user" in grappa.refused(grappa.home, *at("beta"))
+
+    # One install at a time.
+    fd = os.open(cups, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with subprocess.Popen([GRAPPA, *map(str, at("beta"))], cwd=project, env=grappa.environment,
+                              stderr=subprocess.PIPE, process_group=0) as proc:
+            LIVE.add(proc.pid)
+            try:
+                wait_for_output(proc, proc.stderr.fileno(), b"waiting for another grappa")
+                assert not (cups / "beta.pn").exists()
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                proc.communicate(timeout=INTERPRETED_LIMIT)
+                assert proc.returncode == 0 and (cups / "beta.pn").exists()
+            finally:
+                if proc.poll() is None:
+                    kill_group(proc.pid)
+                LIVE.discard(proc.pid)
+    finally:
+        os.close(fd)
+
+
+def answered(grappa, cwd, answer, *args):
+    """The status and messages of `grappa *args` on a terminal that answers."""
+    master, slave = pty.openpty()
+    said = bytearray()
+    try:
+        with subprocess.Popen([GRAPPA, *map(str, args)], cwd=cwd, env=grappa.environment, stdin=slave,
+                              stdout=slave, stderr=slave, start_new_session=True,
+                              preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as proc:
+            LIVE.add(proc.pid)
+            try:
+                said += wait_for_output(proc, master, b"[y/N] ")
+                os.write(master, answer)
+                deadline = time.monotonic() + INTERPRETED_LIMIT
+                while proc.poll() is None or select.select([master], [], [], 0)[0]:
+                    assert time.monotonic() < deadline, bytes(said)
+                    if select.select([master], [], [], 0.05)[0]:
+                        said += os.read(master, 4096)
+            finally:
+                if proc.poll() is None:
+                    kill_group(proc.pid)
+                LIVE.discard(proc.pid)
+    finally:
+        os.close(master)
+        os.close(slave)
+    return proc.returncode, bytes(said)
+
+
 FIXTURES = (
     test_cli,
     test_command_dispatch,
@@ -5722,6 +6022,7 @@ FIXTURES = (
     test_shared,
     test_home_cups,
     test_installed_cups,
+    test_install,
     test_build_cups,
     test_external_commands,
 )
@@ -5841,10 +6142,11 @@ AFFECTS = (
     ("tests/tui_ncurses.py", ("tui",)),
     ("core/host.zig core/host_api.zig core/hosted/* core/emitter.zig",
      ("check_core", "test_hosted", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "test_static_extensions", "test_errors", "tui")),
-    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
-    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_build_cups", "test_compiled_cups", "tui")),
+    ("core/home.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_install", "test_build_cups", "test_compiled_cups", "test_external_commands", "tui")),
+    ("core/shared_build.zig core/shared_lib.zig core/cup_library.zig", ("check_core", "test_shared", "test_home_cups", "test_installed_cups", "test_install", "test_build_cups", "test_compiled_cups", "tui")),
     ("core/cups_build.zig", ("test_build_cups",)),
-    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_installed_cups", "test_build_cups", "test_external_commands")),
+    ("core/install*.zig", ("test_install",)),
+    ("core/main.zig", (*CORE_SET, "test_home_cups", "test_installed_cups", "test_install", "test_build_cups", "test_external_commands")),
     ("core/runtime.zig core/interpreter.zig core/frontend.zig core/binder.zig", CORE_SET),
     ("core/repl.zig core/line_editor.zig core/show.zig", ("test_repl",)),
     ("core/relalg.zig core/mixin.zig", ("check_core", "test_mixins")),
@@ -5863,7 +6165,7 @@ AFFECTS = (
 # Which of the two Zig test roots a source file belongs to; any other source
 # is part of the runtime.
 BINDER_SOURCES = ("core/binder.zig", "core/frontend.zig", "core/syntax.zig")
-NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/cups_build.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
+NOT_UNIT_TESTED = ("core/main.zig", "core/home.zig", "core/shared_build.zig", "core/cups_build.zig", "core/install.zig", "core/shared_lib.zig", "core/host.zig", "core/host_api.zig", "core/hosted/runtime.zig",
                    "core/hosted/cli.zig", "core/hosted/terminal.zig", "core/emitter.zig", "core/interpreter.zig", "core/repl.zig")
 # Source files with unit tests of their own.
 OWN_TESTS = ("core/line_editor.zig", "core/show.zig")

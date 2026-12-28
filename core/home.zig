@@ -2,6 +2,9 @@
 //! cups. Only `grappa` itself asks for the home: what it finds is not put in
 //! the environment of child programs.
 const std = @import("std");
+const runtime = @import("runtime.zig");
+const host_api = @import("host_api.zig");
+const cup_library = runtime.cup_library;
 const Allocator = std.mem.Allocator;
 
 /// The real path of `GRAPPA_HOME` when it is set and not empty, which must be
@@ -102,4 +105,32 @@ pub fn installed(a: Allocator, io: std.Io, folder: []const u8, user_data: ?[]con
 pub fn exists(io: std.Io, path: []const u8) bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;
+}
+
+/// A compiled cup beside its source, as `load` judges it: `unsound` is not a
+/// whole library of this Grappa, `old` was built from other sources.
+pub const Built = enum { missing, unsound, old, current };
+
+/// The state of the library at `path`, whose root source is `root_source`.
+pub fn built(a: Allocator, io: std.Io, path: []const u8, root_source: []const u8) !Built {
+    const bytes = try bytesOf(a, io, path) orelse return .missing;
+    const info = try cup_library.parse(a, bytes) orelse return .unsound;
+    if (!info.intact or info.kind != .compiled or info.abi != @as(u32, @bitCast(runtime.abi_token)) or info.layout != host_api.layout)
+        return .unsound;
+    const cwd = std.Io.Dir.cwd();
+    const folder = std.fs.path.dirname(root_source).?;
+    const base: []const u8 = cwd.realPathFileAlloc(io, folder, a) catch folder;
+    for (info.inputs) |input| {
+        const made_from = try std.fs.path.resolve(a, &.{ base, input.path });
+        const now = try bytesOf(a, io, made_from) orelse return .old;
+        if (std.hash.Wyhash.hash(0, now) != input.hash) return .old;
+    }
+    return .current;
+}
+
+fn bytesOf(a: Allocator, io: std.Io, path: []const u8) !?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 * 1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
 }
