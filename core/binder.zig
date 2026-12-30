@@ -137,6 +137,9 @@ pub const LiteralChecker = struct {
     /// Every name the checked units assign, take as a parameter, `def`, list in
     /// a mixin's `requires` or load as.
     assigned: std.StringHashMapUnmanaged(void) = .empty,
+    /// The words of the Zig sources of the loaded cups. Any may be a name the
+    /// cup defines, so none is reported, and none is suggested.
+    heard: std.StringHashMapUnmanaged(void) = .empty,
     /// Some definitions cannot be seen, so no name can be called unanswered.
     blind: bool = false,
     /// Some unit mentions `shell`, `CLI` or `systemCLI`.
@@ -166,7 +169,7 @@ pub const LiteralChecker = struct {
         var kept: std.ArrayList(Warning) = .empty;
         for (checker.candidates.items) |item| {
             if (item.unanswered) {
-                if (!judging or known.contains(item.name)) continue;
+                if (!judging or known.contains(item.name) or checker.heard.contains(item.name)) continue;
                 // Words after a literal are messages, whatever else the program runs.
                 const never_cli = if (item.command) |receiver| isLiteral(receiver) else item.never_cli;
                 if (checker.mentions_cli and !never_cli) continue;
@@ -707,25 +710,46 @@ const Binder = struct {
     /// loaded source as its own unit of `kind` (a bare load is classic, a
     /// `load "x" as y` sub-unit is a cup). A module is bound once.
     fn checkLoad(b: *Binder, checker: *LiteralChecker, node: *Node, name: []const u8, kind: UnitKind) front.Error!void {
+        var behind: ?front.Source = null;
         if (checker.loader.cup) |cup| {
             if (try cup(checker.loader.context, b.a, b.path, name)) |cup_path| {
-                checker.blind = true;
-                // A compiled cup is opaque: record it as checked with no
-                // exports, since there is no source to bind-validate.
-                if (!checker.checked_modules.contains(cup_path)) {
+                if (checker.checked_modules.contains(cup_path)) return;
+                behind = try b.lookBehind(checker, name, cup_path);
+                if (behind) |source| {
+                    // A source that leads back to its own library is no cycle
+                    // of the program's.
+                    if (checker.isLoading(source.path) or std.mem.eql(u8, source.path, b.path)) return;
+                } else {
+                    // A compiled cup is opaque: record it as checked with no
+                    // exports, since there is no source to bind-validate.
                     const exports = try b.a.dupe([]const u8, &.{});
                     try checker.checked_modules.put(b.a, cup_path, .{ .kind = kind, .exports = exports });
+                    return;
                 }
-                return;
             }
         }
-        const source = (try checker.loader.load(checker.loader.context, b.a, b.path, name)) orelse {
-            checker.blind = true;
+        const source = behind orelse (try checker.loader.load(checker.loader.context, b.a, b.path, name)) orelse {
+            // A Zig cup has words only, never a source to bind.
+            _ = try b.lookBehind(checker, name, null);
             return;
         };
         if (checker.checked_modules.contains(source.path)) return;
         if (checker.isLoading(source.path)) return b.fail(node, "cyclic literal load");
         if (checker.module_depth == checker.active_modules.len) return b.fail(node, "literal load nesting is too deep");
+        const noted = checker.candidates.items.len;
+        b.checkSource(checker, source, kind) catch |err| {
+            // The program runs the library, so a broken source behind it is
+            // no error of the program's: its names just cannot be seen.
+            if (behind == null or err != error.Syntax) return err;
+            b.diagnostic.* = .{};
+            checker.candidates.shrinkRetainingCapacity(noted);
+            checker.blind = true;
+            try checker.checked_modules.put(b.a, source.path, .{ .kind = .cup, .exports = try b.a.dupe([]const u8, &.{}) });
+        };
+    }
+
+    /// Bind a loaded source as a unit of its own.
+    fn checkSource(b: *Binder, checker: *LiteralChecker, source: front.Source, kind: UnitKind) front.Error!void {
         checker.active_modules[checker.module_depth] = source.path;
         checker.module_depth += 1;
         defer checker.module_depth -= 1;
@@ -739,6 +763,32 @@ const Binder = struct {
         // The export names are slices of the module source; only the list itself is the sub-unit's.
         const exports = try b.a.dupe([]const u8, sub.exports orelse &.{});
         try checker.checked_modules.put(b.a, source.path, .{ .kind = unit_kind, .exports = exports });
+    }
+
+    /// The Grappa source of a cup that `load` does not read, if there is one.
+    /// Otherwise the words of its Zig sources are heard, or, with none to
+    /// read, the run is blind.
+    fn lookBehind(b: *Binder, checker: *LiteralChecker, name: []const u8, cup_path: ?[]const u8) front.Error!?front.Source {
+        const behind = checker.loader.behind orelse {
+            checker.blind = true;
+            return null;
+        };
+        switch (try behind(checker.loader.context, b.a, b.path, name, cup_path)) {
+            .unseen => checker.blind = true,
+            .grappa => |source| return source,
+            .zig => |texts| for (texts) |text| try hear(b.a, checker, text),
+        }
+        return null;
+    }
+
+    /// Every run of ASCII letters, digits and `_` that starts with no digit.
+    fn hear(a: Allocator, checker: *LiteralChecker, text: []const u8) Allocator.Error!void {
+        var start: usize = 0;
+        for (0..text.len + 1) |i| {
+            if (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) continue;
+            if (i > start and !std.ascii.isDigit(text[start])) try checker.heard.put(a, text[start..i], {});
+            start = i + 1;
+        }
     }
 
     // Cup pre-binding: a pure collection walk that registers every

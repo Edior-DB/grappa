@@ -302,7 +302,7 @@ fn run(init: std.process.Init) !u8 {
         try cwd.createDirPath(io, sources);
         const token = try std.fmt.allocPrint(a, "pub const value: c_int = {d};\n", .{runtime.abi_token});
         try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ template, "token.zig" }), .data = token });
-        inline for (.{ "runtime.zig", "cli.zig", "terminal.zig" }) |module| {
+        inline for (supplied_modules) |module| {
             const module_path = try std.fs.path.join(a, &.{ template, module });
             try cwd.writeFile(io, .{ .sub_path = module_path, .data = @embedFile("hosted/" ++ module) });
         }
@@ -471,6 +471,9 @@ fn report(path: []const u8, err: frontend.Error, diagnostic: frontend.Diagnostic
 /// Finds what `load` names: by a search upward from the loading file, then in
 /// the start folder; for a plain name that neither has, in the `cups/` of
 /// those folders, in Grappa's home and in the user's cups, in that order.
+/// The modules of the runtime that a build puts beside a cup's Zig source.
+const supplied_modules = [_][]const u8{ "runtime.zig", "cli.zig", "terminal.zig" };
+
 const SourceLoader = struct {
     a: std.mem.Allocator,
     io: std.Io,
@@ -504,7 +507,7 @@ const SourceLoader = struct {
     }
 
     fn loader(source: *SourceLoader) frontend.Loader {
-        return .{ .context = source, .load = load, .cup = resolveCup, .ext = extensionSource, .missing = missing };
+        return .{ .context = source, .load = load, .cup = resolveCup, .ext = extensionSource, .missing = missing, .behind = behind };
     }
 
     fn valid(name: []const u8) bool {
@@ -732,6 +735,67 @@ const SourceLoader = struct {
         if (source.standalone) return null;
         const cup = try source.zigCup(a, origin, name) orelse return null;
         return try std.fmt.allocPrint(a, "cup '{s}' is not compiled: {s}; {s}", .{ name, cup.path, cup.set.advice });
+    }
+
+    /// Beside the compiled cup, or for one of the home's `lib/` in the home,
+    /// its Grappa source or its Zig source; without a library, the Zig cup
+    /// that `name` takes. The library itself is not opened.
+    fn behind(context: *anyopaque, a: std.mem.Allocator, origin: []const u8, name: []const u8, library: ?[]const u8) frontend.Error!frontend.Behind {
+        const source: *SourceLoader = @ptrCast(@alignCast(context));
+        const path = if (library) |path| try source.madeFrom(a, path) orelse return .unseen else blk: {
+            const cup = try source.zigCup(a, origin, name) orelse return .unseen;
+            break :blk cup.path;
+        };
+        if (std.mem.endsWith(u8, path, ".zig")) return source.zigSources(a, path);
+        var result = try source.read(a, path) orelse return .unseen;
+        result.cup = true;
+        return .{ .grappa = result };
+    }
+
+    /// The source of the library at `path`.
+    fn madeFrom(source: *SourceLoader, a: std.mem.Allocator, path: []const u8) frontend.Error!?[]const u8 {
+        const folder = std.fs.path.dirname(path) orelse "";
+        const stem = std.fs.path.stem(path);
+        for ([_][]const u8{ ".pn", ".zig" }) |suffix| {
+            const beside = try std.fs.path.join(a, &.{ folder, try std.mem.concat(a, u8, &.{ stem, suffix }) });
+            if (source.exists(beside)) return beside;
+        }
+        const own = try home.ofHome(a, source.home);
+        const lib = source.real(a, try std.fs.path.join(a, &.{ source.home, own.lib }));
+        return if (std.mem.eql(u8, folder, lib)) try source.sourceOf(a, own, stem) else null;
+    }
+
+    fn isSupplied(module: []const u8) bool {
+        for (supplied_modules) |name| if (std.mem.eql(u8, module, name)) return true;
+        return false;
+    }
+
+    /// The Zig source at `root` and the files it imports by a relative path,
+    /// each once, except the modules of the runtime.
+    fn zigSources(source: *SourceLoader, a: std.mem.Allocator, root: []const u8) frontend.Error!frontend.Behind {
+        var paths: std.ArrayList([]const u8) = .empty;
+        var texts: std.ArrayList([]const u8) = .empty;
+        try paths.append(a, try std.fs.path.resolve(a, &.{ source.root, root }));
+        var next: usize = 0;
+        while (next < paths.items.len) : (next += 1) {
+            const data = try source.bytesOf(a, paths.items[next], 16 * 1024 * 1024) orelse return .unseen;
+            try texts.append(a, data);
+            var tokens = std.zig.Tokenizer.init(try a.dupeSentinel(u8, data, 0));
+            var token = tokens.next();
+            while (token.tag != .eof) : (token = tokens.next()) {
+                if (token.tag != .builtin or !std.mem.eql(u8, tokens.buffer[token.loc.start..token.loc.end], "@import")) continue;
+                if (tokens.next().tag != .l_paren) continue;
+                const literal = tokens.next();
+                if (literal.tag != .string_literal) continue;
+                const imported = tokens.buffer[literal.loc.start + 1 .. literal.loc.end - 1];
+                if (!std.mem.endsWith(u8, imported, ".zig") or isSupplied(imported) or std.fs.path.isAbsolute(imported)) continue;
+                const path = try std.fs.path.resolve(a, &.{ std.fs.path.dirname(paths.items[next]).?, imported });
+                for (paths.items) |other| {
+                    if (std.mem.eql(u8, other, path)) break;
+                } else try paths.append(a, path);
+            }
+        }
+        return .{ .zig = texts.items };
     }
 
     /// Check that a file exists without reading it.

@@ -2225,6 +2225,36 @@ def test_check_unknown(root):
     # Nor in what reads as command words.
     check('shell echo hi\n"abc" lenght say\nsh = shell\nsh lenght say\n', (2, 7, "lenght", "length"))
 
+    # A compiled cup is not opened: the words of the Zig source beside it are
+    # known names, never suggested ones.
+    (root / "zcup.cup").write_bytes(b"not a library")
+    zig = root / "zcup.zig"
+    zig.write_text('const rt = @import("runtime.zig");\nconst cli = @import("cli.zig");\n// frobnicate 9zorblax\n'
+                   '// @import("zcup_nowhere.zig")\nconst more = @import("zcup_more.zig");\n')
+    more = root / "zcup_more.zig"
+    more.write_text('pub const name = "twiddle_all";\nconst back = @import("zcup.zig");\n')
+    check('load "zcup"\n"a" frobnicate\n"a" twiddle_all\n')
+    check('load "zcup" as z\nz frobnicate\nz lenght\n', (3, 3, "lenght", "length"))
+    check('load "zcup.cup"\n"a" frobnicat\n"a" zorblax\n', (2, 5, "frobnicat"), (3, 5, "zorblax"))
+    more.unlink()
+    check('load "zcup"\n"abc" lenght\n')
+    zig.unlink()
+    check('load "zcup"\n"abc" lenght\n')
+
+    # One made from Grappa source is checked through the source beside it.
+    (root / "gcup.cup").write_bytes(b"not a library")
+    made = root / "gcup.pn"
+    made.write_text("String shout = (): self.\nBox = (x): x lenght.\n")
+    source.write_text('load "gcup"\n"a" shout\n"a" shoot\n')
+    result = invoke("check", source)
+    expected = warning(made, 2, 14, "lenght", "length") + warning(source, 3, 5, "shoot", "shout")
+    assert (result.returncode, result.stderr) == (0, expected), result.stderr
+    # The program runs the library, so a broken source beside it is no error.
+    made.write_text("export Size\nSize = (x): x at k.\nmissing ++\n")
+    check('load "gcup" as g\n"abc" lenght\n')
+    made.write_text("Size = (x: \n")
+    check('load "gcup" as g\n"abc" lenght\n')
+
 
 def test_cups(root):
     """Source cups (plans/cups.md, plans/binding.md §7-8): load-as binding, the

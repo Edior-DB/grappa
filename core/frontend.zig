@@ -29,6 +29,17 @@ pub const Loader = struct {
     /// Why `name` is not loaded when there is a source that needs compiling.
     /// Asked when `cup`, `load` and `ext` find nothing.
     missing: ?*const fn (*anyopaque, Allocator, []const u8, []const u8) Error!?[]const u8 = null,
+    /// What `check` can read of a cup that `load name` takes: of the compiled
+    /// one at the given path, or, without a path, of a Zig source.
+    behind: ?*const fn (*anyopaque, Allocator, []const u8, []const u8, ?[]const u8) Error!Behind = null,
+};
+pub const Behind = union(enum) {
+    /// No source, or one that cannot be read.
+    unseen,
+    /// The Grappa source of a compiled cup.
+    grappa: Source,
+    /// The texts of a Zig cup's sources.
+    zig: []const []const u8,
 };
 
 pub const Kind = enum {

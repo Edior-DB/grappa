@@ -1206,8 +1206,8 @@ These bite everyone; the fixtures guard each one.
 - **A message that nothing answers is `nil`**, so a misspelling passes
   silently. `grappa check` reports it: `nothing answers 'lenght'; did you
   mean 'length'?` It judges the name only, not the receiver, and stays quiet
-  where it cannot see every definition (a compiled cup, a computed `load`,
-  `eval` or `def`) and about the words of a command.
+  where it cannot see every definition (a compiled cup without its source, a
+  computed `load`, `eval` or `def`) and about the words of a command.
 - **`and`/`or` bind below assignment.** `x = a or b` assigns `a` and
   discards the rest. Use them in condition positions — `if (a or b):`
   — where the unwrap applies.
