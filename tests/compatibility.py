@@ -356,6 +356,7 @@ STANDALONE = {
     'test_class_key': ('Color meta length',),
     'test_class_inheritance': ('Derived = Pair Class',),
     'test_mixins': ('mixin_user.pn\n',),
+    'test_mixin_collisions': ('mixin_collide.pn\n',),
     'test_site': ('probe.pn\n',),
     'test_site_generator': ('generate.pn\n',),
     'test_binding_regressions': ('f("a") + f("b")',),
@@ -1678,7 +1679,7 @@ Bag extend Counted
 Base = Class (): /x = 1.
 Base greet = (): "parent".
 Child = Base Class
-First = Mixin()
+First = Mixin(overrides=("greet",))
 First greet = (): "first".
 First one = (): "one".
 Second = Mixin(requires=("one",))
@@ -1686,7 +1687,7 @@ Second greet = (): "second".
 (Child extend Second) catch report
 Child extend First
 a = Child() greet
-Child extend Second
+(Child extend Second) catch report
 b = Child() greet
 Child greet = (): "own".
 (a, b, Child() greet, Base() greet) say
@@ -1752,6 +1753,87 @@ Shown show_area = (): (self label) + "=" + (self area string).
 """
 
 
+MIXIN_COLLIDE = """report = (err): err /message string say.
+Square = Class (side): /side = side.
+Square title = (): "square".
+Loud = Mixin()
+Loud string = (): "loud".
+Loud title = (): "loud title".
+Loud hum = (): "hum".
+(Square extend Loud) catch report
+(Square(1) is(Loud), Square(1) ?hum, Square(1) title) say
+Printable = Mixin(requires=("title",), overrides=("string", "nothing"))
+Printable string = (): "<" + (self title) + ">".
+Square extend Printable
+Square(1) string say
+Again = Mixin(overrides=("string", "title"))
+Again string = (): "again".
+Again title = (): "again".
+(Square extend Again) catch report
+Square(1) string say
+Square string = (): "own".
+Square extend Printable
+Square(1) string say
+Base = Class (): /x = 1.
+Base greet = (): "parent".
+Child = Base Class
+Plain = Mixin()
+Plain greet = (): "plain".
+(Child extend Plain) catch report
+Bold = Mixin(overrides=("greet",))
+Bold greet = (): "bold".
+Child extend Bold
+(Child() greet, Base() greet) say
+Late = Base Class
+Late greet = (): "late".
+(Late extend Bold) catch report
+Rows = Class (n): /n = n.
+Rows extend relalg
+Counted = Mixin()
+Counted count = (): 7.
+(Rows extend Counted) catch report
+Counting = Mixin(overrides=("count",))
+Counting count = (): 7.
+Rows extend Counting
+Rows(1) count say
+Grows = Mixin()
+Grows one = (): 1.
+A = Class (): /x = 1.
+A two = (): "own two".
+B = Class (): /x = 1.
+A extend Grows
+B extend Grows
+Try = (block): block() catch (e): e /message say..
+Try((): Grows two = (): 2..)
+(B() ?two, A() two) say
+(Grows def("two", (): 2.)) catch report
+(Grows def("string", (): "s".)) catch report
+Grows three = (): 3.
+Grows one = (): 11.
+(A() three, B() one) say
+A one = (): "A one".
+Grows one = (): 111.
+(A() one, B() one) say
+Parent = Class (): /x = 1.
+Kid = Parent Class
+Kid greet = (): "kid".
+Parent extend Bold
+(Kid() greet, Parent() greet) say
+greet = 5
+Free = Class (): /x = 1.
+Free extend Plain
+Free() greet say
+Heir = Free Class
+Heir extend Plain
+(Heir() greet, Heir() is(Plain)) say
+(Free extend(Mixin(requires=("zed",)))) catch report
+(Mixin(overrides=("a", 2))) catch report
+(Mixin(overrides=(x="y"))) catch report
+(Mixin(("a",), requires=("b",))) catch report
+(Mixin(overrides=("a",), overrides=("b",))) catch report
+Mixin(("a",), overrides=("b",)) kind say
+"""
+
 RELALG_REFUSED = "relalg requires a record, a tuple of records, or a record declaration"
 
 
@@ -1803,7 +1885,8 @@ def test_mixins(root):
         "Counted requires: count",
         "(true, 1)",
         "Second requires: one",
-        "(first, second, own, parent)",
+        "Second collides with: greet",
+        "(first, first, own, parent)",
         "(99, 2, 77)",
         "a mixin cannot be instantiated",
         "a mixin cannot be a parent class",
@@ -1812,8 +1895,8 @@ def test_mixins(root):
         refused,
         refused,
         refused,
-        "Mixin accepts only requires",
-        "Mixin accepts only requires",
+        "Mixin accepts only requires and overrides",
+        "Mixin accepts only requires and overrides",
         "a mixin extends a class",
         RELALG_REFUSED,
         "a mixin extends a class",
@@ -1829,6 +1912,43 @@ def test_mixins(root):
         "mixin requires: area",
         "(sphere=6, true)",
         "sphere: 3",
+    ))
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+
+def test_mixin_collisions(root):
+    """A mixin never takes over a message silently: `extend` and later
+    definitions refuse collisions unless `overrides` names them."""
+    script = root / "mixin_collide.pn"
+    script.write_text(MIXIN_COLLIDE)
+    expected = "\n".join((
+        "Loud collides with: string, title",
+        "(false, false, square)",
+        "<square>",
+        "Again collides with: string, title",
+        "<square>",
+        "own",
+        "Plain collides with: greet",
+        "(bold, parent)",
+        "Bold collides with: greet",
+        "Counted collides with: count",
+        "7",
+        "Grows collides with: two",
+        "(false, own two)",
+        "Grows collides with: two",
+        "Grows collides with: string",
+        "(3, 11)",
+        "(A one, 111)",
+        "(kid, bold)",
+        "plain",
+        "(plain, true)",
+        "mixin requires: zed",
+        "Mixin overrides expects a tuple of message names",
+        "Mixin overrides expects a tuple of message names",
+        "duplicate argument",
+        "duplicate argument",
+        "Mixin",
     ))
     check(invoke("-I", script), expected)
     check(invoke("run-native", "-I", script), expected)
@@ -6218,6 +6338,7 @@ FIXTURES = (
     test_class_key,
     test_class_inheritance,
     test_mixins,
+    test_mixin_collisions,
     test_site,
     test_site_generator,
     test_binding_regressions,

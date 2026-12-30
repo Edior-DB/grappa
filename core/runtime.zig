@@ -161,6 +161,10 @@ const Klass = struct {
     mixins: List(Value) = .empty,
     /// Non-null marks this object as a mixin.
     requires: ?[]Value = null,
+    /// The messages a mixin may take over from a class that extends with it.
+    overrides: []Value = &.{},
+    /// The classes that took this mixin, for checking later definitions.
+    takers: List(Value) = .empty,
 };
 /// An extension's own state carried by an instance (plans/fibers-async.md R.7).
 /// It is not a field, so a script can neither read nor set it. The collector
@@ -632,6 +636,8 @@ pub const Context = struct {
                     ctx.markMap(&k.members);
                     for (k.mixins.items) |item_| ctx.mark(item_);
                     if (k.requires) |names| for (names) |name| ctx.mark(name);
+                    for (k.overrides) |name| ctx.mark(name);
+                    for (k.takers.items) |item_| ctx.mark(item_);
                 },
                 .instance => |*instance| {
                     if (instance.native) |native| native.mark(ctx, native.ptr);
@@ -703,6 +709,8 @@ pub const Context = struct {
                 k.owned_names.deinit(ctx.a);
                 k.mixins.deinit(ctx.a);
                 if (k.requires) |names| ctx.a.free(names);
+                ctx.a.free(k.overrides);
+                k.takers.deinit(ctx.a);
             },
             .instance => |*inst| {
                 if (inst.native) |native| native.destroy(ctx, native.ptr);
@@ -1401,12 +1409,14 @@ pub fn define(ctx: *Context, target: Value, name: []const u8, value: Value) Fail
         return ctx.globals.put(ctx.a, name, value);
     }
     if (!is(target, .class)) return ctx.fail("method definitions require a class");
+    try mixins.checkDefinition(ctx, target, name);
     try target.object.payload.class.members.put(ctx.a, name, value);
 }
 
 /// Install a method on a class, copying the name so a computed key cannot
 /// dangle once the caller frees it.
 pub fn installMethod(ctx: *Context, target: Value, name: []const u8, method: Value) Failure!Value {
+    try mixins.checkDefinition(ctx, target, name);
     const type_ = &target.object.payload.class;
     if (type_.members.getPtr(name)) |entry_| {
         entry_.* = method;

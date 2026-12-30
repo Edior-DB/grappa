@@ -555,26 +555,39 @@ operation on a `relalg` class, or by a builtin that instances support;
 globals never count. Only names are checked, not arities, and only at the
 moment `extend` runs.
 
-A class's own method wins over a mixin's, a later mixin over an earlier
-one, and a class's mixins over its parent. This also holds against
-`relalg`: a `count` defined by a class answers for its instances, while
-`count` on a tuple stays relational. Instances made before `extend` see the
-new methods, as do methods added to the mixin afterwards:
+A mixin never replaces a message silently. When the class already answers
+one of the mixin's messages, `extend` fails, names all of them, and leaves
+the class as it was. A mixin that replaces a message on purpose says so in
+`overrides`:
 
 ```grappa
-Greets = Mixin()
-Greets greet = (): "mixin".
-Polite = Mixin()
-Polite greet = (): "later mixin".
+Plain = Mixin()
+Plain string = (): "a guest".
+Polite = Mixin(overrides=("string",))
+Polite string = (): "our guest " + /name.
 Guest = Class (name): /name = name.
 early = Guest("ann")
-Guest extend Greets
+refused = (Guest extend Plain) catch (err): err /message string.
 Guest extend Polite
-(early greet, early is(Greets))
+(refused, early string)
 ```
 
-is `(later mixin, true)`. Only a class made with `Class` can take a mixin,
-and a mixin can be neither called nor used as a parent.
+is `(Plain collides with: string, our guest ann)`.
+
+- `overrides` reaches builtins, relational operations and the methods of a
+  parent. It does not reach a method of the class itself or of a mixin
+  applied earlier: these always collide.
+- To adapt a mixin, define the class's own method after `extend`; it wins
+  over the mixin's.
+- Instances made before `extend` see the new methods, as do methods added
+  to the mixin afterwards. Such a late method is checked against every class
+  that took the mixin, and its definition fails when it collides.
+- A class's own method and its mixins win over its parent, and over
+  `relalg`: a `count` defined by a class answers for its instances, while
+  `count` on a tuple stays relational.
+
+Only a class made with `Class` can take a mixin, and a mixin can be neither
+called nor used as a parent.
 
 ## 9. Object pipelines
 

@@ -160,7 +160,7 @@ Relation results carry `relalg` so they can be used in another operation. On an 
 
 ## Mixins
 
-`Mixin(requires=("area", "label"))` makes a mixin. Define methods on it as on a class, and apply it with `Square extend Describable`. `extend` first checks that the class answers every required message and otherwise fails, naming the missing ones and changing nothing. The check looks at names only, not arities, and happens when `extend` runs. Methods resolve from the class's own members, then its mixins latest first, then its parent. A class's own method also wins over a `relalg` operation on its instances. See [the Book](BOOK.md#8-classes).
+`Mixin(requires=("area", "label"))` makes a mixin. Define methods on it as on a class, and apply it with `Square extend Describable`. `extend` first checks that the class answers every required message and otherwise fails, naming the missing ones and changing nothing. The check looks at names only, not arities, and happens when `extend` runs. A message of the mixin that the class already answers is a collision: `extend` fails and names them all, unless `Mixin(overrides=("string",))` lists it. `overrides` covers builtins, `relalg` operations and a parent's methods, never the class's own methods or an earlier mixin's. A method added to the mixin later is checked against every class that took it. A class adapts a mixin by defining its own method after `extend`. Methods resolve from the class's own members, then its mixins latest first, then its parent. A class's own method also wins over a `relalg` operation on its instances. See [the Book](BOOK.md#8-classes).
 
 ## Object pipelines
 

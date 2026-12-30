@@ -15,74 +15,139 @@ pub fn extend(ctx: *Context, recv: Value, args: []const rt.Argument) Failure!Val
     return relalg.extend(ctx, recv, args);
 }
 
-/// `Mixin(requires=(...))`. The mixin keeps a private copy of the names, so
-/// later changes to the caller's tuple have no effect.
+/// `Mixin(requires=(...), overrides=(...))`. The mixin keeps private copies of
+/// the names, so later changes to the caller's tuples have no effect.
 pub fn create(ctx: *Context, args: []const rt.Argument) Failure!Value {
-    if (args.len > 1 or (args.len == 1 and args[0].name != null and !std.mem.eql(u8, args[0].name.?, "requires")))
-        return ctx.fail("Mixin accepts only requires");
-    var names: []const Value = &.{};
-    if (args.len == 1 and args[0].value != .nil) {
-        const given = args[0].value;
-        const refused = "Mixin requires expects a tuple of message names";
-        if (!rt.is(given, .collection) or given.object.payload.collection.table) return ctx.fail(refused);
-        names = given.object.payload.collection.items.items;
-        for (names) |name| {
-            const word = rt.text(name) orelse return ctx.fail(refused);
-            if (word.len == 0) return ctx.fail(refused);
-        }
+    var requires: ?[]const Value = null;
+    var overrides: ?[]const Value = null;
+    for (args, 0..) |arg, index| {
+        const key = arg.name orelse if (index == 0) "requires" else "";
+        if (std.mem.eql(u8, key, "requires")) {
+            if (requires != null) return ctx.fail("duplicate argument");
+            requires = try messageNames(ctx, arg.value, "Mixin requires expects a tuple of message names");
+        } else if (std.mem.eql(u8, key, "overrides")) {
+            if (overrides != null) return ctx.fail("duplicate argument");
+            overrides = try messageNames(ctx, arg.value, "Mixin overrides expects a tuple of message names");
+        } else return ctx.fail("Mixin accepts only requires and overrides");
     }
-    const copy = try ctx.a.dupe(Value, names);
-    errdefer ctx.a.free(copy);
-    return .{ .object = try ctx.object(.{ .class = .{ .requires = copy } }) };
+    const required = try ctx.a.dupe(Value, requires orelse &.{});
+    errdefer ctx.a.free(required);
+    const overridden = try ctx.a.dupe(Value, overrides orelse &.{});
+    errdefer ctx.a.free(overridden);
+    return .{ .object = try ctx.object(.{ .class = .{ .requires = required, .overrides = overridden } }) };
 }
 
-/// Add `mixin` to a class once every required name is answered; a refused
-/// `extend` leaves the class unchanged.
+/// The items of a tuple of non-empty strings; `nil` is none.
+fn messageNames(ctx: *Context, given: Value, refused: []const u8) Failure![]const Value {
+    if (given == .nil) return &.{};
+    if (!rt.is(given, .collection) or given.object.payload.collection.table) return ctx.fail(refused);
+    const names = given.object.payload.collection.items.items;
+    for (names) |name| {
+        const word = rt.text(name) orelse return ctx.fail(refused);
+        if (word.len == 0) return ctx.fail(refused);
+    }
+    return names;
+}
+
+/// Add `mixin` to a class once every required name is answered and none of its
+/// messages collides; a refused `extend` leaves both unchanged.
 fn apply(ctx: *Context, recv: Value, mixin: Value) Failure!Value {
     if (!extendable(ctx, recv)) return ctx.fail("a mixin extends a class");
     const klass = &recv.object.payload.class;
     for (klass.mixins.items) |applied| if (applied.object == mixin.object) return recv;
 
-    // What instances of the class answer is asked of one, never of
-    // `hasMessage`: that would also count globals.
-    const probe: Value = .{ .object = try ctx.object(.{ .instance = .{ .type = recv } }) };
-    var current = recv;
+    const probe = try probeOf(ctx, recv);
+    const spec = &mixin.object.payload.class;
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(ctx.a);
+    for (spec.requires.?) |required| {
+        const name = rt.text(required).?;
+        if (rt.chainMethod(recv, name, mixin.object) != null or answersItself(ctx, probe, name)) continue;
+        try names.append(ctx.a, name);
+    }
+    if (names.items.len > 0) return refuse(ctx, spec.name, "requires", names.items);
+
+    var members = spec.members.keyIterator();
+    while (members.next()) |name| {
+        if (collides(ctx, recv, probe, mixin, name.*)) try names.append(ctx.a, name.*);
+    }
+    if (names.items.len > 0) {
+        std.mem.sort([]const u8, names.items, {}, lessThan);
+        return refuse(ctx, spec.name, "collides with", names.items);
+    }
+
+    try klass.mixins.ensureUnusedCapacity(ctx.a, 1);
+    try spec.takers.ensureUnusedCapacity(ctx.a, 1);
+    klass.mixins.appendAssumeCapacity(mixin);
+    spec.takers.appendAssumeCapacity(recv);
+    return recv;
+}
+
+/// Before `name` is stored in `target`: a message new to a mixin must not
+/// collide in any class that took it.
+pub fn checkDefinition(ctx: *Context, target: Value, name: []const u8) Failure!void {
+    const spec = &target.object.payload.class;
+    if (spec.takers.items.len == 0 or spec.members.contains(name)) return;
+    for (spec.takers.items) |taker| {
+        const probe = try probeOf(ctx, taker);
+        if (collides(ctx, taker, probe, target, name))
+            return refuse(ctx, spec.name, "collides with", &.{name});
+    }
+}
+
+/// An instance of `klass`: what instances answer is asked of one, never of
+/// `hasMessage`, which would also count globals.
+fn probeOf(ctx: *Context, klass: Value) Failure!Value {
+    const probe: Value = .{ .object = try ctx.object(.{ .instance = .{ .type = klass } }) };
+    var current = klass;
     while (rt.is(current, .class)) : (current = current.object.payload.class.parent) {
         if (current.object.relational) probe.object.relational = true;
     }
+    return probe;
+}
 
-    const spec = &mixin.object.payload.class;
+/// Whether a relational operation or a builtin answers `name` on `probe`.
+fn answersItself(ctx: *Context, probe: Value, name: []const u8) bool {
+    return relalg.method(probe, name) != null or rt.supportsName(ctx, probe, name);
+}
+
+/// Whether `klass` cannot take the message `name` from `mixin`. Its own members
+/// and earlier mixins always count; the rest only unless `mixin` overrides it.
+fn collides(ctx: *Context, klass: Value, probe: Value, mixin: Value, name: []const u8) bool {
+    const info = &klass.object.payload.class;
+    if (info.members.contains(name)) return true;
+    for (info.mixins.items) |applied| if (applied.object.payload.class.members.contains(name)) return true;
+    for (mixin.object.payload.class.overrides) |item| if (std.mem.eql(u8, rt.text(item).?, name)) return false;
+    // A parent may have taken the same mixin: that is no collision.
+    return rt.chainMethod(info.parent, name, mixin.object) != null or answersItself(ctx, probe, name);
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// Fail with `MIXIN WHAT: a, b`, cut with `...` when the buffer is full.
+fn refuse(ctx: *Context, mixin: []const u8, what: []const u8, names: []const []const u8) Failure {
     var out = std.Io.Writer.fixed(&ctx.message_buffer);
-    var missing = false;
     var truncated = false;
-    for (spec.requires.?) |required| {
-        const name = rt.text(required).?;
-        if (rt.chainMethod(recv, name, mixin.object) != null or relalg.method(probe, name) != null or
-            rt.supportsName(ctx, probe, name)) continue;
-        if (missing)
-            out.writeAll(", ") catch {
-                truncated = true;
-            }
-        else
-            out.print("{s} requires: ", .{if (spec.name.len == 0) "mixin" else spec.name}) catch {
-                truncated = true;
-            };
-        missing = true;
+    out.print("{s} {s}: ", .{ if (mixin.len == 0) "mixin" else mixin, what }) catch {
+        truncated = true;
+    };
+    for (names, 0..) |name, index| {
+        if (index > 0) out.writeAll(", ") catch {
+            truncated = true;
+        };
         out.writeAll(name) catch {
             truncated = true;
         };
     }
-    if (missing) {
-        if (truncated) {
-            var end = ctx.message_buffer.len - 3;
-            while (ctx.message_buffer[end] & 0xC0 == 0x80) end -= 1;
-            @memcpy(ctx.message_buffer[end..][0..3], "...");
-            return ctx.fail(ctx.message_buffer[0 .. end + 3]);
-        }
-        return ctx.fail(out.buffered());
+    if (truncated) {
+        var end = ctx.message_buffer.len - 3;
+        while (ctx.message_buffer[end] & 0xC0 == 0x80) end -= 1;
+        @memcpy(ctx.message_buffer[end..][0..3], "...");
+        return ctx.fail(ctx.message_buffer[0 .. end + 3]);
     }
-    try klass.mixins.append(ctx.a, mixin);
-    return recv;
+    return ctx.fail(out.buffered());
 }
 
 /// A class made with `Class`: not a mixin, a metaclass or a built-in kind.

@@ -48,9 +48,16 @@ given, where classic Potion drops it.
 `test_pour`). It is a builtin because a cup's functions cannot take arbitrary
 argument names.
 
-**Next, as the maintainer said on 28 December:** mixins that never collide
-silently (`plans/mixins.md`), and unknown messages: a warning from `check`, a
-hook like `method_missing`, then an error (`plans/message-resolution.md`).
+**Done, 30 Dec: mixins never collide silently** (`plans/mixins.md`, fixture
+`test_mixin_collisions`). `extend` refuses a mixin whose message the class
+already answers, unless `Mixin(overrides=(...))` names it; a mixin knows the
+classes that took it and checks later definitions against them.
+
+**Next, decided 30 December:** the same rule for a cup that adds messages to a
+built-in kind, and for `extend relalg` after a mixin (`plans/mixins.md`). Then
+unknown messages: a warning from `check`, the hook `doesNotUnderstand`, then an
+error, also for an unknown bare name but not for a message to `nil`
+(`plans/message-resolution.md`).
 
 **After that, not started: Grappa beside Python for our own scripts.** The Python
 suite stays as the independent check; Grappa equivalents grow beside it and
