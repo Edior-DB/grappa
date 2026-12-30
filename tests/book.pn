@@ -1,0 +1,489 @@
+# Runs every ```grappa example in BOOK.md and checks the value named after it.
+#
+# The Grappa twin of tests/book.py, by the same rules: each fenced `grappa`
+# block runs with `-I` in both execution modes, and where the prose right after
+# the block names a literal value ("is `(6, 3)`", "prints `yes`, then `both`")
+# the output must start with it. An example marked `<!-- book: filesystem -->`
+# is skipped; one marked `<!-- book: tui -->` needs only to parse and bind.
+#
+# Usage: grappa run tests/book.pn -- bin/grappa [--interpreted]
+#
+# GRAPPA_BOOK_JOBS (or GRAPPA_TEST_JOBS) sets how many examples run at once.
+#
+# The scripts' folder is removed however this program ends. A signal sent to
+# this process alone (not to its process group, as Ctrl-C is) leaves the
+# running examples behind.
+
+load "async"
+
+# The book's reader, also for `load "tests/book.pn" as book`.
+export examples
+
+# -- Text -------------------------------------------------------------------
+
+starts = (text, prefix):
+  text length >= prefix length and text slice(0, prefix length) == prefix
+.
+
+ends = (text, suffix):
+  size = text length
+  size >= suffix length and text slice(size - suffix length, size) == suffix
+.
+
+contains = (text, part):
+  found = false
+  i = 0
+  while (not found and i + part length <= text length):
+    found = text slice(i, i + part length) == part
+    i += 1
+  .
+  found
+.
+
+blank = (char):
+  char == " " or char == "\t" or char == "\r"
+.
+
+between = (code, low, high): code >= low and code <= high.
+
+word_char = (char):
+  code = char ord
+  between(code, 48, 57) or between(code, 65, 90) or between(code, 97, 122) or code == 95
+.
+
+trim_end = (text):
+  size = text length
+  while (size > 0 and blank(text(size - 1))):
+    size = size - 1
+  .
+  text slice(0, size)
+.
+
+trim = (text):
+  from = 0
+  while (from < text length and blank(text(from))):
+    from += 1
+  .
+  trim_end(text slice(from))
+.
+
+# The parts of `text` between the occurrences of the character `mark`.
+cut = (text, mark):
+  parts = ()
+  part = ""
+  text length times (i):
+    char = text(i)
+    if (char == mark):
+      parts push(part)
+      part = ""
+    . else:
+      part = part + char
+    .
+  .
+  parts push(part)
+  parts
+.
+
+# -- The fences of the book -------------------------------------------------
+
+# The mark of a `<!-- book: name -->` line, or nil.
+mark_of = (line):
+  head = "<!-- book: "
+  tail = " -->"
+  if (starts(line, head) and ends(line, tail) and
+      line length > head length + tail length):
+    name = line slice(head length, line length - tail length)
+    valid = true
+    name length times (i):
+      code = name(i) ord
+      if (not between(code, 97, 122) and code != 45):
+        valid = false
+      .
+    .
+    if (valid):
+      return name
+    .
+  .
+  nil
+.
+
+# The language of a line that opens a fence ("" for none), or nil.
+language_of = (line):
+  if (not starts(line, "```")):
+    return nil
+  .
+  rest = trim_end(line slice(3))
+  valid = true
+  rest length times (i):
+    if (not word_char(rest(i))):
+      valid = false
+    .
+  .
+  if (valid):
+    return rest
+  .
+  nil
+.
+
+# The line that closes the fence opened on line `opening`, or nil.
+closing_line = (lines, opening):
+  i = opening + 1
+  while (i < lines length):
+    if (trim_end(lines at(i)) == "```"):
+      return i
+    .
+    i += 1
+  .
+  nil
+.
+
+# The backticked literals that directly follow one of the `verbs`.
+quoted_after = (parts, verbs):
+  found = ()
+  # Backtick number k separates parts k and k + 1; a literal needs two.
+  k = 0
+  while (k + 2 < parts length):
+    before = parts at(k)
+    lead = trim_end(before)
+    named = false
+    if (lead length < before length and parts at(k + 1) != ""):
+      verbs each (verb):
+        if (ends(lead, verb)):
+          if (lead length == verb length):
+            named = true
+          . elsif (not word_char(lead(lead length - verb length - 1))):
+            named = true
+          .
+        .
+      .
+    .
+    if (named):
+      found push(parts at(k + 1))
+      k += 2
+    . else:
+      k += 1
+    .
+  .
+  found
+.
+
+# The literals the prose from line `from` on names, in order: it is read as
+# long as its lines start like a claim about the block above.
+literals = (lines, from):
+  openers = ("is ", "prints ", "answers ", "yields ", "returns ", "then ")
+  verbs = ("is", "prints", "answers", "yields", "returns")
+  found = ()
+  i = from
+  while (i < lines length):
+    line = trim(lines at(i))
+    i += 1
+    if (line != ""):
+      claim = false
+      openers each (opener):
+        if (starts(line, opener)):
+          claim = true
+        .
+      .
+      if (not claim):
+        break
+      .
+      parts = cut(line, "`")
+      quoted_after(parts, verbs) each (value): found push(value).
+      quoted_after(parts, ("then")) each (value): found push(value).
+    .
+  .
+  found
+.
+
+Example = Class (source, mark, expected):
+  /source = source
+  /mark = mark
+  /expected = expected
+.
+
+# Every `grappa` example of the Markdown file at `path`.
+examples = (path):
+  file = File(path, "r")
+  lines = file lines | collect
+  file close
+  found = ()
+  i = 0
+  while (i < lines length):
+    mark = mark_of(lines at(i))
+    opening = i
+    if (mark != nil and i + 1 < lines length):
+      opening = i + 1
+    .
+    language = language_of(lines at(opening))
+    closing = nil
+    if (language != nil):
+      closing = closing_line(lines, opening)
+    .
+    if (closing == nil):
+      i += 1
+    . else:
+      if (language == "grappa"):
+        source = ""
+        j = opening + 1
+        while (j < closing):
+          source = source + lines at(j) + "\n"
+          j += 1
+        .
+        found push(Example(source, mark, literals(lines, closing + 1)))
+      .
+      i = closing + 1
+    .
+  .
+  found
+.
+
+# -- Running them -----------------------------------------------------------
+
+# Commands whose output we read: `shell` itself writes to our own streams.
+quiet = CLI(options=(stdout="capture", stderr="capture"))
+quiet extend systemCLI
+
+# The value of an environment variable, or nil when it is not set.
+variable = (name):
+  result = quiet printenv(name)
+  if (result /exitCode != 0):
+    return nil
+  .
+  value = result /stdout string
+  value slice(0, value length - 1)
+.
+
+make_folder = (path):
+  made = shell mkdir("-p", path)
+  if (made /exitCode != 0):
+    raise("cannot create " + path)
+  .
+.
+
+# How one run ended. `killed` holds the diagnostic of a run that passed its
+# time limit, and is nil for one that ended by itself.
+Outcome = Class (status, stdout, stderr, killed):
+  /status = status
+  /stdout = stdout
+  /stderr = stderr
+  /killed = killed
+.
+
+# Run one example in `mode`, its script in `folder`. `cache` is the Zig global
+# cache of this worker: concurrent compiles must never share one.
+execute = (grappa, source, mode, folder, cache, stress):
+  script = folder + "/example.pn"
+  file = File(script, "w")
+  file write(source)
+  file close
+  # The mode comes first: `grappa run-native -I script`.
+  arguments = ("-I", script)
+  seconds = 20
+  if (mode == "run-native"):
+    arguments = ("run-native", "-I", script)
+    seconds = 150
+  . elsif (stress == nil):
+    # As in the fixtures, the interpreter collects at every checkpoint.
+    stress = "1"
+  .
+  # A developer's GRAPPA_HOME must not reach the tests: nil removes it.
+  job = shell start(Command(grappa, arguments, (
+    stdin="discard", stdout="capture", stderr="capture", captureLimit=1073741824,
+    env=(GRAPPA_HOME=nil, GRAPPA_GC_STRESS=stress, ZIG_GLOBAL_CACHE_DIR=cache))))
+  killed = nil
+  # `timeout` cancels the job when it is late, with every process it started.
+  result = await(timeout(seconds * 1000, job)) catch (err):
+    if (not starts(err /message, "timed out after ")):
+      raise(err /message)
+    .
+    command = grappa + " " + arguments join(" ")
+    killed = "killed after the " + seconds string + " s limit: " + command + "\n" + source
+    nil
+  .
+  if (killed != nil):
+    return Outcome(nil, "", "", killed)
+  .
+  status = result /exitCode
+  if (result /signal != nil):
+    status = 0 - result /signal
+  .
+  Outcome(status, result /stdout string, result /stderr string, nil)
+.
+
+# Run all `tasks`, at most `jobs` at once, and answer their outcomes in the
+# order of the tasks. After a run passes its limit no further one starts.
+execute_all = (grappa, tasks, jobs, folder, root):
+  outcomes = ()
+  tasks length times (i): outcomes push(nil).
+  stress = variable("GRAPPA_GC_STRESS")
+  taken = 0
+  expired = false
+  worker = (slot):
+    own = folder + "/w" + slot string
+    make_folder(own)
+    cache = variable("ZIG_GLOBAL_CACHE_DIR")
+    if (jobs > 1):
+      cache = root join("build/zig-global/w" + slot string) string
+      make_folder(cache)
+    .
+    while (taken < tasks length and not expired):
+      n = taken
+      taken = taken + 1
+      task = tasks at(n)
+      outcome = execute(grappa, task at("source"), task at("mode"), own, cache, stress)
+      outcomes put(index=n, value=outcome)
+      if (outcome /killed != nil):
+        expired = true
+      .
+    .
+  .
+  workers = ()
+  jobs times (slot):
+    if (slot < tasks length):
+      workers push(async(worker, slot))
+    .
+  .
+  if (workers length > 0):
+    await(workers)
+  .
+  outcomes
+.
+
+# Why `outcome` does not satisfy `example`, or nil when it does.
+complaint = (example, outcome, label):
+  source = example /source
+  if (example /mark == "tui"):
+    # A TUI example cannot run without a terminal; it must at least parse and
+    # bind before failing on that.
+    if (not contains(outcome /stderr, "requires --tui")):
+      return label + ": " + outcome /stderr + "\n" + source
+    .
+    return nil
+  .
+  if (outcome /status != 0):
+    return label + ": exit " + outcome /status string + "\n" + source + "\n" + outcome /stderr
+  .
+  expected = example /expected
+  if (expected length == 0):
+    return nil
+  .
+  output = outcome /stdout
+  while (ends(output, "\n")):
+    output = output slice(0, output length - 1)
+  .
+  # An example may print more than the prose names (the prose stops at
+  # "then"), so the named literals are a prefix, in whole lines.
+  wanted = expected join("\n")
+  if (output == wanted or starts(output, wanted + "\n")):
+    return nil
+  .
+  label + ": expected " + expected string + ", got " + cut(output, "\n") string + "\n" + source
+.
+
+# Check the whole book, print the failures and the summary, and answer the
+# number of failures. `folder` takes the scripts.
+check_book = (grappa, modes, folder, root):
+  book = examples(root join("BOOK.md"))
+  tasks = ()
+  book each (example):
+    if (example /mark != "filesystem"):
+      modes each (mode):
+        tasks push((source=example /source, mode=mode))
+      .
+    .
+  .
+  asked = variable("GRAPPA_BOOK_JOBS")
+  if (asked == nil):
+    asked = variable("GRAPPA_TEST_JOBS")
+  .
+  jobs = 1
+  if (asked != nil):
+    jobs = number(asked)
+    if (jobs == nil):
+      raise("not a number of jobs: " + asked)
+    .
+    if (jobs < 1):
+      jobs = 1
+    .
+  .
+  outcomes = execute_all(grappa, tasks, jobs, folder, root)
+  checked = 0
+  named = 0
+  skipped = 0
+  failures = ()
+  n = 0
+  book each (example):
+    checked += 1
+    if (example /mark == "filesystem"):
+      skipped += 1
+    . else:
+      modes each (mode):
+        outcome = outcomes at(n)
+        n += 1
+        if (outcome /killed != nil):
+          raise(outcome /killed)
+        .
+        failure = complaint(example, outcome, mode + " example " + checked string)
+        if (failure != nil):
+          failures push(failure)
+        .
+        # Counted per mode, as in book.py.
+        if (example /mark != "tui" and outcome /status == 0 and
+            example /expected length > 0):
+          named += 1
+        .
+      .
+    .
+  .
+  failures each (failure): failure say.
+  summary = "book: :checked grappa examples, :named named values checked, " +
+    ":skipped filesystem examples skipped, :failed failures"
+  summary pour(checked=checked, named=named, skipped=skipped,
+    failed=failures length) say
+  failures length
+.
+
+if Main:
+  if (ARGV length == 0):
+    raise("usage: grappa run tests/book.pn -- GRAPPA [--interpreted]")
+  .
+  grappa = Path(ARGV(0)) resolve string
+  # `--interpreted` leaves out `run-native`: for a change to the interpreter.
+  modes = ("interpreted", "run-native")
+  ARGV each (argument):
+    if (argument == "--interpreted"):
+      modes = ("interpreted")
+    .
+  .
+  # The book lies beside this file's folder. A failure's record is where a
+  # script can read its own path.
+  here_record = (1 / 0) catch (err): err.
+  root = Path(here_record /path) resolve parent parent
+
+  made = quiet mktemp("-d", "-t", "grappa-book.XXXXXX")
+  if (made /exitCode != 0):
+    raise("cannot make a temporary folder")
+  .
+  folder = made /stdout string
+  folder = folder slice(0, folder length - 1)
+  # A janitor in a session of its own removes the folder once its input
+  # closes: when we close it below, or when this process dies of a signal.
+  janitor = shell start(Command("setsid",
+    ("sh", "-c", 'cat >/dev/null; rm -rf -- "$0"', folder),
+    (stdout="discard", stderr="discard")))
+
+  crash = nil
+  failed = check_book(grappa, modes, folder, root) catch (err):
+    crash = err /message string
+    nil
+  .
+  janitor /stdin close
+  janitor wait
+  if (crash != nil):
+    raise(crash)
+  .
+  if (failed > 0):
+    # The only way to end with status 1.
+    raise("book check failed")
+  .
+.

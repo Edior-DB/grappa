@@ -71,6 +71,12 @@ test-quick: $(BIN_DIR)/grappa
 	ZIG_GLOBAL_CACHE_DIR="$(abspath $(BUILD_DIR)/zig-global)" python3 tests/tui_ncurses.py "$(BIN_DIR)/grappa" $(QUICK)
 	GRAPPA_TEST_JOBS=$(JOBS) python3 tests/book.py "$(BIN_DIR)/grappa"
 
+# The book again, by a program in Grappa: tests/book.pn answers as book.py does.
+# It loads the `async` cup, so the cups are built first. Not in `test`.
+.PHONY: test-book
+test-book: cups
+	GRAPPA_TEST_JOBS=$(JOBS) $(IN_TREE) $(BIN_DIR)/grappa run tests/book.pn -- "$(BIN_DIR)/grappa"
+
 # The editor folders under editors/, checked against the lexer. Not in `test`.
 .PHONY: test-editors
 test-editors: $(BIN_DIR)/grappa
