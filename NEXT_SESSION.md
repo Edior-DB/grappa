@@ -78,9 +78,6 @@ become tutorial material. Proposed: a port of `tests/book.py`, then the cups
   the maintainer's approval: it signals a REPL that it starts itself.
 - `editors/vscode` was never seen in a running VS Code, only its colours and
   its code were tested. Vim was tested as Neovim 0.13, not Vim 8.
-- `site/cups/escape.pn`: `Html("<a&b>")` answers nil, because each line of
-  its indented chain is a statement of its own. Nothing seems to load the
-  file: repair or delete it.
 - `build --shared` is Linux only. A `,` or `:` in the path of the folder
   holding `libgrappa.so` is untested and probably breaks the run path.
 - `.cup` files made before 28 Dec must be rebuilt (the ABI token changed).
@@ -88,7 +85,8 @@ become tutorial material. Proposed: a port of `tests/book.py`, then the cups
   raise an `Io` failure with a long message, and a hook at exit; `fs` works
   around all three (`value.object.payload.bytes` is not API).
 - A cup may still replace a builtin silently (`String length`): it has no
-  `overrides` to say that it means to (`plans/mixins.md`).
+  `overrides` to say that it means to (`plans/mixins.md`). Decided 30 Dec: leave
+  it until a real cup needs it.
 - `grappa install` was not tested over ssh or https, only with `file://` and
   local folders; nor were Git's credential questions.
 - A command run as `grappa NAME` inherits the 16 MB stack limit that Zig's

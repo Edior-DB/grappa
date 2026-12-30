@@ -29,9 +29,6 @@ KEYWORDS = set("if elsif else while loop return break continue load export exten
                "Class Mixin say print raise self".split())
 # Lines of repository files that `gg=G` moves, with the reason.
 INDENT_EXCEPTIONS = {
-    # The chain under `text` is indented as one expression, but a newline ends a
-    # statement in Grappa, so each line is its own and sits at the block's level.
-    "site/cups/escape.pn": [15, 16, 17, 18, 19],
     # Aligned one column inside a `(`, not by shiftwidth.
     "site/probe.pn": [13],
 }
