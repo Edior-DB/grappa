@@ -5651,6 +5651,12 @@ def test_build_cups(root):
     assert not lib.exists()
 
 
+def renamable(name):
+    """A program that runs under any name. The Rust coreutils refuse to, and
+    systems that use them keep GNU's beside them, as `gnucat`."""
+    return shutil.which(f"gnu{name}") or shutil.which(name)
+
+
 def test_external_commands(root):
     """`grappa NAME` runs `bin/grappa-NAME` of the home (core/main.zig) when
     the current folder has no file NAME."""
@@ -5661,7 +5667,7 @@ def test_external_commands(root):
     def tool(name, script=None, link=None, mode=0o755):
         path = home / "bin" / f"grappa-{name}"
         if link is not None:
-            path.symlink_to(shutil.which(link))
+            path.symlink_to(renamable(link))
         else:
             path.write_text(f"#!/bin/sh\n{script}\n")
             path.chmod(mode)
@@ -5715,7 +5721,7 @@ def test_external_commands(root):
         out = process.communicate(timeout=INTERPRETED_LIMIT)[0].decode()
     ignored = int(re.search(r"^SigIgn:\s*(\w+)", out, re.M)[1], 16)
     assert not ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGIO - 1)), out
-    direct = run_command([shutil.which("ls"), "/proc/self/fd"], env=base, cwd=here)
+    direct = run_command([renamable("ls"), "/proc/self/fd"], env=base, cwd=here)
     result = grappa("ls0", "/proc/self/fd")
     assert answer(result) == answer(direct), (result, direct)
 
@@ -5729,7 +5735,7 @@ def test_external_commands(root):
     other = root / "other/bin"
     other.mkdir(parents=True)
     shutil.copy(GRAPPA, other / "grappa")
-    (other / "grappa-env0").symlink_to(shutil.which("env"))
+    (other / "grappa-env0").symlink_to(renamable("env"))
     result = run_command([other / "grappa", "env0", "-0"], env={"PATH": "/usr/bin"}, cwd=here)
     assert variables(result) == [b"PATH=/usr/bin"], result
 
