@@ -43,6 +43,11 @@ its messages to `Path` and `Directory` and publishes no names:
 **Decided: a named argument always counts**, also past the number of arguments
 given, where classic Potion drops it.
 
+**Done, 30 Dec: `pour`** fills named slots in a string:
+`"Say :this" pour(this="hello")` (`plans/pour.md`, BOOK chapter 6, fixture
+`test_pour`). It is a builtin because a cup's functions cannot take arbitrary
+argument names.
+
 **Next, as the maintainer said on 28 December:** mixins that never collide
 silently (`plans/mixins.md`), and unknown messages: a warning from `check`, a
 hook like `method_missing`, then an error (`plans/message-resolution.md`).

@@ -375,6 +375,39 @@ is `(3, nil, bc, cba, abcd, 97, a, 43981)`.
 `print` writes without a newline, `say` adds one, `string` renders any
 value, `inspect` renders deeper structure.
 
+`pour` fills the named slots of a string:
+
+```grappa
+"Say :this to :whom" pour(this="hello", whom="world")
+```
+
+is `Say hello to world`.
+
+One table or object can bring the values instead, from its keys or fields:
+
+```grappa
+Invoice = Class (name, amount): /name = name, /amount = amount.
+"Dear :name, you owe :(amount)EUR" pour(Invoice("Ada", 36))
+```
+
+is `Dear Ada, you owe 36EUR`.
+
+- A slot is `:` and a name of ASCII letters, digits and `_` that does not
+  start with a digit, so `12:30` and `http://` are plain text. Write
+  `:(name)` when more text follows directly, or for a name with other
+  letters. `::` is a plain colon.
+- Values are rendered as `string` does. What was poured in is not searched
+  for slots.
+- A slot without a value fails (`pour: no value for :whom`), and so does a
+  named argument without a slot (`pour: no slot for whom`). A table or an
+  object may have more than the string uses, and a value that is there but
+  `nil` is poured as `nil`.
+- The string is an ordinary one and does not see local variables: write
+  `pour(name=name)`.
+- **`pour` does not escape.** It cannot know whether the text is meant for
+  HTML, a shell or a terminal. Escape a value for its target before you
+  pour it.
+
 ## 7. Tuples and tables
 
 Two collection shapes, one literal syntax:
@@ -1222,7 +1255,7 @@ Builtins by receiver (all take call form unless noted):
   `map`, `filter`, `sort`, `count`, `keys`, `values`, `empty`. `delete`
   on a table answers `nil` and mutates; on a tuple it answers the
   trimmed tuple.
-- **strings**: everything collections do, plus `ord`, `chr`, `number`,
+- **strings**: everything collections do, plus `pour`, `ord`, `chr`, `number`,
   `integer`, `decimal`, `sqrt`, `abs`, `times`, `to`, `step`, `eval`.
   `at` answers `nil` on a string — index characters with `s(i)`.
 - **numbers and strings**: `cmp(other)` is the spaceship — `-1`, `0`, or

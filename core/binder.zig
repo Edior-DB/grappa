@@ -167,11 +167,11 @@ pub const LiteralChecker = struct {
 };
 
 const argument_builtins = std.StaticStringMap(void).initComptime(.{
-    .{"at"},     .{"put"},    .{"push"},   .{"append"},  .{"remove"}, .{"delete"},
-    .{"slice"},  .{"join"},   .{"each"},   .{"map"},     .{"filter"}, .{"is"},
-    .{"kind?"},  .{"isa?"},   .{"def"},    .{"on"},      .{"step"},   .{"to"},
-    .{"extend"}, .{"write"},  .{"encode"}, .{"decode"},  .{"pipe"},   .{"raise"},
-    .{"open"},   .{"resolve"},
+    .{"at"},     .{"put"},     .{"push"},   .{"append"}, .{"remove"}, .{"delete"},
+    .{"slice"},  .{"join"},    .{"each"},   .{"map"},    .{"filter"}, .{"is"},
+    .{"kind?"},  .{"isa?"},    .{"def"},    .{"on"},     .{"step"},   .{"to"},
+    .{"extend"}, .{"write"},   .{"encode"}, .{"decode"}, .{"pipe"},   .{"raise"},
+    .{"open"},   .{"resolve"}, .{"pour"},
 });
 
 /// Bind one compilation unit: walk the AST, record every binding decision

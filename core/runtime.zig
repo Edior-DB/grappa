@@ -2300,6 +2300,7 @@ const Builtin = enum {
     csv,
     view,
     cmp_op,
+    pour,
 };
 
 const builtin_names = std.StaticStringMap(Builtin).initComptime(.{
@@ -2328,7 +2329,7 @@ const builtin_names = std.StaticStringMap(Builtin).initComptime(.{
     .{ "raise", .raise },           .{ "parent", .parent },         .{ "normalize", .normalize },       .{ "resolve", .resolve },
     .{ "stat", .stat },             .{ "open", .open },             .{ "snapshot", .snapshot },         .{ "all", .all },
     .{ "lines", .lines },           .{ "jsonLines", .json_lines },  .{ "view", .view },                 .{ "csv", .csv },
-    .{ "cmp", .cmp_op },
+    .{ "cmp", .cmp_op },            .{ "pour", .pour },
 });
 
 pub fn isBuiltinName(name: []const u8) bool {
@@ -2351,7 +2352,7 @@ fn supports(ctx: *Context, receiver: Value, op: Builtin) bool {
         .def, .meta => is(receiver, .class),
         .raise => lobby,
         .times, .to, .step, .chr, .sqrt, .abs => number(receiver) != null,
-        .ord => string,
+        .ord, .pour => string,
         .list, .items => lobby,
         .table => lobby or is(receiver, .tui),
         .view => is(receiver, .tui),
@@ -2699,6 +2700,120 @@ fn slice(ctx: *Context, value: Value, args: []const Argument) Failure!Value {
         for (contents.items.items[lower..upper]) |item| try push(ctx, result, item);
     }
     return result;
+}
+
+/// The pieces of a `pour` template, read left to right once: ordinary text,
+/// and the names of its slots (`:name`, `:(name)`; `::` is one `:`).
+const Slots = struct {
+    template: []const u8,
+    index: usize = 0,
+
+    const Piece = union(enum) { text: []const u8, slot: []const u8 };
+
+    fn next(slots: *Slots) ?Piece {
+        const template = slots.template;
+        const start = slots.index;
+        if (start >= template.len) return null;
+        if (template[start] != ':') {
+            slots.index = std.mem.indexOfScalarPos(u8, template, start, ':') orelse template.len;
+            return .{ .text = template[start..slots.index] };
+        }
+        var end = start + 1;
+        if (end < template.len) switch (template[end]) {
+            ':' => {
+                slots.index = end + 1;
+                return .{ .text = template[end .. end + 1] };
+            },
+            'a'...'z', 'A'...'Z', '_' => {
+                while (end < template.len and (std.ascii.isAlphanumeric(template[end]) or template[end] == '_')) end += 1;
+                slots.index = end;
+                return .{ .slot = template[start + 1 .. end] };
+            },
+            '(' => {
+                end += 1;
+                const first = end;
+                while (end < template.len) : (end += 1) switch (template[end]) {
+                    'a'...'z', 'A'...'Z', '_', 0x80...0xff => {},
+                    '0'...'9' => if (end == first) break,
+                    else => break,
+                };
+                if (end > first and end < template.len and template[end] == ')') {
+                    slots.index = end + 1;
+                    return .{ .slot = template[first..end] };
+                }
+            },
+            else => {},
+        };
+        slots.index = start + 1;
+        return .{ .text = template[start .. start + 1] };
+    }
+};
+
+/// The value `pour` has for `name`, in `source` (a table or an instance) or,
+/// without one, among the named arguments. A present `nil` is a value.
+fn pourValue(source: ?Value, args: []const Argument, name: []const u8) ?Value {
+    const from = source orelse {
+        for (args) |item| if (eql(u8, item.name.?, name)) return item.value;
+        return null;
+    };
+    if (is(from, .collection)) {
+        for (from.object.payload.collection.entries.items) |entry_| {
+            if (text(entry_.key)) |key| if (eql(u8, key, name)) return entry_.value;
+        }
+        return null;
+    }
+    return from.object.payload.instance.fields.get(name);
+}
+
+/// `"Say :this" pour(this="hello")`: the text with each slot replaced by its
+/// value as `value string` renders it. Poured text is not scanned again.
+fn pour(ctx: *Context, recv: Value, args: []const Argument) Failure!Value {
+    const template = text(recv).?;
+    var source: ?Value = null;
+    if (args.len == 1 and args[0].name == null) {
+        const given = args[0].value;
+        if ((is(given, .collection) and given.object.payload.collection.table) or
+            (given == .object and given.object.payload == .instance)) source = given;
+    }
+    if (source == null) for (args) |item| {
+        if (item.name == null) return ctx.fail("pour expects named values, or one table or object");
+    };
+
+    const missing = "pour: no value for :{s}";
+    if (source == null) for (args, 0..) |item, i| {
+        for (args[0..i]) |earlier| if (eql(u8, earlier.name.?, item.name.?)) return ctx.fail("duplicate argument");
+    };
+    var check: Slots = .{ .template = template };
+    while (check.next()) |piece| switch (piece) {
+        .text => {},
+        .slot => |name| if (pourValue(source, args, name) == null) return ctx.failFmt(missing, .{name}),
+    };
+    if (source == null) for (args) |item| {
+        var slots: Slots = .{ .template = template };
+        while (slots.next()) |piece| {
+            if (piece == .slot and eql(u8, piece.slot, item.name.?)) break;
+        } else return ctx.failFmt("pour: no slot for {s}", .{item.name.?});
+    };
+
+    var writer: std.Io.Writer.Allocating = .init(ctx.a);
+    defer writer.deinit();
+    var roots: Roots = .{ .values = &.{recv}, .arguments = args };
+    roots.push(ctx);
+    defer roots.pop(ctx);
+    var slots: Slots = .{ .template = template };
+    while (slots.next()) |piece| switch (piece) {
+        .text => |bytes| writer.writer.writeAll(bytes) catch return error.OutOfMemory,
+        .slot => |name| {
+            // An earlier `string` method may have changed the table.
+            const value = pourValue(source, args, name) orelse return ctx.failFmt(missing, .{name});
+            const answer = try send(ctx, value, "string", &.{});
+            if (text(answer)) |bytes|
+                writer.writer.writeAll(bytes) catch return error.OutOfMemory
+            else
+                format(&writer.writer, answer, ctx, 0, false) catch return error.OutOfMemory;
+        },
+    };
+    return ownText(ctx, try writer.toOwnedSlice());
 }
 
 fn walkCollection(ctx: *Context, value: Value, block: Value, op: Builtin) Failure!Value {
@@ -3146,6 +3261,7 @@ fn builtin(ctx: *Context, op: Builtin, recv: Value, args: []const Argument) Fail
             return if (cc.table and op == .delete) .nil else target;
         },
         .slice => return slice(ctx, recv, args),
+        .pour => return pour(ctx, recv, args),
         .reverse => {
             if (text(recv)) |bytes| {
                 const out = try ctx.a.alloc(u8, bytes.len);

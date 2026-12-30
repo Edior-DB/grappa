@@ -351,6 +351,7 @@ STANDALONE = {
     'test_compat_delete_at': ('neg5 = -5',),
     'test_compat_cmp_sort': ('cmp-sort.pn\n',),
     'test_compat_slice_ranges': ('"abcdef" slice(1, 3)',),
+    'test_pour': ('pour.pn\n',),
     'test_original_parity': ('(1 <=> 2, 2 <=> 1',),
     'test_class_key': ('Color meta length',),
     'test_class_inheritance': ('Derived = Pair Class',),
@@ -3702,6 +3703,65 @@ def test_compat_slice_ranges(root):
     check(invoke("run-native", "-I", "-e", ordered), "(bcd, bc, bc, b, (2, 3), (2, 3))")
 
 
+POUR = r"""Person = Class (name, age): /name = name, /age = age.
+Badge = Class (n): /n = n.
+Badge string = (): "<" + (/n string) + ">".
+"Say :this to :whom" pour(this="hello", whom="world") say
+"12:30 http://x.org :( a: b:" pour say
+":(width)px, :(height)px" pour(width=3, height=4.5) say
+"key::value :::k" pour(k=1) say
+":a:b:a" pour(a="x", b="y") say
+":t" pour(t=":u ::") say
+":t" pour(t=(1, 2)) say
+"Dear :name, :age" pour(Person("Ada", 36)) say
+"Dear :name, :age" pour((name="Bob", age=nil, extra=1)) say
+"[:badge]" pour(badge=Badge(7)) say
+"plain" pour say
+":(größe) m" pour(größe=2) say
+Try = (block): block() catch (e): e /message say..
+Try((): ":a :b" pour(a=1).)
+Try((): ":a" pour(a=1, b=2).)
+Try((): ":a" pour(b=2).)
+Try((): ":a" pour.)
+Try((): ":a" pour(a=1, a=2).)
+Try((): ":a" pour((x=1)).)
+Try((): ":a" pour((1, 2)).)
+Try((): ":a" pour("x").)
+Try((): ":a" pour((a=1), a=2).)
+"""
+
+
+def test_pour(root):
+    """`pour` fills the `:name` and `:(name)` slots of a string from named
+    values, a table or an instance, and fails before rendering when a slot
+    and its values do not match."""
+    script = root / "pour.pn"
+    script.write_text(POUR)
+    expected = r"""Say hello to world
+12:30 http://x.org :( a: b:
+3px, 4.5px
+key:value :1
+xyx
+:u ::
+(1, 2)
+Dear Ada, 36
+Dear Bob, nil
+[<7>]
+plain
+2 m
+pour: no value for :b
+pour: no slot for b
+pour: no value for :a
+pour: no value for :a
+duplicate argument
+pour: no value for :a
+pour expects named values, or one table or object
+pour expects named values, or one table or object
+pour expects named values, or one table or object"""
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+
 def test_class_key(root):
     """The keyword is `Class` (plans/class-keyword.md): lowercase `class` is
     an ordinary identifier, so `(class="x")` is a named table with a `class`
@@ -6146,6 +6206,7 @@ FIXTURES = (
     test_compat_delete_at,
     test_compat_cmp_sort,
     test_compat_slice_ranges,
+    test_pour,
     test_examples,
     test_original_parity,
     test_class_key,
