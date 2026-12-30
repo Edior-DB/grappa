@@ -27,7 +27,8 @@ pub const State = struct {
     }
 
     fn prepareKind(s: *State, path: []const u8, tree: *Node, kind: binder.UnitKind, diagnostic: *front.Diagnostic) front.Error!rt.Code {
-        var checker: binder.LiteralChecker = .{ .loader = s.loader, .builtin = rt.isBuiltinName };
+        const predefined = rt.Context.predefinedNames();
+        var checker: binder.LiteralChecker = .{ .loader = s.loader, .builtin = rt.isBuiltinName, .predefined = &predefined };
         const unit = try s.a.create(Unit);
         unit.* = .{ .state = s, .bound = try binder.bind(s.a, path, tree, kind, diagnostic, if (s.check_literals) &checker else null) };
         if (s.check_literals) s.warnings = try checker.warnings(s.a);
@@ -548,7 +549,7 @@ const Evaluator = struct {
             const value = rt.getPath(temp[0], msg.name);
             return if (msg.query) .{ .boolean = rt.truth(value) } else value;
         }
-        if (msg.receiver == null and msg.args == null and std.mem.eql(u8, msg.name, "self")) return e.frame.self;
+        if (msg.receiver == null and msg.args == null and std.mem.eql(u8, msg.name, binder.self_name)) return e.frame.self;
         if (e.unit.bound.locals.get(node)) |local| {
             temp[1] = e.frame.env.get(local.depth, local.index);
             if (msg.args) |args| return e.invoke(node, temp[0], .{ .value = temp[1] }, args);

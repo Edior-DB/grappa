@@ -237,7 +237,14 @@ fn run(init: std.process.Init) !u8 {
         var state: interpreter.State = .{ .a = interpreter_arena.allocator(), .loader = loader, .check_literals = mode == .check };
         const code = state.prepare(path, tree, &diagnostic) catch |err| return report(path, err, diagnostic);
         if (mode == .check) {
-            for (state.warnings) |warning| std.debug.print("{s}:{d}:{d}: warning: '{s}' is a local variable; did you mean {s}({s})?\n", .{ warning.path, warning.loc.line, warning.loc.column, warning.name, warning.message, warning.name });
+            for (state.warnings) |warning| {
+                const place = .{ warning.path, warning.loc.line, warning.loc.column, warning.name };
+                if (!warning.unanswered) {
+                    std.debug.print("{s}:{d}:{d}: warning: '{s}' is a local variable; did you mean {s}({s})?\n", place ++ .{ warning.message, warning.name });
+                } else if (warning.near) |near| {
+                    std.debug.print("{s}:{d}:{d}: warning: nothing answers '{s}'; did you mean '{s}'?\n", place ++ .{near});
+                } else std.debug.print("{s}:{d}:{d}: warning: nothing answers '{s}'\n", place);
+            }
             return 0;
         }
         return runtime.run(code, path, script_args, init.minimal.environ, inspect_result, tui, state.actions());

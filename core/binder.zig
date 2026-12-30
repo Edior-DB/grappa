@@ -91,15 +91,24 @@ pub const BoundUnit = struct {
 /// its first literal load (plans/binding.md §8) and the names it exports.
 pub const CheckedModule = struct { kind: UnitKind, exports: []const []const u8 };
 
-/// `recv message name` with a local `name`, where `message(name)` was most
-/// likely meant. Only `grappa check` reports these.
+/// The name of the receiver inside a method.
+pub const self_name = "self";
+
+/// What only `grappa check` reports: `recv message name` with a local `name`,
+/// where `message(name)` was most likely meant, or, when `unanswered`, a
+/// message `name` that nothing defines.
 pub const Warning = struct {
     path: []const u8,
     loc: front.Location,
     name: []const u8,
-    message: []const u8,
+    message: []const u8 = "",
     /// The receiver of the command words this was read from, if any.
     command: ?*const Node,
+    unanswered: bool = false,
+    /// Sent with no receiver, to a literal or to `self`, so never to a CLI.
+    never_cli: bool = false,
+    /// The known name closest to an unanswered one.
+    near: ?[]const u8 = null,
 };
 
 /// State for validating literal `eval`/`load` sub-units in check mode. It
@@ -122,15 +131,52 @@ pub const LiteralChecker = struct {
     methods: std.StringHashMapUnmanaged(void) = .empty,
     /// Names assigned from `shell`, `CLI` or another of these.
     clis: std.StringHashMapUnmanaged(void) = .empty,
+    /// The names every program starts with. Without them nothing is called
+    /// unanswered.
+    predefined: ?[]const []const []const u8 = null,
+    /// Every name the checked units assign, take as a parameter, `def`, list in
+    /// a mixin's `requires` or load as.
+    assigned: std.StringHashMapUnmanaged(void) = .empty,
+    /// Some definitions cannot be seen, so no name can be called unanswered.
+    blind: bool = false,
+    /// Some unit mentions `shell`, `CLI` or `systemCLI`.
+    mentions_cli: bool = false,
 
-    /// The warnings to report, in the order the source was bound: only after a
-    /// message known to take an argument. Words after a CLI receiver are
-    /// program arguments, and the binder cannot know which receivers are CLIs,
-    /// so command words also need a receiver that does not come from `shell`
-    /// or `CLI`.
+    /// The warnings to report, in the order the source was bound. A local is
+    /// reported only after a message known to take an argument. Words after a
+    /// CLI receiver are program arguments, and the binder cannot know which
+    /// receivers are CLIs, so command words also need a receiver that does not
+    /// come from `shell` or `CLI`, and where a unit mentions a CLI an
+    /// unanswered name is reported only if it cannot be sent to one.
     pub fn warnings(checker: *const LiteralChecker, a: Allocator) Allocator.Error![]const Warning {
+        var known: std.StringHashMapUnmanaged(void) = .empty;
+        defer known.deinit(a);
+        const judging = checker.predefined != null and !checker.blind;
+        if (judging) {
+            for (checker.predefined.?) |names| for (names) |name| try known.put(a, name, {});
+            var it = checker.assigned.keyIterator();
+            while (it.next()) |name| try known.put(a, name.*, {});
+            try known.put(a, self_name, {});
+            try known.put(a, "Main", {});
+        }
+        // Command words are read twice, which can note one place twice.
+        const Place = struct { name: usize, line: usize, column: usize };
+        var reported: std.AutoHashMapUnmanaged(Place, void) = .empty;
+        defer reported.deinit(a);
         var kept: std.ArrayList(Warning) = .empty;
         for (checker.candidates.items) |item| {
+            if (item.unanswered) {
+                if (!judging or known.contains(item.name)) continue;
+                // Words after a literal are messages, whatever else the program runs.
+                const never_cli = if (item.command) |receiver| isLiteral(receiver) else item.never_cli;
+                if (checker.mentions_cli and !never_cli) continue;
+                const place: Place = .{ .name = @intFromPtr(item.name.ptr), .line = item.loc.line, .column = item.loc.column };
+                if ((try reported.getOrPut(a, place)).found_existing) continue;
+                var warning = item;
+                warning.near = try nearest(a, item.name, &known);
+                try kept.append(a, warning);
+                continue;
+            }
             if (checker.members.contains(item.name)) continue;
             if (!argument_builtins.has(item.message) and !checker.methods.contains(item.message)) continue;
             if (item.command) |receiver| if (checker.isCli(receiver)) continue;
@@ -165,6 +211,50 @@ pub const LiteralChecker = struct {
         return false;
     }
 };
+
+fn isLiteral(node: *const Node) bool {
+    return switch (node.data) {
+        .string, .integer, .decimal, .tuple => true,
+        else => false,
+    };
+}
+
+/// The known name closest to `name`: at most one edit away from a name of up
+/// to four bytes and two from a longer one, the first by bytes among equals.
+fn nearest(a: Allocator, name: []const u8, known: *const std.StringHashMapUnmanaged(void)) Allocator.Error!?[]const u8 {
+    const limit: usize = if (name.len <= 4) 1 else 2;
+    var best: ?[]const u8 = null;
+    var best_distance = limit + 1;
+    var it = known.keyIterator();
+    while (it.next()) |entry| {
+        const other = entry.*;
+        if (@max(name.len, other.len) - @min(name.len, other.len) > limit) continue;
+        const distance = try editDistance(a, name, other);
+        if (distance > best_distance or distance > limit) continue;
+        if (distance == best_distance and std.mem.order(u8, other, best.?) != .lt) continue;
+        best = other;
+        best_distance = distance;
+    }
+    return best;
+}
+
+/// Insertions, deletions, replacements and swaps of neighbouring bytes, each
+/// costing one.
+fn editDistance(a: Allocator, x: []const u8, y: []const u8) Allocator.Error!usize {
+    const width = y.len + 1;
+    const table = try a.alloc(usize, (x.len + 1) * width);
+    defer a.free(table);
+    for (0..x.len + 1) |i| for (0..width) |j| {
+        table[i * width + j] = if (i == 0) j else if (j == 0) i else blk: {
+            const replaced = table[(i - 1) * width + j - 1] + @intFromBool(x[i - 1] != y[j - 1]);
+            var cost = @min(replaced, table[(i - 1) * width + j] + 1, table[i * width + j - 1] + 1);
+            if (i > 1 and j > 1 and x[i - 1] == y[j - 2] and x[i - 2] == y[j - 1])
+                cost = @min(cost, table[(i - 2) * width + j - 2] + 1);
+            break :blk cost;
+        };
+    };
+    return table[table.len - 1];
+}
 
 const argument_builtins = std.StaticStringMap(void).initComptime(.{
     .{"at"},     .{"put"},     .{"push"},   .{"append"}, .{"remove"}, .{"delete"},
@@ -330,6 +420,8 @@ const Binder = struct {
                 if (msg.receiver) |recv| try b.visit(recv);
                 const local = if (msg.receiver == null and !msg.path) b.resolve(msg.name) else null;
                 if (local) |binding| try b.unit.locals.put(b.a, node, binding);
+                // Before the arguments, so that warnings keep source order.
+                if (b.checker) |checker| try b.noteName(checker, node, msg, local != null);
                 if (msg.args) |args| try b.arguments(args);
                 if (syntax.bareName(node)) |name| if (isMain(name)) try b.unit.main_reads.append(b.a, node);
                 if (b.checker) |checker| try b.noteMessage(checker, node, msg);
@@ -381,7 +473,10 @@ const Binder = struct {
                 try b.visit(item.value);
                 if (b.checker) |checker| try b.noteAssignment(checker, item.target, item.value);
             },
-            .increment => |item| try b.target(item.target, false),
+            .increment => |item| {
+                try b.target(item.target, false);
+                if (b.checker) |checker| if (item.target.data == .name) try checker.assigned.put(b.a, item.target.data.name.name, {});
+            },
             .function => try b.closure(node, false),
             .class => |item| {
                 if (item.parent) |parent| try b.visit(parent);
@@ -406,6 +501,7 @@ const Binder = struct {
                 // decision hangs on this node; the path literal is checked
                 // like a bare `load`, binding the sub-unit as a cup.
                 try b.targetName(node, item.alias, true);
+                if (b.checker) |checker| try checker.assigned.put(b.a, item.alias, {});
                 if (b.checker) |checker| try b.checkLoad(checker, node, item.path.data.string, .cup);
             },
             .@"export" => |names| {
@@ -438,11 +534,60 @@ const Binder = struct {
         unit.exports = exports;
     }
 
+    /// Record what a name says about CLIs, about definitions that check cannot
+    /// see and about mixin requirements, and the name itself as a message that
+    /// may be unanswered. A `local` name is none.
+    fn noteName(b: *Binder, checker: *LiteralChecker, node: *Node, msg: Node.Message, local: bool) Allocator.Error!void {
+        for ([_][]const u8{ "shell", "CLI", "systemCLI" }) |name| {
+            if (std.mem.eql(u8, msg.name, name)) checker.mentions_cli = true;
+        }
+        if (local) return;
+        if (msg.args) |args| {
+            const literal = args.len == 1 and args[0].data == .string;
+            // Only the bare `load` of a literal is followed.
+            if (std.mem.eql(u8, msg.name, "load") and !(msg.receiver == null and literal)) checker.blind = true;
+            if (std.mem.eql(u8, msg.name, "def") and args.len != 0 and args[0].data != .string) checker.blind = true;
+            if (std.mem.eql(u8, msg.name, "Mixin")) try b.noteRequires(checker, args);
+        }
+        // Only `"source" eval` is followed.
+        if (std.mem.eql(u8, msg.name, "eval")) {
+            const given = if (msg.args) |args| args.len != 0 else false;
+            if (given or (msg.receiver != null and msg.receiver.?.data != .string)) checker.blind = true;
+        }
+        if (msg.path or msg.query or isMain(msg.name)) return;
+        const never_cli = if (msg.receiver) |receiver| isLiteral(receiver) or switch (receiver.data) {
+            .name => |from| from.receiver == null and from.args == null and !from.path and std.mem.eql(u8, from.name, self_name),
+            else => false,
+        } else true;
+        try checker.candidates.append(b.a, .{ .path = b.path, .loc = node.loc, .name = msg.name, .command = b.command, .unanswered = true, .never_cli = never_cli });
+    }
+
+    /// The literal names of `Mixin(requires=(...))` or `Mixin((...))`.
+    fn noteRequires(b: *Binder, checker: *LiteralChecker, args: []const *Node) Allocator.Error!void {
+        for (args, 0..) |arg, i| {
+            const value = if (namedArg(arg)) |assign| blk: {
+                const key = syntax.bareName(assign.target) orelse continue;
+                if (!std.mem.eql(u8, key, "requires")) continue;
+                break :blk assign.value;
+            } else if (i == 0) arg else continue;
+            switch (value.data) {
+                .string => |name| try checker.assigned.put(b.a, name, {}),
+                .tuple => |items| for (items) |item| {
+                    if (item.data == .string) try checker.assigned.put(b.a, item.data.string, {});
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Record `a message name` with a local `name` as a candidate warning,
     /// and `def("name", …)` as a member definition.
     fn noteMessage(b: *Binder, checker: *LiteralChecker, node: *Node, msg: Node.Message) Allocator.Error!void {
         if (std.mem.eql(u8, msg.name, "def")) if (msg.args) |args| {
-            if (args.len != 0 and args[0].data == .string) try checker.members.put(b.a, args[0].data.string, {});
+            if (args.len != 0 and args[0].data == .string) {
+                try checker.members.put(b.a, args[0].data.string, {});
+                try checker.assigned.put(b.a, args[0].data.string, {});
+            }
         };
         var receiver: *const Node = msg.receiver orelse return;
         if (receiver.data == .command_receiver) receiver = b.slot orelse return;
@@ -458,6 +603,7 @@ const Binder = struct {
         if (dest.data != .name) return;
         const msg = dest.data.name;
         if (checker.isCli(value)) try checker.clis.put(b.a, msg.name, {});
+        try checker.assigned.put(b.a, msg.name, {});
         if (msg.receiver == null and !msg.path) return;
         try checker.members.put(b.a, msg.name, {});
         if (value.data == .function and value.data.function.params.len != 0) try checker.methods.put(b.a, msg.name, {});
@@ -529,6 +675,7 @@ const Binder = struct {
     fn closure(b: *Binder, node: *Node, constructor: bool) front.Error!void {
         const item = node.data.function;
         const params = try syntax.signature(b.a, b.path, b.diagnostic, item.params);
+        if (b.checker) |checker| for (params) |param| try checker.assigned.put(b.a, param.name, {});
         const info = try bindScope(b.a, b.path, b.kind, b.checker, b.unit, b, item.body, params, constructor, &.{}, b.diagnostic);
         for (params) |param| if (param.default) |default| try b.visit(default);
         try b.unit.functions.put(b.a, node, info);
@@ -562,6 +709,7 @@ const Binder = struct {
     fn checkLoad(b: *Binder, checker: *LiteralChecker, node: *Node, name: []const u8, kind: UnitKind) front.Error!void {
         if (checker.loader.cup) |cup| {
             if (try cup(checker.loader.context, b.a, b.path, name)) |cup_path| {
+                checker.blind = true;
                 // A compiled cup is opaque: record it as checked with no
                 // exports, since there is no source to bind-validate.
                 if (!checker.checked_modules.contains(cup_path)) {
@@ -571,7 +719,10 @@ const Binder = struct {
                 return;
             }
         }
-        const source = (try checker.loader.load(checker.loader.context, b.a, b.path, name)) orelse return;
+        const source = (try checker.loader.load(checker.loader.context, b.a, b.path, name)) orelse {
+            checker.blind = true;
+            return;
+        };
         if (checker.checked_modules.contains(source.path)) return;
         if (checker.isLoading(source.path)) return b.fail(node, "cyclic literal load");
         if (checker.module_depth == checker.active_modules.len) return b.fail(node, "literal load nesting is too deep");

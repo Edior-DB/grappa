@@ -56,9 +56,12 @@ classes that took it and checks later definitions against them.
 The same rule holds for a cup that adds messages to a built-in kind, and for
 `extend relalg` after a mixin (fixture `test_cup_collisions`).
 
-**Next, decided 30 December:** unknown messages: a warning from `check`, the hook `doesNotUnderstand`, then an
-error, also for an unknown bare name but not for a message to `nil`
-(`plans/message-resolution.md`).
+**Done, 30 Dec: `check` warns about a message that nothing answers** (fixture
+`test_check_unknown`), step 1 of the next item.
+
+**Next, decided 30 December:** the other steps for unknown messages: the hook
+`doesNotUnderstand`, then an error, also for an unknown bare name but not for
+a message to `nil` (`plans/message-resolution.md`).
 
 **After that, not started: Grappa beside Python for our own scripts.** The Python
 suite stays as the independent check; Grappa equivalents grow beside it and

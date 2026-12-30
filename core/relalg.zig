@@ -17,6 +17,11 @@ const methods = std.StaticStringMap(Operation).initComptime(.{
     .{ "count", .count },         .{ "sum", .sum },
 });
 
+/// The message names of the operations.
+pub fn operationNames() []const []const u8 {
+    return methods.keys();
+}
+
 pub fn canExtend(ctx: *Context, value: Value) bool {
     if (rt.is(value, .collection)) return true;
     if (rt.is(value, .instance)) return !rt.equal(value, ctx.lobby);

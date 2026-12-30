@@ -74,7 +74,7 @@ both:
 | `grappa build script.pn -o ./tool` | Saves a native executable; `./tool -I` prints like the interpreter. |
 | `grappa build --shared script.pn -o ./tool` | A small executable that uses `libgrappa.so`; its cups go to `grappa-cups/`. |
 | `grappa emit script.pn` | Prints the generated Zig for inspection. |
-| `grappa check script.pn` | Parses and binds only; catches syntax and name errors without running. |
+| `grappa check script.pn` | Parses and binds only; catches syntax and name errors without running, and warns about messages that nothing answers. |
 | `grappa NAME args…` | With no file `NAME` here, runs the command `grappa-NAME` from the `bin/` of Grappa's home. |
 
 Arguments after the script name (or after `-e`) belong to the script and
@@ -1203,6 +1203,11 @@ These bite everyone; the fixtures guard each one.
   `nil`; write `table at(key)`. `grappa check` warns about this where it can
   tell; it stays silent when the words may be for a program, or the name is
   also a field, method or builtin such as `name`.
+- **A message that nothing answers is `nil`**, so a misspelling passes
+  silently. `grappa check` reports it: `nothing answers 'lenght'; did you
+  mean 'length'?` It judges the name only, not the receiver, and stays quiet
+  where it cannot see every definition (a compiled cup, a computed `load`,
+  `eval` or `def`) and about the words of a command.
 - **`and`/`or` bind below assignment.** `x = a or b` assigns `a` and
   discards the rest. Use them in condition positions — `if (a or b):`
   — where the unwrap applies.

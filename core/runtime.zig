@@ -142,6 +142,9 @@ pub const Value = union(enum) {
 };
 
 const Kind = enum { Nil, Boolean, Number, Integer, Double, String, Tuple, Table, Function, Object, VTable, Lick, Bytes, File, TUI, Mixin, Cursor, Directory, FileInfo, CLI, Command, CommandResult, CommandStream, CommandAdapter, Error, Path, Process, Class, ProcessPool };
+/// The globals a program starts with besides the kinds: `putStart` takes only
+/// these, and `grappa check` knows their names.
+const StartName = enum { Lobby, NilKind, CommandInvocation, CommandPool, TUI, relalg, gitStatus, systemCLI, shell, ARGV, Env };
 const Entry = struct { key: Value, value: Value };
 const Collection = struct {
     table: bool = false,
@@ -527,6 +530,26 @@ pub const Context = struct {
         return result;
     }
 
+    fn enumNames(comptime E: type) [std.meta.fieldNames(E).len][]const u8 {
+        var out: [std.meta.fieldNames(E).len][]const u8 = undefined;
+        for (std.meta.fieldNames(E), &out) |name, *slot| slot.* = name;
+        return out;
+    }
+
+    const kind_names = enumNames(Kind);
+    const start_names = enumNames(StartName);
+
+    /// Every name that a program can use without defining it: the builtins,
+    /// the relational operations, the kinds and the other starting globals.
+    /// Here, not at the top level, where `run-native` would need its own.
+    pub fn predefinedNames() [4][]const []const u8 {
+        return .{ builtinNames(), relalg.operationNames(), &kind_names, &start_names };
+    }
+
+    fn putStart(ctx: *Context, name: StartName, value: Value) Failure!void {
+        try ctx.globals.put(ctx.a, @tagName(name), value);
+    }
+
     fn init(ctx: *Context) Failure!void {
         ctx.globals = &ctx.program_map;
         ctx.collector = &collectEntry;
@@ -543,18 +566,18 @@ pub const Context = struct {
         ctx.kinds[@backingInt(Kind.Table)].object.payload.class.parent = ctx.kinds[@backingInt(Kind.Tuple)];
         ctx.kinds[@backingInt(Kind.Class)].object.payload.class.parent = ctx.kinds[@backingInt(Kind.VTable)];
         ctx.lobby = .{ .object = try ctx.object(.{ .instance = .{ .type = ctx.kinds[@backingInt(Kind.Object)] } }) };
-        try ctx.globals.put(ctx.a, "Lobby", ctx.lobby);
-        try ctx.globals.put(ctx.a, "NilKind", ctx.kinds[@backingInt(Kind.Nil)]);
+        try ctx.putStart(.Lobby, ctx.lobby);
+        try ctx.putStart(.NilKind, ctx.kinds[@backingInt(Kind.Nil)]);
         // `CommandInvocation` is the controlled `Process` (plans/process-unification.md §2).
-        try ctx.globals.put(ctx.a, "CommandInvocation", ctx.kinds[@backingInt(Kind.Process)]);
+        try ctx.putStart(.CommandInvocation, ctx.kinds[@backingInt(Kind.Process)]);
         // `CommandPool` is the pool of controlled `Process` values (plans/process-unification.md §2).
-        try ctx.globals.put(ctx.a, "CommandPool", ctx.kinds[@backingInt(Kind.ProcessPool)]);
-        try ctx.globals.put(ctx.a, "TUI", .{ .object = try ctx.object(.tui) });
-        try ctx.globals.put(ctx.a, "relalg", .{ .object = try ctx.object(.relational_mixin) });
-        try ctx.globals.put(ctx.a, "gitStatus", .{ .object = try ctx.object(.{ .command_adapter = .git_status_v1 }) });
+        try ctx.putStart(.CommandPool, ctx.kinds[@backingInt(Kind.ProcessPool)]);
+        try ctx.putStart(.TUI, .{ .object = try ctx.object(.tui) });
+        try ctx.putStart(.relalg, .{ .object = try ctx.object(.relational_mixin) });
+        try ctx.putStart(.gitStatus, .{ .object = try ctx.object(.{ .command_adapter = .git_status_v1 }) });
         if (cli.systemBackend()) |backend| {
-            try ctx.globals.put(ctx.a, "systemCLI", .{ .object = try ctx.object(.{ .cli_mixin = backend }) });
-            try ctx.globals.put(ctx.a, "shell", .{ .object = try ctx.object(.{ .cli = .{ .backend = backend } }) });
+            try ctx.putStart(.systemCLI, .{ .object = try ctx.object(.{ .cli_mixin = backend }) });
+            try ctx.putStart(.shell, .{ .object = try ctx.object(.{ .cli = .{ .backend = backend } }) });
         }
     }
 
@@ -3570,7 +3593,7 @@ const Job = struct {
         try ctx.init();
         const argv = try list(ctx);
         for (job.arguments) |item| try push(ctx, argv, .{ .string = item });
-        try ctx.globals.put(ctx.a, "ARGV", argv);
+        try ctx.putStart(.ARGV, argv);
         const env = try list(ctx);
         env.object.payload.collection.table = true;
         for (job.environment.block.view().slice) |variable| {
@@ -3582,7 +3605,7 @@ const Job = struct {
             }
             try put(ctx, env, .{ .string = bytes[0..separator] }, .{ .string = bytes[separator + 1 ..] }, true);
         }
-        try ctx.globals.put(ctx.a, "Env", env);
+        try ctx.putStart(.Env, env);
         try ctx.snapshot();
         const result = try job.body.run(ctx, null, ctx.lobby, &.{});
         var kept = [_]Value{result};

@@ -2166,7 +2166,64 @@ def test_check_warnings(root):
         "if a wait k: nil.",  # nor does `wait`, in a plain chain
     ):
         result = invoke("check", "-e", quiet + body)
-        assert (result.returncode, result.stderr) == (0, ""), (body, result.stderr)
+        # Some of these send names on purpose that nothing answers.
+        assert result.returncode == 0 and "is a local variable" not in result.stderr, (body, result.stderr)
+
+
+def test_check_unknown(root):
+    """`grappa check` warns about a message that nothing answers, names the
+    closest known one, and says nothing where it cannot tell."""
+    def warning(path, line, column, name, near=None):
+        hint = f"; did you mean '{near}'?" if near else ""
+        return f"{path}:{line}:{column}: warning: nothing answers '{name}'{hint}\n"
+
+    source = root / "unknown_main.pn"
+
+    def check(program, *found):
+        source.write_text(program)
+        result = invoke("check", source)
+        expected = "".join(warning(source, *item) for item in found)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", expected), (program, result.stderr)
+
+    check('"abc" lenght say\n', (1, 7, "lenght", "length"))
+    result = invoke("run", source)
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr
+
+    check('Path("a") copi("b")\n', (1, 11, "copi"))
+    check('Path copy = (to): nil.\nPath("a") copi("b")\n', (2, 11, "copi", "copy"))
+    check("foo say\nfoo(1) say\n", (1, 1, "foo"), (2, 1, "foo"))
+    # A message before its arguments.
+    check("zork(quux)\n", (1, 1, "zork"), (1, 6, "quux"))
+
+    helper = root / "unknown_helper.pn"
+    helper.write_text("export Size\nString twice = (): self + self.\nSize = (x): x lenght.\n")
+    source.write_text('load "unknown_helper" as h\nh Size("a") say\n"a" twice say\n')
+    result = invoke("check", source)
+    expected = warning(helper, 3, 15, "lenght", "length")
+    assert (result.returncode, result.stderr) == (0, expected), result.stderr
+
+    for program in (
+        "x = (a=1)\nx ?copi\nx /copi\n(copi=1) say\n",
+        "f = (): later.\nlater = 5\n",
+        'M = Mixin(requires=("copi",))\nBox = Class: nil.\nBox use = (): self copi.\n',
+        'M = Mixin(("copi",))\nBox = Class: nil.\nBox use = (): self copi.\n',
+        "f = (copi): 1.\n(x=1) copi say\n",
+        "down = (n): if (n > 0): down(n - 1)..\ndown(3)\n",
+        'name = "unknown_helper"\nload(name)\nfoo say\n',
+        'name = "x"\nBox = Class: nil.\nBox def(name, (): 1.)\nBox() copi say\n',
+        'x = "1"\nx eval\nfoo say\n',
+        'load "unknown_nowhere"\nfoo say\n',
+        "shell gti status\n",
+        "sh = shell\nsh foo bar\n",
+        "f = (c): c gti status.\nf(shell)\n",
+    ):
+        check(program)
+
+    # A literal or `self` is never a CLI.
+    check('shell echo hi\n"a" lenght\nBox = Class: nil.\nBox f = (): self zork.\n',
+          (2, 5, "lenght", "length"), (4, 18, "zork"))
+    # Nor in what reads as command words.
+    check('shell echo hi\n"abc" lenght say\nsh = shell\nsh lenght say\n', (2, 7, "lenght", "length"))
 
 
 def test_cups(root):
@@ -6384,6 +6441,7 @@ FIXTURES = (
     test_message_resolution,
     test_main,
     test_check_warnings,
+    test_check_unknown,
     test_cups,
     test_compiled_cups,
     test_static_extensions,
