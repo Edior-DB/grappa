@@ -2464,6 +2464,8 @@ const Resolution = union(enum) {
     builtin: struct { op: Builtin, receiver: Value },
     /// Step 6: a CLI receiver treats the message as a shell command.
     cli,
+    /// The receiver's `doesNotUnderstand`, which takes what it does not answer.
+    unknown: Value,
     /// Step 7: nothing resolves, so a send yields nil.
     none,
 };
@@ -2489,7 +2491,7 @@ fn cupValue(ctx: *Context, cup: *Object, name: []const u8) ?Value {
 /// The one resolution core (plans/message-resolution.md §4): both `send` and
 /// `hasMessage` consume this and nothing else. `bare` is `args == null`, which
 /// only the CLI receiver arms of the preserved decision tree depend on.
-fn resolve(ctx: *Context, recv: Value, name: []const u8, bare: bool) Resolution {
+fn resolve(ctx: *Context, recv: Value, name: []const u8, bare: bool, implicit: bool) Resolution {
     const cup: ?*Object = if (is(recv, .cup)) recv.object else null;
     // 1. Relational algebra; on an instance, class methods come before it.
     if (!is(recv, .instance)) if (relalg.method(recv, name)) |operation| return .{ .relalg = operation };
@@ -2500,9 +2502,18 @@ fn resolve(ctx: *Context, recv: Value, name: []const u8, bare: bool) Resolution 
     if (equal(recv, ctx.lobby)) if (ctx.globals.get(name)) |value| return .{ .scope = value };
     // 3b. A cup reads its exports view.
     if (cup) |object| if (cupValue(ctx, object, name)) |value| return .{ .scope = value };
-    // 4. Builtin names.
-    if (builtin_names.get(name)) |op| {
-        if (op == .extend or supports(ctx, recv, op)) return .{ .builtin = .{ .op = op, .receiver = recv } };
+    // 4. Builtin names, first those the receiver itself supports.
+    const found = builtin_names.get(name);
+    if (found) |op| if (supports(ctx, recv, op)) return .{ .builtin = .{ .op = op, .receiver = recv } };
+    // The receiver's own hook comes before the lobby's builtins and globals.
+    // A CLI takes unknown messages as commands; a cup and `nil` have no hook.
+    // For a name written without a receiver, `self` stands in, and the hook
+    // waits until nothing else answers: a method can still use a global.
+    const hook = if (cup != null or recv == .nil or is(recv, .cli)) null else lookupMethod(ctx, recv, "doesNotUnderstand");
+    if (!implicit) if (hook) |method| return .{ .unknown = method };
+    if (found) |op| {
+        // `extend` validates its receiver itself.
+        if (op == .extend) return .{ .builtin = .{ .op = op, .receiver = recv } };
         // A send on a CLI receiver resolves through the shell command namespace
         // ahead of incidental lobby-only builtins and globals. Controls supported by
         // the receiver above keep their ordinary Grappa dispatch.
@@ -2516,17 +2527,18 @@ fn resolve(ctx: *Context, recv: Value, name: []const u8, bare: bool) Resolution 
     // 5. Globals fallback for every other receiver.
     if (ctx.globals.get(name)) |value| return .{ .scope = value };
     if (is(recv, .cli)) return .cli;
+    if (hook) |method| return .{ .unknown = method };
     // 7. Miss.
     return .none;
 }
 
 /// `recv ?name`: whether `send` would resolve steps 1-5 on a bare read. The
-/// step 6 CLI-command interpretation and the step 7 miss are the only false
-/// answers, so query and send always agree (message-resolution.md §2).
+/// step 6 CLI-command interpretation, the `doesNotUnderstand` hook and the
+/// step 7 miss are the only false answers (message-resolution.md §2).
 pub fn hasMessage(ctx: *Context, recv: Value, name: []const u8) bool {
-    return switch (resolve(ctx, recv, name, true)) {
+    return switch (resolve(ctx, recv, name, true, false)) {
         .relalg, .method, .scope, .builtin => true,
-        .cli, .none => false,
+        .cli, .unknown, .none => false,
     };
 }
 
@@ -2568,8 +2580,17 @@ pub fn cliValue(value: Value) ?Value {
 /// Send `name` to `recv`, with `args` null for a bare read. Resolution lives
 /// entirely in `resolve`; this only performs what the winning step asks for.
 pub fn send(ctx: *Context, recv: Value, name: []const u8, args: ?[]const Argument) Failure!Value {
+    return deliver(ctx, recv, name, args, false);
+}
+
+/// The same for a name written without a receiver, where `self` stands in.
+pub fn sendImplicit(ctx: *Context, self: Value, name: []const u8, args: ?[]const Argument) Failure!Value {
+    return deliver(ctx, self, name, args, true);
+}
+
+fn deliver(ctx: *Context, recv: Value, name: []const u8, args: ?[]const Argument, implicit: bool) Failure!Value {
     const actual = args orelse &.{};
-    switch (resolve(ctx, recv, name, args == null)) {
+    switch (resolve(ctx, recv, name, args == null, implicit)) {
         .relalg => |operation| return relalg.apply(ctx, recv, operation, actual),
         .method => |value| {
             if (is(value, .closure) and actual.len != 0 and arity(value) == 0) {
@@ -2582,8 +2603,36 @@ pub fn send(ctx: *Context, recv: Value, name: []const u8, args: ?[]const Argumen
         .scope => |value| return if (args != null) call(ctx, value, recv, actual) else value,
         .builtin => |found| return builtin(ctx, found.op, found.receiver, actual),
         .cli => return cli.missing(ctx, recv, name, actual),
+        .unknown => |hook| return unknown(ctx, recv, hook, name, actual),
         .none => return .nil,
     }
+}
+
+/// `doesNotUnderstand(name, arguments)`: the arguments are a tuple, or a table
+/// when they are all named.
+fn unknown(ctx: *Context, recv: Value, hook: Value, name: []const u8, args: []const Argument) Failure!Value {
+    var named: usize = 0;
+    for (args, 0..) |item, i| {
+        const key = item.name orelse continue;
+        named += 1;
+        for (args[0..i]) |earlier| {
+            if (earlier.name) |other| if (eql(u8, other, key)) return ctx.fail("duplicate argument");
+        }
+    }
+    if (named != 0 and named != args.len) return ctx.fail("doesNotUnderstand takes positional or named arguments, not both");
+
+    var held = [_]Value{ recv, hook, .nil, .nil };
+    var roots: Roots = .{ .values = &held, .arguments = args };
+    roots.push(ctx);
+    defer roots.pop(ctx);
+    held[2] = try copyText(ctx, name);
+    held[3] = try list(ctx);
+    for (args) |item| {
+        if (item.name) |key| {
+            try put(ctx, held[3], try copyText(ctx, key), item.value, true);
+        } else try push(ctx, held[3], item.value);
+    }
+    return call(ctx, hook, recv, &.{ .{ .value = held[2] }, .{ .value = held[3] } });
 }
 
 fn arg(args: []const Argument, index: usize, name: []const u8, default: Value) Value {

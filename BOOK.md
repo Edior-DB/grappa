@@ -591,6 +591,31 @@ is `(Plain collides with: string, our guest ann)`.
 Only a class made with `Class` can take a mixin, and a mixin can be neither
 called nor used as a parent.
 
+### Taking unknown messages
+
+A class that defines `doesNotUnderstand` takes every message its instances do
+not answer. The method gets the name as a string, and the arguments as a
+tuple, or as a table when they are all named:
+
+```grappa
+Recorder = Class: /seen = ().
+Recorder doesNotUnderstand = (name, arguments):
+  /seen push(name + " " + (arguments string))
+  self.
+r = Recorder()
+r open("a", 2) close
+r move(to="b")
+r /seen join("; ")
+```
+
+is `open (a, 2); close (); move (to=b)`. The method is inherited, and a mixin
+can bring it. The class's own methods and the builtins its instances support
+come first; the globals come after, so a message named like a global still
+reaches the hook. Inside the class's methods a name without a receiver is
+different: there a global wins, and only a name that nothing else answers goes
+to the hook. `r ?open` stays `false`. A call that mixes positional and named
+arguments fails.
+
 ## 9. Object pipelines
 
 `|` connects a source to left-to-right stages over real objects:

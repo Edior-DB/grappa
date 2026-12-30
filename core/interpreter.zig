@@ -305,7 +305,7 @@ const Target = union(enum) {
     index,
 };
 
-const Call = union(enum) { value: Value, message: []const u8 };
+const Call = union(enum) { value: Value, message: []const u8, own: []const u8 };
 
 const Evaluator = struct {
     unit: *const Unit,
@@ -561,8 +561,9 @@ const Evaluator = struct {
             if (msg.args == null) return .{ .boolean = found };
             if (!found) return .nil;
         }
-        if (msg.args) |args| return e.invoke(node, temp[0], .{ .message = msg.name }, args);
-        return rt.send(e.ctx, temp[0], msg.name, null);
+        const implicit = msg.receiver == null;
+        if (msg.args) |args| return e.invoke(node, temp[0], if (implicit) .{ .own = msg.name } else .{ .message = msg.name }, args);
+        return if (implicit) rt.sendImplicit(e.ctx, temp[0], msg.name, null) else rt.send(e.ctx, temp[0], msg.name, null);
     }
 
     fn invoke(e: *Evaluator, node: *Node, receiver: Value, call: Call, nodes: []*Node) Flow!Value {
@@ -582,6 +583,7 @@ const Evaluator = struct {
         return switch (call) {
             .value => |value| rt.call(e.ctx, value, receiver, args),
             .message => |name| rt.send(e.ctx, receiver, name, args),
+            .own => |name| rt.sendImplicit(e.ctx, receiver, name, args),
         };
     }
 

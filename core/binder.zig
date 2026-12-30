@@ -154,7 +154,8 @@ pub const LiteralChecker = struct {
     pub fn warnings(checker: *const LiteralChecker, a: Allocator) Allocator.Error![]const Warning {
         var known: std.StringHashMapUnmanaged(void) = .empty;
         defer known.deinit(a);
-        const judging = checker.predefined != null and !checker.blind;
+        // A `doesNotUnderstand` may answer any name.
+        const judging = checker.predefined != null and !checker.blind and !checker.assigned.contains("doesNotUnderstand");
         if (judging) {
             for (checker.predefined.?) |names| for (names) |name| try known.put(a, name, {});
             var it = checker.assigned.keyIterator();

@@ -14,7 +14,7 @@ const terminal = @import("terminal.zig");
 /// `runtime.zig` or `cli.zig` with its signature, except those in `Signature`.
 pub const Op = enum {
     // generated code
-    list, lick, put, push, at, call, unary, binary, send, sendCommandWords,
+    list, lick, put, push, at, call, unary, binary, send, sendImplicit, sendCommandWords,
     globalCli, usesCommandFallback, hasMessage, class, makeClosure, define,
     setPath, getPath, runBare, runCup, loadCompiledCup, loadStaticCup, mergeCup,
     recover, step, panic, loadLibrary,

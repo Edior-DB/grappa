@@ -342,6 +342,7 @@ STANDALONE = {
     'test_stabilization_regressions': ('say "hi"',),
     'test_load_globals': ('loader.pn\n',),
     'test_message_resolution': ('message_resolution.pn\n',),
+    'test_does_not_understand': ('understand.pn\n',),
     'test_cups': ('report.pn\n',),
     'test_compiled_cups': ('counter_driver.pn\n',),
     'test_async_cup': ('async_basic.pn\n',),
@@ -1604,6 +1605,59 @@ def test_message_resolution(root):
     check(invoke("run-native", "-I", script), expected)
 
 
+def test_does_not_understand(root):
+    """`doesNotUnderstand` takes what its receiver does not answer, before the
+    lobby's builtins and globals, and `?` stays false for it."""
+    script = root / "understand.pn"
+    script.write_text(
+        'Try = (block): block() catch (e): e /message say..\n'
+        'Proxy = Class (target): /target = target.\n'
+        'Proxy doesNotUnderstand = (name, arguments): name + " " + (arguments string).\n'
+        'Proxy known = (): "known".\n'
+        'Zed = 1\n'
+        'p = Proxy(5)\n'
+        'p copi say\n'
+        'p copi("a", 2) say\n'
+        'p copi(to="b") say\n'
+        'Try((): p copi("a", to="b").)\n'
+        'p known say\n'
+        'p Zed say\n'
+        'p number("5") say\n'
+        '(p ?copi, p ?doesNotUnderstand, p ?known) say\n'
+        '(p ?copi(1)) say\n'
+        'Sub = Proxy Class\n'
+        'Sub(1) what say\n'
+        'Quiet = Mixin()\n'
+        'Quiet doesNotUnderstand = (name, arguments): "quiet".\n'
+        'Box = Class (): /x = 1.\n'
+        'Box extend Quiet\n'
+        'Box() anything say\n'
+        'Proxy meta doesNotUnderstand = (name, arguments): "class " + name.\n'
+        'Proxy what say\n'
+        # A name without a receiver: the hook only when nothing else answers.
+        'Twice = (n): n * 2.\n'
+        'Proxy inside = (): (Zed, Twice(4), number("5"), zork, zork(1), self Zed).\n'
+        'p inside say\n'
+    )
+    expected = (
+        "copi ()\n"
+        "copi (a, 2)\n"
+        "copi (to=b)\n"
+        "doesNotUnderstand takes positional or named arguments, not both\n"
+        "known\n"
+        "Zed ()\n"
+        "number (5)\n"
+        "(false, true, true)\n"
+        "(nil)\n"
+        "what ()\n"
+        "quiet\n"
+        "class what\n"
+        "(1, 8, 5, zork (), zork (1), Zed ())"
+    )
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+
 MIXIN_EXTEND = """Person = Class (name): /name = name.
 Kid = Person Class
 rows = ((name="a"), (name="b"))
@@ -2216,6 +2270,7 @@ def test_check_unknown(root):
         "shell gti status\n",
         "sh = shell\nsh foo bar\n",
         "f = (c): c gti status.\nf(shell)\n",
+        "Box = Class: nil.\nBox doesNotUnderstand = (name, arguments): name.\nBox() zork say\n",
     ):
         check(program)
 
@@ -6469,6 +6524,7 @@ FIXTURES = (
     test_stabilization_regressions,
     test_load_globals,
     test_message_resolution,
+    test_does_not_understand,
     test_main,
     test_check_warnings,
     test_check_unknown,

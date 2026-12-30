@@ -164,6 +164,9 @@ pub inline fn binary(ctx: *Context, op: Op, a: Value, b: Value) Failure!Value {
 pub inline fn send(ctx: *Context, recv: Value, name: []const u8, args: ?[]const Argument) Failure!Value {
     return forward(.send, .{ ctx, recv, name, args });
 }
+pub inline fn sendImplicit(ctx: *Context, self: Value, name: []const u8, args: ?[]const Argument) Failure!Value {
+    return forward(.sendImplicit, .{ ctx, self, name, args });
+}
 pub inline fn sendCommandWords(ctx: *Context, recv: Value, program: []const u8, words: []const []const u8, forced: bool) Failure!Value {
     return forward(.sendCommandWords, .{ ctx, recv, program, words, forced });
 }

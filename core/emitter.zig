@@ -1074,7 +1074,7 @@ const Function = struct {
         }
         const args = if (msg.args) |nodes| try f.arguments(nodes) else &.{};
         try f.site(node);
-        try f.out.print("r[{d}] = try rt.send(ctx, r[{d}], ", .{ result, receiver });
+        try f.out.print("r[{d}] = try rt.{s}(ctx, r[{d}], ", .{ result, if (msg.receiver == null) "sendImplicit" else "send", receiver });
         try f.out.string(msg.name);
         try f.out.append(", ");
         if (msg.args != null) try f.argList(args) else try f.out.append("null");
