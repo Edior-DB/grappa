@@ -422,8 +422,8 @@ const Evaluator = struct {
             },
             .binary => |item| blk: {
                 if (item.op == .logical_and or item.op == .logical_or) {
-                    temp[0] = try e.expression(item.a);
-                    if (rt.truth(temp[0]) == (item.op == .logical_and)) break :blk try e.expression(item.b);
+                    temp[0] = try e.expression(syntax.operatorOperand(item.a));
+                    if (rt.truth(temp[0]) == (item.op == .logical_and)) break :blk try e.expression(syntax.operatorOperand(item.b));
                     break :blk temp[0];
                 }
                 temp[0] = try e.expression(syntax.operatorOperand(item.a));

@@ -978,7 +978,11 @@ const Parser = struct {
         if (p.token().kind == .lparen) {
             const args = try p.paren(false);
             if (args.len == 0) return p.fail("expected a condition");
-            return args[args.len - 1];
+            const last = args[args.len - 1];
+            // `if ((x))` asks for `x`, as an operator does: a tuple is always true.
+            if (last.data == .tuple and last.data.tuple.len == 1 and last.data.tuple[0].data != .assign)
+                return last.data.tuple[0];
+            return last;
         }
         return p.expr(1, false);
     }

@@ -4251,6 +4251,21 @@ why = (e): e /message.
     check(invoke("-I", "-e", tuple_binding), "(a, Tuple does not understand chr)")
     check(invoke("run-native", "-I", "-e", tuple_binding), "(a, Tuple does not understand chr)")
 
+    # `and`, `or` and a condition ask for what the parentheses hold, not for
+    # the one-element tuple, which would always be true.
+    logical = """f = false
+either = (c): (c == 1) or (c == 2).
+both = (c): (c > 1) and (c < 3).
+pick = (c): if ((c == 1) or (c == 2)): "yes". else: "no"..
+twice = if ((f)): "yes". else: "no".
+i = 0
+while ((i < 3) and (i < 2)): i += 1.
+x = (f)
+(either(1), either(2), either(3), both(1), both(2), pick(2), pick(3), twice, i, if (x): "tuple". else: "no".)"""
+    expected = "(true, true, false, false, true, yes, no, no, 2, tuple)"
+    check(invoke("-I", "-e", logical), expected)
+    check(invoke("run-native", "-I", "-e", logical), expected)
+
     calls = """f = (line): line.
 g = (): f("a") + f("b").
 (g(), (g()), ((g())))"""

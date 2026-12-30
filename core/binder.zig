@@ -456,13 +456,8 @@ const Binder = struct {
             },
             .unary => |item| try b.visit(syntax.operatorOperand(item.operand)),
             .binary => |item| {
-                if (item.op == .logical_and or item.op == .logical_or) {
-                    try b.visit(item.a);
-                    try b.visit(item.b);
-                } else {
-                    try b.visit(syntax.operatorOperand(item.a));
-                    try b.visit(syntax.operatorOperand(item.b));
-                }
+                try b.visit(syntax.operatorOperand(item.a));
+                try b.visit(syntax.operatorOperand(item.b));
             },
             .catch_expr => |item| {
                 try b.visit(syntax.operatorOperand(item.operand));
@@ -836,13 +831,8 @@ const Binder = struct {
             },
             .unary => |item| try b.prebind(syntax.operatorOperand(item.operand)),
             .binary => |item| {
-                if (item.op == .logical_and or item.op == .logical_or) {
-                    try b.prebind(item.a);
-                    try b.prebind(item.b);
-                } else {
-                    try b.prebind(syntax.operatorOperand(item.a));
-                    try b.prebind(syntax.operatorOperand(item.b));
-                }
+                try b.prebind(syntax.operatorOperand(item.a));
+                try b.prebind(syntax.operatorOperand(item.b));
             },
             .catch_expr => |item| {
                 try b.prebind(syntax.operatorOperand(item.operand));

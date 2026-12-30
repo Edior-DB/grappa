@@ -575,13 +575,10 @@ const Function = struct {
                 try out.print("r[{d}] = try rt.unary(ctx, .{s}, r[{d}]);\n", .{ result, @tagName(unary.op), value });
             },
             .binary => |binary| {
-                const left = if (binary.op == .logical_and or binary.op == .logical_or)
-                    try f.expression(binary.a)
-                else
-                    try f.operatorOperand(binary.a);
+                const left = try f.operatorOperand(binary.a);
                 if (binary.op == .logical_and or binary.op == .logical_or) {
                     try out.print("r[{d}] = r[{d}];\nif ({s}rt.truth(r[{d}])) {{\n", .{ result, left, if (binary.op == .logical_or) "!" else "", left });
-                    const right = try f.expression(binary.b);
+                    const right = try f.operatorOperand(binary.b);
                     try out.print("r[{d}] = r[{d}];\n}}\n", .{ result, right });
                 } else {
                     const right = try f.operatorOperand(binary.b);

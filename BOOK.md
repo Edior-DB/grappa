@@ -931,7 +931,9 @@ argv. A quoted name forces command dispatch: `shell "run" …` launches a
 program named `run`.
 
 A command send waits and returns a `CommandResult` with `/pid`,
-`/exitCode`, `/signal`, and captured `/stdout` and `/stderr`:
+`/exitCode`, `/signal`, `/stdout` and `/stderr`. The last two hold what was
+captured. `shell` passes a program's output on to the terminal, so there they
+are `nil`; ask for `"capture"`, as `tools` does below.
 
 **`shell` is the lobby's default `CLI`.** `CLI(options=(stdout=…, stderr=…))`
 makes an independent receiver with its own options and its own Bash
@@ -965,7 +967,8 @@ Per-command settings travel in a `Command` descriptor: `Command(program,
 argv, options)`. Options include `cwd`, `env` (a value of `nil` removes
 the variable), `stdin`/`stdout`/`stderr` (`"inherit"`, `"discard"`,
 `"capture"`, a `File`, or `"lines"` for decoding), and `captureLimit`
-(default 8 MiB). `cwd` accepts a string or a `Path`.
+(default 8 MiB). `cwd` accepts a string or a `Path`. A descriptor does not
+take the stream settings of the `CLI` that runs it: give it its own.
 
 **Receiver Bash context.** `cd`, `export`, `unset`, and `source` persist
 per receiver — later commands on the same `CLI` see them, other
@@ -1227,7 +1230,9 @@ These bite everyone; the fixtures guard each one.
 - **`(expr)` is always a tuple.** `(a == b)` is a one-element tuple —
   index it with `at 0`, and never use parens for grouping where a value
   is expected: `x = (1 + 2)` is the tuple `(3)`. Conditions and operator
-  operands unwrap one-element tuples automatically; assignments do not.
+  operands, those of `and` and `or` too, unwrap one-element tuples
+  automatically; assignments do not. A tuple in a variable is always true,
+  even `x = (false)`.
 - **A spaced identifier chains; only literals are consumed as bare
   arguments.** `p is Path` sends `is` with *no* argument and then chains
   `Path`; write `p is(Path)`. Computed arguments need contiguous
@@ -1324,8 +1329,8 @@ Builtins by receiver (all take call form unless noted):
 - **numbers and strings**: `cmp(other)` is the spaceship — `-1`, `0`, or
   `1` — while `<=>` stays the numeric difference (right minus left);
   `sort` accepts only a boolean comparator.
-- **lobby only**: `read` (stdin), `raise`, `items`, `load`, `here`,
-  `list`, `table`
+- **lobby only**: `read` (stdin), `raise`, `items`, `load`, `list`,
+  `table`, and `here`, which always fails: Grappa has no continuations
 - **`TUI`**: `show`, `view`, `table`, `on`, `width`, `height`, `close`
 - **classes**: `Class` is the kind; a class answers `is(Class)`,
   `is(VTable)`, `name`, `meta`, `def`
