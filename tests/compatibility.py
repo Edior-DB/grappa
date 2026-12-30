@@ -47,6 +47,11 @@ if sys.argv[2:3] == ["--changed"]:
 FILTER = os.getenv("GRAPPA_TEST_FILTER", "")
 JOBS = max(1, int(os.getenv("GRAPPA_TEST_JOBS", "1")))
 
+# A script that runs this with `&` hands down an ignored Ctrl-C, and every
+# program started here would inherit it.
+if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
 # Fixtures that measure time, cancel processes or drive a terminal run
 # one after another, after everything else: their timeouts are tuned
 # for an otherwise idle machine.
