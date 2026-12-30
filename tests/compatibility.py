@@ -33,9 +33,9 @@ os.environ.pop("GRAPPA_HOME", None)
 # `make test-quick` names fixtures to skip with `-k not <name>`; nothing else
 # may follow the binary path, so the flags are consumed here.
 excluded = set()
-while len(sys.argv) > 2 and sys.argv[2] == "-k":
-    excluded.add(sys.argv[3])
-    del sys.argv[2:4]
+while sys.argv[2:4] == ["-k", "not"]:
+    excluded.add(sys.argv[4])
+    del sys.argv[2:5]
 # `--changed [BASE]` runs only what the files changed since BASE affect.
 CHANGED = None
 if sys.argv[2:3] == ["--changed"]:
