@@ -9,13 +9,29 @@ What is left are the standing library tracks. The session histories now
 live in `reports/session-log.md`; this memo keeps state, protocol, and
 idioms.
 
-## Start here (state at the end of 28 Dec 2026)
+## Start here (state at the end of 31 Dec 2026)
 
-Everything below under "Done: 28 Dec 2026" is committed; no work is in
-flight and no worker is running. The full suite passed on
-the commit "A named argument always counts": 47 of 47 fixtures, unit tests,
-editors, book and terminal. The sections "In flight" further down are
-older records, already settled.
+Everything below is committed and pushed; no work is in flight and no worker is
+running. The full suite passed on this state: 53 of 53 fixtures, the unit
+tests, the terminal and the book, by `book.py` and by `book.pn`. The editors
+were tested too, without Vim and VS Code. The sections "In flight"
+further down are older records, already settled.
+
+**Next: the cups `json`, `test` and `pty`**, in that order, in
+`~/sources/potion/grappa-cups`, not in the core. They are for our own scripts:
+Grappa programs that stand beside the Python tests. Each gets a folder with
+the source, a README and a `test.pn`, like `text`. Not designed yet; to settle
+first, in `plans/`:
+
+- `json`: what a JSON `null`, an object's key order and a large number become;
+  what is shared with the core's `jsonLines`.
+- `test`: the `check(name, got, want)` that every `test.pn` in the collection
+  now writes for itself is the start; how a failed run reports its status (a
+  script cannot choose its exit status, see below).
+- `pty`: what `tests/tui_ncurses.py` and the REPL fixtures need of a terminal.
+
+A cup and `test.pn` find their files by name: test an installed cup in a copy
+of its folder, without renaming `test.pn`.
 
 **Done: the source layout** (`plans/layout.md`). `core/` was `src/`;
 executables go to `bin/`, `libgrappa.so` and the compiled cups to `lib/`,
@@ -65,10 +81,21 @@ message to `nil` still answers `nil`. A class takes unknown messages with
 `doesNotUnderstand` (`plans/message-resolution.md`, BOOK chapters 3 and 8,
 fixtures `test_unanswered` and `test_does_not_understand`).
 
-**Next, not started: Grappa beside Python for our own scripts.** The Python
-suite stays as the independent check; Grappa equivalents grow beside it and
-become tutorial material. Proposed: a port of `tests/book.py`, then the cups
-`json`, `test` and `pty`.
+**Done, 31 Dec: `and`, `or` and `if ((x))` look inside parentheses.** Before,
+`(a == 1) or (b == 2)` tested the one-element tuple, which is always true.
+Found while porting `tests/book.py`.
+
+**Started: Grappa beside Python for our own scripts.** The Python suite stays
+as the independent check; Grappa equivalents grow beside it and become
+tutorial material. `tests/book.pn` is the twin of `tests/book.py`
+(`make test-book`).
+
+What the port missed in the language: an exit status of the script's choosing
+(it raises instead), the script's own path (it reads `/path` of a caught
+failure), handling a signal, and a chapter on the `async` cup in the book.
+A `run-native` child killed by a signal leaves `/tmp/grappa-scripting.*`.
+A `Command` ignores the stream settings of the `CLI` that runs it; the book
+says so, but it could take them as defaults.
 
 **Ideas of the maintainer's in the plans, not started:** `grappa project`
 (`plans/project.md`), `grappa install --source` (`plans/install.md`).
