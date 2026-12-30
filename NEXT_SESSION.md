@@ -33,7 +33,7 @@ folder. There is no default collection address: `default_address` in
 `core/install.zig` is null (TODO); `--address` or `GRAPPA_CUPS` gives one.
 
 **Done: the cups `regex`, `text` and `fs`**, the start of the collection, in
-`~/sources/grappa-cups`: a local Git repository without a remote or a licence
+`~/sources/potion/grappa-cups`: a local Git repository without a remote or a licence
 file; where to host it is open, but not under Edior-DB. Each has a README and a
 `test.pn`.
 Positions in `regex` and `text` count characters, as `slice` does. `fs` adds
@@ -530,6 +530,9 @@ maintainer stopped it). Three layers become one:
    2026; until then it ran once per landed unit). It covers every commit
    since the last push. A commit needs only the checks its change
    affects: `make test-changed`, or a `GRAPPA_TEST_FILTER` list.
+   A change to the core also runs the `test.pn` of each cup in
+   `grappa-cups`, the repository for cups that are not part of the core.
+   Programs get those through `grappa install`, compiled: try that route too.
 4. **A failure does not restart the suite.** Fix it, rerun the failing
    fixture and what the fix affects, and push. Only a fix in the shared
    core (`runtime`, `interpreter`, `frontend`, `binder`, `main`) that
