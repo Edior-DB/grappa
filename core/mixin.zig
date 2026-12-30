@@ -83,15 +83,84 @@ fn apply(ctx: *Context, recv: Value, mixin: Value) Failure!Value {
     return recv;
 }
 
-/// Before `name` is stored in `target`: a message new to a mixin must not
-/// collide in any class that took it.
+/// Before `name` is stored in `target`: a cup must not replace a message of a
+/// built-in kind, and a message new to a mixin must not collide in any class
+/// that took it.
 pub fn checkDefinition(ctx: *Context, target: Value, name: []const u8) Failure!void {
+    if (ctx.home) |cup| try checkKind(ctx, cup, target, name);
     const spec = &target.object.payload.class;
     if (spec.takers.items.len == 0 or spec.members.contains(name)) return;
     for (spec.takers.items) |taker| {
         const probe = try probeOf(ctx, taker);
         if (collides(ctx, taker, probe, target, name))
             return refuse(ctx, spec.name, "collides with", &.{name});
+    }
+}
+
+pub const BuiltinKind = struct { name: []const u8, meta: bool };
+
+/// The built-in kind that `target` is, or is the metaclass of; else null.
+pub fn builtinKind(ctx: *Context, target: Value) ?BuiltinKind {
+    if (!rt.is(target, .class)) return null;
+    for (ctx.kinds) |kind| {
+        if (rt.equal(target, kind)) return .{ .name = kindName(kind), .meta = false };
+    }
+    for (ctx.kinds) |kind| {
+        if (rt.equal(target, kind.object.payload.class.meta)) return .{ .name = kindName(kind), .meta = true };
+    }
+    return null;
+}
+
+fn kindName(kind: Value) []const u8 {
+    const name = kind.object.payload.class.name;
+    return if (name.len == 0) "Object" else name;
+}
+
+/// Only `members` count, of the kind and its parents, unless `cup` put them there.
+fn checkKind(ctx: *Context, cup: *rt.Object, target: Value, name: []const u8) Failure!void {
+    const kind = builtinKind(ctx, target) orelse return;
+    var current = target;
+    while (rt.is(current, .class)) : (current = current.object.payload.class.parent) {
+        const info = &current.object.payload.class;
+        if (!info.members.contains(name) or info.owners.get(name) == cup) continue;
+        return ctx.failFmt("{s} collides with: {s}{s} {s}", .{
+            cupName(ctx, cup), kind.name, if (kind.meta) " meta" else "", name,
+        });
+    }
+}
+
+/// The file name of `cup` without folder and extensions.
+fn cupName(ctx: *Context, cup: *rt.Object) []const u8 {
+    var entries = ctx.cups.iterator();
+    const path = while (entries.next()) |entry| {
+        if (entry.value_ptr.*.object == cup) break entry.key_ptr.*;
+    } else if (ctx.load_depth > 0) ctx.loading[ctx.load_depth - 1] else return "cup";
+    const file = std.fs.path.basename(path);
+    for ([_][]const u8{ ".bare.cup", ".cup", ".pn" }) |extension| {
+        if (std.mem.endsWith(u8, file, extension)) return file[0 .. file.len - extension.len];
+    }
+    return file;
+}
+
+/// Take back every message `cup` put on a built-in kind, when its load fails.
+pub fn retract(ctx: *Context, cup: *rt.Object) void {
+    for (ctx.kinds) |kind| {
+        retractFrom(kind, cup);
+        const meta = kind.object.payload.class.meta;
+        if (rt.is(meta, .class)) retractFrom(meta, cup);
+    }
+}
+
+fn retractFrom(klass: Value, cup: *rt.Object) void {
+    const info = &klass.object.payload.class;
+    // One at a time: the map is not changed while it is iterated.
+    while (true) {
+        var entries = info.owners.iterator();
+        const name = while (entries.next()) |entry| {
+            if (entry.value_ptr.* == cup) break entry.key_ptr.*;
+        } else return;
+        _ = info.members.remove(name);
+        _ = info.owners.remove(name);
     }
 }
 
@@ -122,12 +191,12 @@ fn collides(ctx: *Context, klass: Value, probe: Value, mixin: Value, name: []con
     return rt.chainMethod(info.parent, name, mixin.object) != null or answersItself(ctx, probe, name);
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+pub fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
 /// Fail with `MIXIN WHAT: a, b`, cut with `...` when the buffer is full.
-fn refuse(ctx: *Context, mixin: []const u8, what: []const u8, names: []const []const u8) Failure {
+pub fn refuse(ctx: *Context, mixin: []const u8, what: []const u8, names: []const []const u8) Failure {
     var out = std.Io.Writer.fixed(&ctx.message_buffer);
     var truncated = false;
     out.print("{s} {s}: ", .{ if (mixin.len == 0) "mixin" else mixin, what }) catch {

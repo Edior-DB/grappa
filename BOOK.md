@@ -584,7 +584,9 @@ is `(Plain collides with: string, our guest ann)`.
   that took the mixin, and its definition fails when it collides.
 - A class's own method and its mixins win over its parent, and over
   `relalg`: a `count` defined by a class answers for its instances, while
-  `count` on a tuple stays relational.
+  `count` on a tuple stays relational. `extend relalg` after a mixin that
+  answers one of its operations fails, unless the mixin's `overrides` names
+  it.
 
 Only a class made with `Class` can take a mixin, and a mixin can be neither
 called nor used as a parent.
@@ -1028,6 +1030,13 @@ private. Cup units are pre-bound, so exported functions can call
 helpers defined later, and a miss reads as `nil` — it never falls
 through to the lobby. The first load of a path fixes its kind for the
 whole process; cyclic and missing loads use the classic diagnostics.
+
+A cup may add messages to a built-in kind, as the `text` cup does with
+`String trim`, and then the whole program has them. It cannot replace one
+that the program or another cup added: the `load` fails (`text collides
+with: String trim`) and takes back whatever the cup had added. To adapt a
+cup, define your own message after the `load`. A bare `load` of your own
+`.pn` file runs it as a part of the program, which may redefine anything.
 
 A cup can also be a compiled shared library. `grappa build-cup stats.pn
 -o stats.cup` compiles the source cup; `load "stats"` then prefers a

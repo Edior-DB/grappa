@@ -165,6 +165,8 @@ const Klass = struct {
     overrides: []Value = &.{},
     /// The classes that took this mixin, for checking later definitions.
     takers: List(Value) = .empty,
+    /// On a built-in kind: the cup that added each message. Keys are those of `members`.
+    owners: std.StringHashMapUnmanaged(*Object) = .empty,
 };
 /// An extension's own state carried by an instance (plans/fibers-async.md R.7).
 /// It is not a field, so a script can neither read nor set it. The collector
@@ -638,6 +640,8 @@ pub const Context = struct {
                     if (k.requires) |names| for (names) |name| ctx.mark(name);
                     for (k.overrides) |name| ctx.mark(name);
                     for (k.takers.items) |item_| ctx.mark(item_);
+                    var owners = k.owners.valueIterator();
+                    while (owners.next()) |owner| ctx.mark(.{ .object = owner.* });
                 },
                 .instance => |*instance| {
                     if (instance.native) |native| native.mark(ctx, native.ptr);
@@ -708,6 +712,7 @@ pub const Context = struct {
                 for (k.owned_names.items) |name| ctx.a.free(name);
                 k.owned_names.deinit(ctx.a);
                 k.mixins.deinit(ctx.a);
+                k.owners.deinit(ctx.a);
                 if (k.requires) |names| ctx.a.free(names);
                 ctx.a.free(k.overrides);
                 k.takers.deinit(ctx.a);
@@ -975,6 +980,7 @@ fn runUnit(ctx: *Context, body: Code, path: []const u8, meta: UnitMeta, as_cup: 
 
     const home = ctx.enterHome(cup);
     defer ctx.leaveHome(home);
+    errdefer if (cup) |owner| mixins.retract(ctx, owner);
     const outer = ctx.recording;
     ctx.recording = record;
     defer ctx.recording = outer;
@@ -1164,6 +1170,7 @@ pub fn loadCompiledCup(ctx: *Context, path: []const u8) Failure!Value {
 
     const home = ctx.enterHome(cup);
     defer ctx.leaveHome(home);
+    errdefer mixins.retract(ctx, cup);
     const outer = ctx.recording;
     ctx.recording = record;
     defer ctx.recording = outer;
@@ -1234,6 +1241,7 @@ pub fn loadStaticCup(ctx: *Context, name: []const u8) Failure!Value {
 
     const home = ctx.enterHome(cup);
     defer ctx.leaveHome(home);
+    errdefer mixins.retract(ctx, cup);
     const outer = ctx.recording;
     ctx.recording = record;
     defer ctx.recording = outer;
@@ -1410,7 +1418,26 @@ pub fn define(ctx: *Context, target: Value, name: []const u8, value: Value) Fail
     }
     if (!is(target, .class)) return ctx.fail("method definitions require a class");
     try mixins.checkDefinition(ctx, target, name);
-    try target.object.payload.class.members.put(ctx.a, name, value);
+    const type_ = &target.object.payload.class;
+    const owner = try ownerSlot(ctx, target);
+    try type_.members.put(ctx.a, name, value);
+    setOwner(type_, name, owner);
+}
+
+/// The cup to record as the author of a message about to be stored in `target`,
+/// with room for it; null for the program and for other classes.
+fn ownerSlot(ctx: *Context, target: Value) Failure!?*Object {
+    const cup = ctx.home orelse return null;
+    if (mixins.builtinKind(ctx, target) == null) return null;
+    try target.object.payload.class.owners.ensureUnusedCapacity(ctx.a, 1);
+    return cup;
+}
+
+/// After `name` is stored: it is now `owner`'s, or the program's.
+fn setOwner(type_: *Klass, name: []const u8, owner: ?*Object) void {
+    if (owner) |cup| {
+        type_.owners.putAssumeCapacity(type_.members.getKey(name).?, cup);
+    } else _ = type_.owners.remove(name);
 }
 
 /// Install a method on a class, copying the name so a computed key cannot
@@ -1418,6 +1445,7 @@ pub fn define(ctx: *Context, target: Value, name: []const u8, value: Value) Fail
 pub fn installMethod(ctx: *Context, target: Value, name: []const u8, method: Value) Failure!Value {
     try mixins.checkDefinition(ctx, target, name);
     const type_ = &target.object.payload.class;
+    const owner = try ownerSlot(ctx, target);
     if (type_.members.getPtr(name)) |entry_| {
         entry_.* = method;
     } else {
@@ -1427,6 +1455,7 @@ pub fn installMethod(ctx: *Context, target: Value, name: []const u8, method: Val
         errdefer _ = type_.owned_names.pop();
         try type_.members.put(ctx.a, owned, method);
     }
+    setOwner(type_, name, owner);
     return method;
 }
 

@@ -1,6 +1,7 @@
 // Relational operations exposed by the relalg mixin.
 const std = @import("std");
 const rt = @import("runtime.zig");
+const mixins = @import("mixin.zig");
 const Value = rt.Value;
 const Context = rt.Context;
 const Failure = rt.Failure;
@@ -28,6 +29,7 @@ pub fn extend(ctx: *Context, value: Value, args: []const rt.Argument) Failure!Va
     if (args.len != 1 or args[0].name != null or !rt.is(args[0].value, .relational_mixin))
         return ctx.fail("extend expects a mixin");
     if (!canExtend(ctx, value)) return ctx.fail("relalg requires a record, a tuple of records, or a record declaration");
+    if (!value.object.relational) try checkMixins(ctx, value);
     if (!rt.is(value, .class)) {
         var arena = std.heap.ArenaAllocator.init(ctx.a);
         defer arena.deinit();
@@ -38,6 +40,39 @@ pub fn extend(ctx: *Context, value: Value, args: []const rt.Argument) Failure!Va
     }
     value.object.relational = true;
     return value;
+}
+
+/// A relational operation must not take over a message that a mixin of the
+/// class chain answers, unless that mixin's `overrides` names it.
+fn checkMixins(ctx: *Context, value: Value) Failure!void {
+    const start = if (rt.is(value, .instance)) value.object.payload.instance.type else value;
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(ctx.a);
+    for (methods.keys()) |name| {
+        if (takesFromMixin(start, name)) try names.append(ctx.a, name);
+    }
+    if (names.items.len == 0) return;
+    std.mem.sort([]const u8, names.items, {}, mixins.lessThan);
+    return mixins.refuse(ctx, "relalg", "collides with", names.items);
+}
+
+/// Whether what answers `name` on the chain of `start` is a mixin that does not
+/// override it. The order is that of `rt.chainMethod`.
+fn takesFromMixin(start: Value, name: []const u8) bool {
+    var current = start;
+    while (rt.is(current, .class)) : (current = current.object.payload.class.parent) {
+        const info = &current.object.payload.class;
+        if (info.members.contains(name)) return false;
+        var index = info.mixins.items.len;
+        while (index > 0) {
+            index -= 1;
+            const mixin = &info.mixins.items[index].object.payload.class;
+            if (!mixin.members.contains(name)) continue;
+            for (mixin.overrides) |item| if (std.mem.eql(u8, rt.text(item).?, name)) return false;
+            return true;
+        }
+    }
+    return false;
 }
 
 pub fn method(value: Value, name: []const u8) ?Operation {

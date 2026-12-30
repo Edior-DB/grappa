@@ -150,7 +150,9 @@ fn register(ctx: *rt.Context) rt.Failure!void {
 - `rt.class(ctx, .nil, ctor)` — a class with `Object` as parent; pass an
   existing class value to derive.
 - `rt.installMethod(ctx, class, name, closure)` — installs with a duped
-  key, safe for a computed name.
+  key, safe for a computed name. On a built-in kind it fails when the program
+  or another cup already added that message; return the failure, and the
+  loader takes back what your cup had added.
 - `rt.define(ctx, ctx.lobby, name, value)` — a cup global, exported by
   default when the cup lists no `export`.
 - `rt.makeEnv(ctx, parent, locals)` — captured state for the closures.

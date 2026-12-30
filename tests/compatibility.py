@@ -357,6 +357,7 @@ STANDALONE = {
     'test_class_inheritance': ('Derived = Pair Class',),
     'test_mixins': ('mixin_user.pn\n',),
     'test_mixin_collisions': ('mixin_collide.pn\n',),
+    'test_cup_collisions': ('cup_collide.pn\n',),
     'test_site': ('probe.pn\n',),
     'test_site_generator': ('generate.pn\n',),
     'test_binding_regressions': ('f("a") + f("b")',),
@@ -1949,6 +1950,70 @@ def test_mixin_collisions(root):
         "duplicate argument",
         "duplicate argument",
         "Mixin",
+    ))
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+
+CUP_COLLIDE = """report = (err): err /message string say.
+Try = (block): block() catch (e): e /message say..
+String trim = (): "mine".
+Try((): load "adds" as a.)
+("x" trim, "x" ?shout) say
+load "fine" as f
+("hi" whisper, 4 twice) say
+Try((): load "other" as o.)
+4 twice say
+String whisper = (): "program".
+"hi" whisper say
+load "late" as late
+Try((): late Install().)
+"hi" whisper say
+Rows = Class (n): /n = n.
+Counted = Mixin()
+Counted count = (): 7.
+Rows extend Counted
+(Rows extend relalg) catch report
+one = Rows(1)
+(one extend relalg) catch report
+one count say
+Open = Class (n): /n = n.
+Counting = Mixin(overrides=("count",))
+Counting count = (): 7.
+Open extend Counting
+Open extend relalg
+Open(1) count say
+Own = Class (n): /n = n.
+Own extend Counted
+Own count = (): 9.
+Own extend relalg
+Own(1) count say
+"""
+
+
+def test_cup_collisions(root):
+    """A cup never replaces a message of a built-in kind silently, and a failed
+    load leaves the kinds as they were; `relalg` refuses a mixin's message."""
+    (root / "adds.pn").write_text('export Adds\nAdds = 1\nString shout = (): self + "!".\nString trim = (): "cup".\n')
+    (root / "fine.pn").write_text('export Fine\nFine = 1\nString whisper = (): "(" + self + ")".\nString whisper = (): "((" + self + "))".\nInteger twice = (): self * 2.\n')
+    (root / "other.pn").write_text('export Other\nOther = 1\nInteger twice = (): 0.\n')
+    (root / "late.pn").write_text('export Install\nInstall = (): String whisper = (): "late"..\n')
+    script = root / "cup_collide.pn"
+    script.write_text(CUP_COLLIDE)
+    expected = "\n".join((
+        "adds collides with: String trim",
+        "(mine, false)",
+        "(((hi)), 8)",
+        "other collides with: Integer twice",
+        "8",
+        "program",
+        "late collides with: String whisper",
+        "program",
+        "relalg collides with: count",
+        "relalg collides with: count",
+        "7",
+        "7",
+        "9",
     ))
     check(invoke("-I", script), expected)
     check(invoke("run-native", "-I", script), expected)
@@ -6339,6 +6404,7 @@ FIXTURES = (
     test_class_inheritance,
     test_mixins,
     test_mixin_collisions,
+    test_cup_collisions,
     test_site,
     test_site_generator,
     test_binding_regressions,

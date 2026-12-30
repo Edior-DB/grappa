@@ -53,9 +53,10 @@ argument names.
 already answers, unless `Mixin(overrides=(...))` names it; a mixin knows the
 classes that took it and checks later definitions against them.
 
-**Next, decided 30 December:** the same rule for a cup that adds messages to a
-built-in kind, and for `extend relalg` after a mixin (`plans/mixins.md`). Then
-unknown messages: a warning from `check`, the hook `doesNotUnderstand`, then an
+The same rule holds for a cup that adds messages to a built-in kind, and for
+`extend relalg` after a mixin (fixture `test_cup_collisions`).
+
+**Next, decided 30 December:** unknown messages: a warning from `check`, the hook `doesNotUnderstand`, then an
 error, also for an unknown bare name but not for a message to `nil`
 (`plans/message-resolution.md`).
 
@@ -83,8 +84,8 @@ become tutorial material. Proposed: a port of `tests/book.py`, then the cups
 - The API for Zig cups lacks an accessor for the contents of `Bytes`, a way to
   raise an `Io` failure with a long message, and a hook at exit; `fs` works
   around all three (`value.object.payload.bytes` is not API).
-- `load "text"` and `load "fs"` silently replace a program's own `String trim` and the like
-  (`plans/mixins.md`).
+- A cup may still replace a builtin silently (`String length`): it has no
+  `overrides` to say that it means to (`plans/mixins.md`).
 - `grappa install` was not tested over ssh or https, only with `file://` and
   local folders; nor were Git's credential questions.
 - A command run as `grappa NAME` inherits the 16 MB stack limit that Zig's
