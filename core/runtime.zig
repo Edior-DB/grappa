@@ -2466,7 +2466,7 @@ const Resolution = union(enum) {
     cli,
     /// The receiver's `doesNotUnderstand`, which takes what it does not answer.
     unknown: Value,
-    /// Step 7: nothing resolves, so a send yields nil.
+    /// Step 7: nothing resolves, so a send fails, except to `nil`.
     none,
 };
 
@@ -2604,8 +2604,21 @@ fn deliver(ctx: *Context, recv: Value, name: []const u8, args: ?[]const Argument
         .builtin => |found| return builtin(ctx, found.op, found.receiver, actual),
         .cli => return cli.missing(ctx, recv, name, actual),
         .unknown => |hook| return unknown(ctx, recv, hook, name, actual),
-        .none => return .nil,
+        .none => return if (recv == .nil) .nil else notUnderstood(ctx, recv, name),
     }
+}
+
+/// `WHO does not understand NAME`, an ordinary failure.
+fn notUnderstood(ctx: *Context, recv: Value, name: []const u8) Failure {
+    const who = if (equal(recv, ctx.lobby))
+        "Lobby"
+    else if (is(recv, .cup))
+        mixins.cupName(ctx, recv.object)
+    else if (is(recv, .class))
+        (if (recv.object.payload.class.name.len == 0) "Object" else recv.object.payload.class.name)
+    else
+        typeName(ctx, recv);
+    return ctx.failFmt("{s} does not understand {s}", .{ who, name });
 }
 
 /// `doesNotUnderstand(name, arguments)`: the arguments are a tuple, or a table
@@ -3810,11 +3823,13 @@ test "query and send agree on globals and misses" {
     try testing.expect(hasMessage(&ctx, ctx.lobby, "Answer"));
     try testing.expect(hasMessage(&ctx, .{ .integer = 5 }, "extend"));
     try testing.expect(!hasMessage(&ctx, .{ .integer = 5 }, "Nosuch"));
-    try testing.expectEqual(Value.nil, try send(&ctx, .{ .integer = 5 }, "Nosuch", null));
-    try testing.expectEqual(Value.nil, try send(&ctx, .{ .integer = 5 }, "Nosuch", &.{}));
+    try testing.expectError(error.Runtime, send(&ctx, .{ .integer = 5 }, "Nosuch", null));
+    try testing.expectEqualStrings("Integer does not understand Nosuch", ctx.message);
+    try testing.expectError(error.Runtime, send(&ctx, .{ .integer = 5 }, "Nosuch", &.{}));
+    try testing.expectEqualStrings("Integer does not understand Nosuch", ctx.message);
 }
 
-test "cup exports are filtered and private names stay nil" {
+test "cup exports are filtered and private names fail" {
     var ctx: Context = .{ .a = std.heap.c_allocator };
     try ctx.init();
     try ctx.snapshot();
@@ -3829,9 +3844,11 @@ test "cup exports are filtered and private names stay nil" {
     try testing.expectEqual(@as(Value, .{ .integer = 7 }), try send(&ctx, cup, "Mean", &.{}));
     // A same-named program global must not leak through the cup.
     try define(&ctx, ctx.lobby, "Hidden", .{ .integer = 999 });
-    try testing.expectEqual(Value.nil, try send(&ctx, cup, "Hidden", null));
+    try testing.expectError(error.Runtime, send(&ctx, cup, "Hidden", null));
+    try testing.expectEqualStrings("stats does not understand Hidden", ctx.message);
     // An unlisted top-level local stays private from the outside.
-    try testing.expectEqual(Value.nil, try send(&ctx, cup, "counter", null));
+    try testing.expectError(error.Runtime, send(&ctx, cup, "counter", null));
+    try testing.expectEqualStrings("stats does not understand counter", ctx.message);
     // Queries mirror sends.
     try testing.expect(hasMessage(&ctx, cup, "Mean"));
     try testing.expect(!hasMessage(&ctx, cup, "Hidden"));
@@ -3862,7 +3879,8 @@ test "cup default-all exports cup globals only" {
         .locals = &.{.{ .name = "counter", .slot = 1 }},
     });
     try testing.expectEqual(@as(Value, .{ .integer = 7 }), try send(&ctx, cup, "Hidden", null));
-    try testing.expectEqual(Value.nil, try send(&ctx, cup, "counter", null));
+    try testing.expectError(error.Runtime, send(&ctx, cup, "counter", null));
+    try testing.expectEqualStrings("default does not understand counter", ctx.message);
     try testing.expect(!hasMessage(&ctx, cup, "counter"));
 }
 
@@ -3875,7 +3893,8 @@ test "load-once identity and the first-load rule" {
     const cup = try wrapCup(&ctx, "mod.pn", .{ .exports = &.{"Pub"} });
     try testing.expect(is(cup, .cup));
     try testing.expectEqual(@as(Value, .{ .integer = 1 }), try send(&ctx, cup, "Pub", null));
-    try testing.expectEqual(Value.nil, try send(&ctx, cup, "Priv", null));
+    try testing.expectError(error.Runtime, send(&ctx, cup, "Priv", null));
+    try testing.expectEqualStrings("mod does not understand Priv", ctx.message);
     try testing.expectEqual(@as(Value, cup), try wrapCup(&ctx, "mod.pn", .{}));
     // Cup first, then bare: the bare load returns the cup unit's result and
     // cup globals never merge into the program map.
@@ -3883,7 +3902,8 @@ test "load-once identity and the first-load rule" {
     const second = try runCup(&ctx, .{ .native = cupBody }, "stats.pn", .{ .exports = &.{"Mean"} });
     try testing.expect(first.object == second.object);
     try testing.expectEqual(@as(Value, .{ .integer = 3 }), try runBare(&ctx, .{ .native = cupBody }, "stats.pn", .{}));
-    try testing.expectEqual(Value.nil, try send(&ctx, ctx.lobby, "Hidden", null));
+    try testing.expectError(error.Runtime, send(&ctx, ctx.lobby, "Hidden", null));
+    try testing.expectEqualStrings("Lobby does not understand Hidden", ctx.message);
 }
 
 test "cup home map survives error exits and collection" {
@@ -4058,7 +4078,8 @@ test "cupRestrictExports narrows a cup's view" {
     try testing.expectEqualStrings("export restriction requires an initializing cup", ctx.message);
     const cup = try runCup(&ctx, .{ .native = restrictBody }, "restrict.pn", .{});
     try testing.expectEqual(@as(Value, .{ .integer = 1 }), try send(&ctx, cup, "Kept", null));
-    try testing.expectEqual(Value.nil, try send(&ctx, cup, "Dropped", null));
+    try testing.expectError(error.Runtime, send(&ctx, cup, "Dropped", null));
+    try testing.expectEqualStrings("restrict does not understand Dropped", ctx.message);
     try testing.expect(!hasMessage(&ctx, cup, "Dropped"));
     // A root env captured during init takes the cup as its home.
     try testing.expect(restricted_env_home != null);
@@ -4140,7 +4161,8 @@ test "loadStaticCup registers, caches, restricts, and fails cleanly" {
     // The registered global resolves through the cup object, filtered by the
     // export restriction the register fn installed.
     try testing.expectEqual(@as(Value, .{ .integer = 7 }), try send(&ctx, first, "StaticValue", null));
-    try testing.expectEqual(Value.nil, try send(&ctx, first, "HiddenStatic", null));
+    try testing.expectError(error.Runtime, send(&ctx, first, "HiddenStatic", null));
+    try testing.expectEqualStrings("counter does not understand HiddenStatic", ctx.message);
     try testing.expect(!hasMessage(&ctx, first, "HiddenStatic"));
     try testing.expect(static_env_home != null);
     try testing.expect(static_env_home.? == first.object);
@@ -4375,7 +4397,7 @@ test "mergeCup publishes what a send to the cup answers" {
     try define(&ctx, ctx.lobby, "shell", .{ .integer = 6 });
 
     // A cup with an export list: only the listed name merges, the private one
-    // stays nil, and the lobby had neither name before the merge.
+    // fails, and the lobby had neither name before the merge.
     const listed = try runCup(&ctx, .{ .native = mergePubBody }, "listed.pn", .{ .exports = &.{"Pub"} });
     try testing.expect(!hasMessage(&ctx, ctx.lobby, "Pub"));
     try testing.expect(!hasMessage(&ctx, ctx.lobby, "Priv"));
@@ -4383,7 +4405,8 @@ test "mergeCup publishes what a send to the cup answers" {
     try testing.expect(hasMessage(&ctx, ctx.lobby, "Pub"));
     try testing.expectEqual(@as(Value, .{ .integer = 1 }), try send(&ctx, ctx.lobby, "Pub", null));
     try testing.expect(!hasMessage(&ctx, ctx.lobby, "Priv"));
-    try testing.expectEqual(Value.nil, try send(&ctx, ctx.lobby, "Priv", null));
+    try testing.expectError(error.Runtime, send(&ctx, ctx.lobby, "Priv", null));
+    try testing.expectEqualStrings("Lobby does not understand Priv", ctx.message);
 
     // A cup without an export list: default-all publishes its cup globals.
     const every = try runCup(&ctx, .{ .native = mergeDefaultBody }, "every.pn", .{});

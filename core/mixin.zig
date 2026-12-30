@@ -130,7 +130,7 @@ fn checkKind(ctx: *Context, cup: *rt.Object, target: Value, name: []const u8) Fa
 }
 
 /// The file name of `cup` without folder and extensions.
-fn cupName(ctx: *Context, cup: *rt.Object) []const u8 {
+pub fn cupName(ctx: *Context, cup: *rt.Object) []const u8 {
     var entries = ctx.cups.iterator();
     const path = while (entries.next()) |entry| {
         if (entry.value_ptr.*.object == cup) break entry.key_ptr.*;

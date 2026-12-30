@@ -57,13 +57,15 @@ The same rule holds for a cup that adds messages to a built-in kind, and for
 `extend relalg` after a mixin (fixture `test_cup_collisions`).
 
 **Done, 30 Dec: `check` warns about a message that nothing answers** (fixture
-`test_check_unknown`), step 1 of the next item.
+`test_check_unknown`), also behind a compiled cup, through the source beside it.
 
-**Next, decided 30 December:** the other steps for unknown messages: the hook
-`doesNotUnderstand`, then an error, also for an unknown bare name but not for
-a message to `nil` (`plans/message-resolution.md`).
+**Done, 30 Dec: a message that nothing answers fails** (`Path does not
+understand copi`), also an unknown bare name or a cup's private name; a
+message to `nil` still answers `nil`. A class takes unknown messages with
+`doesNotUnderstand` (`plans/message-resolution.md`, BOOK chapters 3 and 8,
+fixtures `test_unanswered` and `test_does_not_understand`).
 
-**After that, not started: Grappa beside Python for our own scripts.** The Python
+**Next, not started: Grappa beside Python for our own scripts.** The Python
 suite stays as the independent check; Grappa equivalents grow beside it and
 become tutorial material. Proposed: a port of `tests/book.py`, then the cups
 `json`, `test` and `pty`.
@@ -80,7 +82,7 @@ become tutorial material. Proposed: a port of `tests/book.py`, then the cups
   its code were tested. Vim was tested as Neovim 0.13, not Vim 8.
 - `build --shared` is Linux only. A `,` or `:` in the path of the folder
   holding `libgrappa.so` is untested and probably breaks the run path.
-- `.cup` files made before 28 Dec must be rebuilt (the ABI token changed).
+- `.cup` files made before 30 Dec must be rebuilt (the ABI token changed).
 - The API for Zig cups lacks an accessor for the contents of `Bytes`, a way to
   raise an `Io` failure with a long message, and a hook at exit; `fs` works
   around all three (`value.object.payload.bytes` is not API).

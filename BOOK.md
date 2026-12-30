@@ -180,8 +180,8 @@ Every number — integer or decimal — reports `Number`:
 The second is `true` and the first is `false`. This trips everyone once;
 see [Pitfalls](#19-pitfalls).
 
-- **`nil`** is the absence of a value. Unset fields, missing lookups, and
-  message misses all read as `nil`.
+- **`nil`** is the absence of a value. Unset fields and missing lookups
+  read as `nil`, and so does an unknown message sent to `nil` itself.
 - **Booleans** are `true` and `false`.
 - **Integers** are 64-bit: `42`, `-1025`, `0x10` (16), and `5 |> 2` for
   bitwise OR. A number written with an exponent or a decimal point is a
@@ -204,15 +204,15 @@ Conversion builtins: `number("42")` is `42` (and `number("oops")` is
 **Decimals are IEEE doubles; integers are not.** Integer `/` and `%` by
 zero fail `division by zero`, but a decimal divisor follows IEEE: `1.0 / 0`
 is `inf`, `0.0 / 0.0` is a NaN that renders `-nan`, and `1 % 0.0` is a
-NaN. `sqrt` of a negative number is `nil` (`0 sqrt` is `0.0`). Compare a
+NaN. `sqrt` of a negative number is a NaN (`0 sqrt` is `0.0`). Compare a
 NaN with anything and you get `false`, so guard a decimal division before
 relying on its result.
 
 ```grappa
-(1.0 / 0, 1 % 0.0, (0.0 / 0.0) == (0.0 / 0.0), 0 sqrt, (-4) sqrt)
+(1.0 / 0, 1 % 0.0, (0.0 / 0.0) == (0.0 / 0.0), 0 sqrt)
 ```
 
-is `(inf, nan, false, 0.0, nil)`; `1 / 0` fails instead.
+is `(inf, nan, false, 0.0)`; `1 / 0` fails instead.
 
 ## 3. Names: locals, globals, and messages
 
@@ -225,17 +225,24 @@ A bare name is one of three things, decided in this order:
    defines a global; assignments to uppercase names always write the
    globals map, whatever scope you are in.
 3. **A message** — a lowercase name that resolves nowhere else becomes a
-   dynamic message send to the current receiver, and a total miss reads
-   as `nil` rather than failing.
+   dynamic message send to the current receiver, and it fails when nothing
+   answers.
 
 <!-- book: filesystem -->
 ```grappa
 answer = 1
 Answer = 2
-(answer, Answer, nosuchname)
+(answer, Answer, nosuchname catch (e): e /message.)
 ```
 
-prints `(1, 2, nil)`.
+prints `(1, 2, Lobby does not understand nosuchname)`. The lobby is the
+receiver of a program's top level. Any other receiver fails the same way
+(`Integer does not understand zed`), with two exceptions: `nil` answers `nil`
+to a message it does not know, so a chain over an absent value ends in `nil`,
+and a class may take unknown messages itself
+([§8](#taking-unknown-messages)). Ask first with `?`: `x ?name` is `true` or
+`false`, and `x ?name(1)` sends only when `x` answers `name`, and is `nil`
+otherwise.
 
 A lowercase name assigned later in the same file does *not* resolve
 lexically from a closure defined earlier — it becomes a dynamic send.
@@ -491,10 +498,12 @@ pair sum
 `Pair sum` defines a method on the class; `pair sum` sends it. Fields set
 with `/left = left` in the constructor are readable with the path form
 only: `pair /left` is `7`. The `at` and call forms read collections and
-strings, not instances — `pair at "left"` is `nil`. Inheritance names the
+strings, not instances — `pair at "left"` fails. Inheritance names the
 parent before `Class`:
 
 ```grappa
+Pair = Class (left, right): /left = left, /right = right.
+Pair sum = (): /left + /right.
 Derived = Pair Class
 Derived(7, 8) sum
 ```
@@ -1052,8 +1061,8 @@ A cup is an ordinary object whose sends resolve only what it publishes:
 an `export Mean, Spread` statement lists the exported names, and a cup
 with no `export` publishes all its cup globals while scratch locals stay
 private. Cup units are pre-bound, so exported functions can call
-helpers defined later, and a miss reads as `nil` — it never falls
-through to the lobby. The first load of a path fixes its kind for the
+helpers defined later. A name the cup does not publish fails, and never
+falls through to the lobby. The first load of a path fixes its kind for the
 whole process; cyclic and missing loads use the classic diagnostics.
 
 A cup may add messages to a built-in kind, as the `text` cup does with
@@ -1228,11 +1237,13 @@ These bite everyone; the fixtures guard each one.
   `nil`; write `table at(key)`. `grappa check` warns about this where it can
   tell; it stays silent when the words may be for a program, or the name is
   also a field, method or builtin such as `name`.
-- **A message that nothing answers is `nil`**, so a misspelling passes
-  silently. `grappa check` reports it: `nothing answers 'lenght'; did you
-  mean 'length'?` It judges the name only, not the receiver, and stays quiet
-  where it cannot see every definition (a compiled cup without its source, a
-  computed `load`, `eval` or `def`) and about the words of a command.
+- **A message that nothing answers fails only when it is sent**, so a
+  misspelling can hide in a branch that seldom runs; and one sent to `nil`
+  never fails. `grappa check` reports it before the run: `nothing answers
+  'lenght'; did you mean 'length'?` It judges the name only, not the
+  receiver, and stays quiet where it cannot see every definition (a compiled
+  cup without its source, a computed `load`, `eval` or `def`) and about the
+  words of a command.
 - **`and`/`or` bind below assignment.** `x = a or b` assigns `a` and
   discards the rest. Use them in condition positions — `if (a or b):`
   — where the unwrap applies.
@@ -1249,7 +1260,7 @@ These bite everyone; the fixtures guard each one.
 - **Collections compare by identity; strings by bytes.**
   `((1, 2) == (1, 2)) at 0` is `false`.
 - **`at` and call syntax read collections; instances read with `/field`
-  only.** `pair at "left"` is `nil` on a class instance.
+  only.** `pair at "left"` fails on a class instance.
 - **`at` on a string answers `nil` (classic); index characters with
   `s(i)`.** `"abcd" at 0` is `nil` and `"abcd"(0)` is `a`, in range or
   not, for every index.

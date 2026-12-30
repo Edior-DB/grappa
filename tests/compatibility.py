@@ -343,6 +343,7 @@ STANDALONE = {
     'test_load_globals': ('loader.pn\n',),
     'test_message_resolution': ('message_resolution.pn\n',),
     'test_does_not_understand': ('understand.pn\n',),
+    'test_unanswered': ('unanswered.pn\n',),
     'test_cups': ('report.pn\n',),
     'test_compiled_cups': ('counter_driver.pn\n',),
     'test_async_cup': ('async_basic.pn\n',),
@@ -1519,28 +1520,32 @@ Item = Class: /tag = "ok".
     (root / "mod_late.pn").write_text("Mean = (xs): sum(xs) / (xs length).\n" + body)
 
     loader = root / "loader.pn"
-    loader.write_text('''counter = 0
+    loader.write_text('''why = (e): e /message.
+counter = 0
 Counter = 0
 load "mod_values"
 load "mod_early"
-answerread = answer
-oneread = one()
+answerread = answer catch why
+oneread = one() catch why
 itemread = Item() /tag
 counterread = counter
 counterwrite = Counter
 meanread = Mean((10, 18))
 getter = (): later.
 later = 5
-lateread = getter()
+lateread = getter() catch why
 fact = (n): if (n <= 1): 1. else: n * fact(n - 1)..
 factread = fact(5)
 X = 100
 F = (X): X + 1.
 shadow = (F(1), X)
 "EvalUpper = 7\\neval_lower = 8" eval
-(answerread, oneread, itemread, counterread, counterwrite, meanread, lateread, factread, shadow, EvalUpper, eval_lower)
+(answerread, oneread, itemread, counterread, counterwrite, meanread, lateread, factread, shadow, EvalUpper, eval_lower catch why)
 ''')
-    expected = "(nil, nil, ok, 0, 99, 14, nil, 120, (2, 100), 7, nil)"
+    expected = (
+        "(Lobby does not understand answer, Lobby does not understand one, ok, 0, 99, 14, "
+        "Lobby does not understand later, 120, (2, 100), 7, Lobby does not understand eval_lower)"
+    )
     check(invoke("-I", loader), expected)
     check(invoke("run-native", "-I", loader), expected)
 
@@ -1550,7 +1555,7 @@ shadow = (F(1), X)
     for mode in ((), ("run-native",)):
         result = invoke(*mode, late_caller)
         assert result.returncode != 0, result.stdout
-        assert result.stderr == f"{root / 'mod_late.pn'}:1:22: expected a number\n", result.stderr
+        assert result.stderr == f"{root / 'mod_late.pn'}:1:14: Lobby does not understand sum\n", result.stderr
 
     # Row 9: incrementing an unbound lowercase name is a bind-time diagnostic.
     for mode in (("check",), ("run-native",)):
@@ -1577,6 +1582,7 @@ def test_message_resolution(root):
     """
     script = root / "message_resolution.pn"
     script.write_text(
+        "why = (e): e /message.\n"
         "Answer = 42\n"
         "a = 5 ?Answer\n"
         "a say\n"
@@ -1588,7 +1594,7 @@ def test_message_resolution(root):
         "d say\n"
         "e = 5 ?Nosuch\n"
         "e say\n"
-        "f = 5 Nosuch\n"
+        "f = 5 Nosuch catch why\n"
         "f say\n"
         "g = Lobby ?Answer\n"
         "g say\n"
@@ -1597,10 +1603,13 @@ def test_message_resolution(root):
         "i say\n"
         "j = h ?run\n"
         "j say\n"
-        "k = nosuchname(1, 2)\n"
+        "k = nosuchname(1, 2) catch why\n"
         "k say\n"
     )
-    expected = "true\n42\ntrue\ntrue\nfalse\nnil\ntrue\nfalse\ntrue\nnil"
+    expected = (
+        "true\n42\ntrue\ntrue\nfalse\nInteger does not understand Nosuch\ntrue\nfalse\ntrue\n"
+        "Lobby does not understand nosuchname"
+    )
     check(invoke("-I", script), expected)
     check(invoke("run-native", "-I", script), expected)
 
@@ -1658,6 +1667,58 @@ def test_does_not_understand(root):
     check(invoke("run-native", "-I", script), expected)
 
 
+def test_unanswered(root):
+    """A message that nothing answers fails, naming the receiver; `nil` and
+    `?` stay quiet."""
+    (root / "secret.pn").write_text("export Shown\nShown = 1\nHidden = 2\n")
+    script = root / "unanswered.pn"
+    script.write_text(
+        'Try = (block): block() catch (e): e /message say..\n'
+        'load "secret" as c\n'
+        'Square = Class (side): /side = side.\n'
+        'Try((): Path("a") copi("b").)\n'
+        'Try((): foo.)\n'
+        'Try((): foo(1).)\n'
+        'Try((): Square(1) zed.)\n'
+        'Try((): Square zed.)\n'
+        'Try((): 5 zed.)\n'
+        'Try((): "a" lenght.)\n'
+        'Try((): (1, 2) zed(3).)\n'
+        'Try((): c Hidden.)\n'
+        'c Shown say\n'
+        'nil foo say\n'
+        'nil foo(1) bar say\n'
+        's = Square(1)\n'
+        '(s ?zed, s ?zed(1), s /zed) say\n'
+    )
+    expected = (
+        "Path does not understand copi\n"
+        "Lobby does not understand foo\n"
+        "Lobby does not understand foo\n"
+        "Square does not understand zed\n"
+        "Square does not understand zed\n"
+        "Integer does not understand zed\n"
+        "String does not understand lenght\n"
+        "Tuple does not understand zed\n"
+        "secret does not understand Hidden\n"
+        "1\n"
+        "nil\n"
+        "nil\n"
+        "(false, nil, nil)"
+    )
+    check(invoke("-I", script), expected)
+    check(invoke("run-native", "-I", script), expected)
+
+    # Uncaught, it ends the program and says where.
+    uncaught = root / "uncaught.pn"
+    uncaught.write_text('"before" say\n5 zed\n"after" say\n')
+    for command in (("-I",), ("run-native", "-I")):
+        result = invoke(*command, uncaught)
+        assert result.returncode != 0, result.stdout
+        assert result.stdout == "before\n", result.stdout
+        assert f"{uncaught}:2:" in result.stderr and "Integer does not understand zed" in result.stderr, result.stderr
+
+
 MIXIN_EXTEND = """Person = Class (name): /name = name.
 Kid = Person Class
 rows = ((name="a"), (name="b"))
@@ -1691,6 +1752,7 @@ future = CLI(version=2)
 
 MIXIN_USER = """load "mixin_cup" as shapes
 report = (err): err /message string say.
+why = (err): err /message.
 names = ("area", "label")
 Describable = Mixin(requires=names)
 names put(index=0, value="changed")
@@ -1716,7 +1778,7 @@ volume = 5
 Voluminous = Mixin(("volume",))
 Voluminous pour = (): "poured".
 (Square extend Voluminous) catch report
-(early is(Voluminous), early ?pour, early pour) say
+(early is(Voluminous), early ?pour, early pour catch why) say
 Own = Mixin(("own",))
 Own own = (): 1.
 (Square extend Own) catch report
@@ -1933,7 +1995,7 @@ def test_mixins(root):
         "Describable requires: area, label",
         "Describable requires: label",
         "Voluminous requires: volume",
-        "(false, false, nil)",
+        "(false, false, Square does not understand pour)",
         "Own requires: own",
         "mixin requires: nameless",
         "(square: 16, true, true)",
@@ -2125,11 +2187,12 @@ def test_main(root):
     param.write_text(
         "f = (Main): Main.\n"
         "f(3) say\n"
-        "unset = Main == nil\n"
+        "why = (e): e /message.\n"
+        "unset = Main catch why\n"
         "unset say\n"
     )
     both((own,), "7\ntrue")
-    both((param,), "3\ntrue")
+    both((param,), "3\nLobby does not understand Main")
     check_native(built)
 
     binary = root / "main_mod_bin"
@@ -2239,9 +2302,9 @@ def test_check_unknown(root):
         expected = "".join(warning(source, *item) for item in found)
         assert (result.returncode, result.stdout, result.stderr) == (0, "", expected), (program, result.stderr)
 
-    check('"abc" lenght say\n', (1, 7, "lenght", "length"))
+    check('"abc" lenght say catch (e): e /message say.\n', (1, 7, "lenght", "length"))
     result = invoke("run", source)
-    assert (result.returncode, result.stderr) == (0, ""), result.stderr
+    assert (result.returncode, result.stdout, result.stderr) == (0, "String does not understand lenght\n", ""), result.stderr
 
     check('Path("a") copi("b")\n', (1, 11, "copi"))
     check('Path copy = (to): nil.\nPath("a") copi("b")\n', (2, 11, "copi", "copy"))
@@ -2349,15 +2412,15 @@ def test_cups(root):
     loader = root / "cup_loader.pn"
     loader.write_text(
         'load "cup_stats" as orchard\n'
-        "\n"
+        "why = (e): e /message.\n"
         "a = orchard Mean((1, 2, 3))\n"
         "a say\n"
         "b = orchard ?Hidden\n"
         "b say\n"
-        "c = orchard Hidden\n"
+        "c = orchard Hidden catch why\n"
         "c say\n"
         "Hidden = 999\n"
-        "d = orchard Hidden\n"
+        "d = orchard Hidden catch why\n"
         "d say\n"
         "e = orchard ?ripen\n"
         "e say\n"
@@ -2365,7 +2428,7 @@ def test_cups(root):
         "f say\n"
         "g = orchard ?sum\n"
         "g say\n"
-        "h = orchard sum\n"
+        "h = orchard sum catch why\n"
         "h say\n"
         "i = orchard ?kind\n"
         "i say\n"
@@ -2374,18 +2437,19 @@ def test_cups(root):
         "j say\n"
         'k = load "cup_stats"\n'
         "k say\n"
-        "Mean say\n"
+        "mean = Mean catch why\n"
+        "mean say\n"
         'load "cup_mix"\n'
         "Pub say\n"
         'load "cup_mix" as m\n'
         "n = m Pub\n"
         "n say\n"
-        "o = m Priv\n"
+        "o = m Priv catch why\n"
         "o say\n"
         'load "cup_default" as dflt\n'
         "p = dflt Seen\n"
         "p say\n"
-        "q = dflt counter\n"
+        "q = dflt counter catch why\n"
         "q say\n"
         "r = dflt ?Seen\n"
         "r say\n"
@@ -2399,9 +2463,20 @@ def test_cups(root):
         "t = orchard Mean((4, 5, 6))\n"
         "t say\n"
     )
-    expected = "\n".join(
-        "2 false nil nil true 2 false nil true true 42 nil 1 1 nil 7 nil true false 5".split(" ")
-    )
+    expected = "\n".join((
+        "2", "false",
+        "cup_stats does not understand Hidden",
+        "cup_stats does not understand Hidden",
+        "true", "2", "false",
+        "cup_stats does not understand sum",
+        "true", "true", "42",
+        "Lobby does not understand Mean",
+        "1", "1",
+        "cup_mix does not understand Priv",
+        "7",
+        "cup_default does not understand counter",
+        "true", "false", "5",
+    ))
     check(invoke("-I", loader), expected)
     built.append((("-I", loader), expected))
 
@@ -2674,19 +2749,17 @@ def test_bare_cup_load(root):
     check(invoke("run-native", "-I", bare), bare_expected)
 
     # Dynamic, aliased: same sequence through the cup binding only, and the
-    # lobby keeps no unprefixed `Counter`. One tuple paren pair with `at 0`
-    # outside is the spelling that answers the bare boolean in both modes
-    # (the pair itself constructs a tuple; as a statement `((e) at 0)` would
-    # inspect as `(true)`, cf. test_cups' `j = (orchard == again) at 0`).
+    # lobby keeps no unprefixed `Counter`.
     aliased = cupdir / "aliased_counter.pn"
     aliased.write_text(
         'load "counter" as c\n'
+        "why = (e): e /message.\n"
         "counter = c Counter(9)\n"
         "counter inc say\n"
         "counter get say\n"
-        "(Counter == nil) at 0\n"
+        "Counter catch why\n"
     )
-    aliased_expected = "10\n10\ntrue"
+    aliased_expected = "10\n10\nLobby does not understand Counter"
     check(invoke("-I", aliased), aliased_expected)
     check(invoke("run-native", "-I", aliased), aliased_expected)
 
@@ -2742,7 +2815,8 @@ def test_async_cup(root):
     built = [(("-I", jobs), jobs_expected)]
 
     alias = """load "async" as a
-(async == nil) at 0
+why = (e): e /message.
+async catch why
 """
     early_cancel = """load "async"
 double = (n): n * 2.
@@ -2838,7 +2912,7 @@ c = async(churn, 200)
 await(a, b, c)
 """
     programs = (
-        ("alias", alias, "true"),
+        ("alias", alias, "Lobby does not understand async"),
         # Without the cup both words are anybody's names.
         ("own_names", own_names, "(a:x, a:x, w:x, w:x)"),
         ("early_cancel", early_cancel, "(true, nil, task cancelled)"),
@@ -2882,7 +2956,7 @@ await(a, b, c)
         verify = functools.partial(refuses, name, message)
         verify(invoke("-I", script))
         failing.append((("-I", script), verify))
-    assert built[1][1] == "true"
+    assert built[1][1] == "Lobby does not understand async"
     check_native(built + [(static_args, basic_expected)] + failing)
 
 
@@ -4100,9 +4174,10 @@ def test_class_key(root):
 
     bare = """Color = Class
 Color meta length = (): 7.
-(Color length, (class meta) is(VTable))"""
-    check(invoke("-I", "-e", bare), "(7, false)")
-    check(invoke("run-native", "-I", "-e", bare), "(7, false)")
+why = (e): e /message.
+(Color length, class meta catch why)"""
+    check(invoke("-I", "-e", bare), "(7, Lobby does not understand class)")
+    check(invoke("run-native", "-I", "-e", bare), "(7, Lobby does not understand class)")
 
 
 def test_class_inheritance(root):
@@ -4166,9 +4241,10 @@ def test_binding_regressions(root):
     nil when the name was bound in the same frame (found by site/generate.pn)."""
     tuple_binding = """x = 65
 y = x + 32
-(y chr, (y) chr)"""
-    check(invoke("-I", "-e", tuple_binding), "(a, nil)")
-    check(invoke("run-native", "-I", "-e", tuple_binding), "(a, nil)")
+why = (e): e /message.
+(y chr, (y) chr catch why)"""
+    check(invoke("-I", "-e", tuple_binding), "(a, Tuple does not understand chr)")
+    check(invoke("run-native", "-I", "-e", tuple_binding), "(a, Tuple does not understand chr)")
 
     calls = """f = (line): line.
 g = (): f("a") + f("b").
@@ -4559,7 +4635,7 @@ fn exercise(ctx: *rt.Context) rt.Failure!rt.Value {
     kept[2] = try rt.fileInfo(ctx, "/tmp", "name", "file", 3, null);
     try rt.push(ctx, out, rt.getPath(kept[2], "name"));
     try rt.setPath(ctx, kept[2], "name", .{ .string = "other" });
-    try rt.push(ctx, out, try rt.send(ctx, kept[2], "name", null));
+    try rt.push(ctx, out, rt.send(ctx, kept[2], "name", null) catch try rt.copyText(ctx, ctx.message));
 
     try rt.push(ctx, out, .{ .boolean = rt.is(try rt.processValue(ctx, getpid()), .process) });
     const snapshot = rt.process.readStat(heap, getpid()) catch return ctx.fail("no stat");
@@ -4640,7 +4716,7 @@ nested = (1, 2) map((v): (raise(v) catch (e): e /value + 10.).)
 (doubled, sorted, caught, nested) say
 (ARGV, read) say
 seen = shell sh("-c", "ls /proc/self/fd; grep -hE '^Sig(Blk|Ign|Cgt)' /proc/$PPID/status /proc/self/status; ps -o stat= --ppid $PPID; grep -c 'program.so$' /proc/$PPID/maps")
-(seen stdout) say
+(seen stdout catch (e): e /message.) say
 (1, 2) each((v): raise("uncaught").)
 """
 
@@ -4666,7 +4742,7 @@ def test_hosted(root):
     extension.write_text(HOSTED_EXTENSION)
     probe = root / "probe.pn"
     probe.write_text(HOSTED_PROBE)
-    expected = ("exercised\n(1, false, false, false, nil, text, 5, 3, name, nil, true, true, true, "
+    expected = ("exercised\n(1, false, false, false, nil, text, 5, 3, name, FileInfo does not understand name, true, true, true, "
                 "4, 3, true, 7, <Error>)\ntagged")
     calls = root / "hosted-calls.pn"
     calls.write_text(HOSTED_CALLS)
@@ -4970,7 +5046,7 @@ def check_session_scope(root):
     # An entry that fails half way keeps what it assigned; one that does not
     # bind adds nothing.
     expect("a = 1, b = 1 / 0\na\nb\n", "= 1\n", "entry 1:1:14: division by zero\n", 1)
-    expect("zz = 1, qq ++\nzz\n", "", "entry 1:1:9: unknown assignment target\n", 1)
+    expect("zz = 1, qq ++\nzz catch (e): e /message.\n", '= "Lobby does not understand zz"\n', "entry 1:1:9: unknown assignment target\n", 1)
     expect('boom = (): 1 / 0.\nboom()\n', "= function()\n", "entry 1:1:14: division by zero\n", 1)
     expect('raise("x")\n(1 / 0) catch (e): e /message.\n', '= "division by zero"\n', "entry 1:1:1: x\n", 1)
     expect("Main\nARGV\nreturn 7\n", "= true\n= ()\n= 7\n")
@@ -5531,16 +5607,16 @@ def test_home_cups(root):
     if runtime.exists():
         shutil.copy(runtime, home / "lib/libgrappa.so")
     put(app, {
-        "bare.pn": 'x = load "words"\n(Mean(4), Hidden, x count) say\n',
-        "as.pn": 'load "words" as w\n(w Mean(4), w count, w Hidden) say\nload "words"\n(Mean(1), Hidden) say\n',
+        "bare.pn": 'why = (e): e /message.\nx = load "words"\n(Mean(4), Hidden catch why, x count) say\n',
+        "as.pn": 'why = (e): e /message.\nload "words" as w\n(w Mean(4), w count, w Hidden catch why) say\nload "words"\n(Mean(1), Hidden catch why) say\n',
         "named.pn": 'load "words.cup" as w\nload "words.pn" as s\n(w Mean(1), s Mean(2)) say\n',
         "use-user.pn": 'load "user" as u\nu Four() say\n',
         "use-counter.pn": 'load "inside" as i\nload "counter" as c\nx = c Counter(1)\n(x inc, i Next()) say\n',
         "use-tally.pn": 'load "tally" as t\nx = t Counter(3)\nx inc say\n',
         "once.pn": ('load "relay" as r\nload "top" as o\nload "tick" as t\n'
                     '(r Next(), o Deep(), t Bump(), r Next()) say\n'),
-        "both.pn": ('load "words"\nload "inside" as i\nload "counter"\n'
-                    'x = Counter(1)\n(Mean(4), Hidden, x inc, i Next()) say\n')})
+        "both.pn": ('why = (e): e /message.\nload "words"\nload "inside" as i\nload "counter"\n'
+                    'x = Counter(1)\n(Mean(4), Hidden catch why, x inc, i Next()) say\n')})
 
     def environment(at=home, base=None):
         return {**(os.environ if base is None else base), "GRAPPA_HOME": str(at)}
@@ -5576,7 +5652,8 @@ def test_home_cups(root):
     once([])
 
     # From source: a bare load is that of a cup too, also after `as`.
-    bare, aliased = "(8, nil, 7)\n", "(8, 7, nil)\n(2, nil)\n"
+    missed = "Lobby does not understand Hidden"
+    bare, aliased = f"(8, {missed}, 7)\n", f"(8, 7, words does not understand Hidden)\n(2, {missed})\n"
     says((app / "bare.pn",), bare)
     says((app / "as.pn",), aliased)
     says((app / "use-user.pn",), "4\n")
@@ -5616,7 +5693,7 @@ def test_home_cups(root):
     words = home / "cups/words.pn"
     original = words.read_text()
     words.write_text(original.replace("x * 2", "x * 3"))
-    says((app / "bare.pn",), "(12, nil, 7)\n")
+    says((app / "bare.pn",), f"(12, {missed}, 7)\n")
     words.write_text(original + "# no code\n")
     says((app / "bare.pn",), bare)
     lib("cups/words.pn", "words")()
@@ -5668,12 +5745,13 @@ def test_home_cups(root):
     put(own, {"kept.pn": 'export K\nK = (): 1.\n', "plain.pn": 'export P\nP = (): 2.\n',
               "over.pn": 'export K, P\nK = (): 5.\nP = (): 6.\n',
               "lib-as.pn": 'load "kept" as k\nload "plain" as p\n',
-              "same.pn": 'load "kept" as k\nload "plain" as p\nload "kept"\nload "plain"\n(K(), P()) say\n',
-              "across.pn": 'load "lib-as"\nload "kept"\nload "plain"\n(K(), P()) say\n',
+              "same.pn": 'why = (e): e /message.\nload "kept" as k\nload "plain" as p\nload "kept"\nload "plain"\n(K(), P() catch why) say\n',
+              "across.pn": 'why = (e): e /message.\nload "lib-as"\nload "kept"\nload "plain"\n(K(), P() catch why) say\n',
               "again.pn": 'load "kept"\nload "plain"\nload "over"\nload "kept"\nload "plain"\n(K(), P()) say\n'})
     compile_("build-cup", own / "kept.pn", "-o", own / "kept.cup")
     (own / "kept.pn").unlink()
-    merged = {"same.pn": "(1, nil)\n", "across.pn": "(1, nil)\n", "again.pn": "(1, 6)\n"}
+    unmerged = "(1, Lobby does not understand P)\n"
+    merged = {"same.pn": unmerged, "across.pn": unmerged, "again.pn": "(1, 6)\n"}
     for name, expected in merged.items():
         says((own / name,), expected)
         assert compile_("run-native", own / name).stdout == expected, name
@@ -5684,7 +5762,7 @@ def test_home_cups(root):
     assert compile_("run-native", app / "as.pn").stdout == aliased
 
     # Every other mode. A standalone program holds what it loads from the home.
-    both = "(8, nil, 2, 6)\n"
+    both = f"(8, {missed}, 2, 6)\n"
     says((app / "both.pn",), both, ["words", "counter"])
     says(("check", app / "both.pn"), "")
     emitted = run("emit", app / "both.pn")[1]
@@ -5746,10 +5824,10 @@ def test_installed_cups(root):
         "cups/tick.pn": '"tick loaded" say\nexport Bump\ncount = 0\nBump = ():\n  count = count + 1\n  count\n.\n',
         "cups/relay.pn": 'load "tick" as t\nexport Next\nNext = (): t Bump().\n',
         "cups/inside.pn": 'load "counter" as c\nexport Five\nFive = (): x = c Counter(4)\n  x inc\n.\n',
-        "main.pn": 'load "who"\n(Who(), Hidden) say\n',
-        "sub/show.pn": 'load "who"\n(Who(), Hidden) say\n',
+        "main.pn": 'why = (e): e /message.\nload "who"\n(Who(), Hidden catch why) say\n',
+        "sub/show.pn": 'why = (e): e /message.\nload "who"\n(Who(), Hidden catch why) say\n',
         "sub/named.pn": 'load "who.cup" as c\nload "who.pn" as s\n(c Who(), s Who()) say\n',
-        "sub/slash.pn": 'load "cups/who"\n(Who(), Hidden) say\n',
+        "sub/slash.pn": 'why = (e): e /message.\nload "cups/who"\n(Who(), Hidden catch why) say\n',
         "sub/once.pn": 'load "relay" as r\nload "tick" as t\n(r Next(), t Bump()) say\n',
         "sub/use.pn": ('load "who"\nload "counter" as c\nload "inside" as i\n'
                        'x = c Counter(1)\n(Who(), x inc, i Five()) say\n'),
@@ -5760,12 +5838,12 @@ def test_installed_cups(root):
     shutil.copy("ext/counter.zig", cups / "counter.zig")
     shutil.copy("ext/counter.zig", project / "inner/cups/near.zig")
     shutil.copy("ext/counter.zig", users / "tally.zig")
-    put(app, {"show.pn": 'load "who"\n(Who(), Hidden) say\n', "show-both.pn": 'load "both"\nWho() say\n',
+    put(app, {"show.pn": 'why = (e): e /message.\nload "who"\n(Who(), Hidden catch why) say\n', "show-both.pn": 'load "both"\nWho() say\n',
               "show-mine.pn": 'load "mine"\nWho() say\n', "show-tally.pn": 'load "tally" as t\nx = t Counter(3)\nx inc say\n'})
     # Without cups.lock: a project's own files, and no Zig sources.
     loose = root / "loose"
     put(loose, {"cups/who.pn": cup("loose"), "cups/both.zig": "not a cup\n",
-                "sub/show.pn": 'load "who"\n(Who(), Hidden) say\n', "sub/show-both.pn": 'load "both"\nWho() say\n'})
+                "sub/show.pn": 'why = (e): e /message.\nload "who"\n(Who(), Hidden catch why) say\n', "sub/show-both.pn": 'load "both"\nWho() say\n'})
     (home / "lib").mkdir()
     runtime = GRAPPA.parent.parent / "lib/libgrappa.so"
     if runtime.exists():
@@ -5802,10 +5880,11 @@ def test_installed_cups(root):
 
     # The order of the places, from source. An installed `.pn` runs as a cup:
     # a bare load merges what it exports.
-    of_project = '(project, nil)\n'
+    missed = "Lobby does not understand Hidden"
+    of_project = f'(project, {missed})\n'
     says((project / "main.pn",), of_project)
     says((project / "sub/show.pn",), of_project)
-    says((app / "show.pn",), '(home, nil)\n')
+    says((app / "show.pn",), f'(home, {missed})\n')
     says((app / "show.pn",), of_project, cwd=project)
     says((app / "show-both.pn",), "home\n")
     says((app / "show-mine.pn",), "mine\n")
@@ -5818,7 +5897,7 @@ def test_installed_cups(root):
     fails((project / "sub/use.pn",), not_compiled("counter", cups / "counter.zig"))
     fails((app / "show-tally.pn",), not_compiled("tally", users / "tally.zig", "run grappa install --user"))
     # A file beside the program wins over every folder of cups.
-    put(project / "own", {"who.pn": 'Who = (): "own".\nHidden = 1\n', "main.pn": 'load "who"\n(Who(), Hidden) say\n'})
+    put(project / "own", {"who.pn": 'Who = (): "own".\nHidden = 1\n', "main.pn": 'why = (e): e /message.\nload "who"\n(Who(), Hidden catch why) say\n'})
     says((project / "own/main.pn",), "(own, 1)\n")
 
     together([cup_of(cups / "who.pn"), cup_of(cups / "tick.pn"), cup_of(cups / "counter.zig"),
@@ -5836,7 +5915,7 @@ def test_installed_cups(root):
     # said so. `check` reads sources. Without a source the library is the cup.
     who = cups / "who.pn"
     who.write_text(cup("edited"))
-    says((project / "sub/show.pn",), '(edited, nil)\n')
+    says((project / "sub/show.pn",), f'(edited, {missed})\n')
     who.write_text(cup("project"))
     for path, program, out, opens, advice in (
             (cups / "counter.zig", project / "sub/use.pn", used, compiled("who", "counter"), "run grappa install"),
@@ -6525,6 +6604,7 @@ FIXTURES = (
     test_load_globals,
     test_message_resolution,
     test_does_not_understand,
+    test_unanswered,
     test_main,
     test_check_warnings,
     test_check_unknown,

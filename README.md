@@ -228,7 +228,7 @@ Save this as `report.pn`. Run `grappa report.pn --help` to display the script's 
 
 ## Cups
 
-`load "stats" as stats` loads a file into a fresh cup scope and binds `stats` to the cup object; bare `load "stats"` keeps the classic lobby-merge behavior. A cup is an ordinary object whose sends resolve only the names it publishes: an `export Mean, Spread` statement lists them (cup globals or top-level lowercase bindings), and a cup with no `export` publishes every cup global while its scratch locals stay private. Names the cup does not export read back `nil`, even when the importer defines a same-named lobby global, and a cup miss never falls through to the lobby.
+`load "stats" as stats` loads a file into a fresh cup scope and binds `stats` to the cup object; bare `load "stats"` keeps the classic lobby-merge behavior. A cup is an ordinary object whose sends resolve only the names it publishes: an `export Mean, Spread` statement lists them (cup globals or top-level lowercase bindings), and a cup with no `export` publishes every cup global while its scratch locals stay private. Reading a name the cup does not export fails (`stats does not understand Hidden`), even when the importer defines a same-named lobby global: a cup miss never falls through to the lobby. A message that nothing answers fails the same way on any other receiver, except `nil`, which answers `nil`; `x ?name` asks first.
 
 ```grappa
 Mean = (values):
